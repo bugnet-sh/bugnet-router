@@ -138,6 +138,8 @@ type Deps struct {
 	// QuoteRise is how far over the held price a held start's cost may be,
 	// pricing.quote_rise_micros
 	QuoteRise int64
+	// Windows is the longest paid window of a start, pricing.max_window and max_gpu_window
+	Windows catalog.Windows
 	// SandboxOpsPerSecond refills each placement's operation bucket, a default when zero
 	SandboxOpsPerSecond int
 	// SandboxOpsBurst is what a placement's full operation bucket holds, a default when zero

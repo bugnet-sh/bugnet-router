@@ -450,6 +450,7 @@ func newEnvFeatures(
 		Events:    edgeevents.New(vk, prefix, discard),
 		Budget:    budgetDefaults,
 		Keys:      keys,
+		Windows:   catalog.Windows{CPU: 120, GPU: 110},
 	}
 	if adjust != nil {
 		adjust(&deps)

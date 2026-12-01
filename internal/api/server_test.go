@@ -211,6 +211,8 @@ type options struct {
 	quoteHold time.Duration
 	// quoteRise is how far over the held price a held start's cost may be
 	quoteRise int64
+	// windows is the saga's and API server's longest paid windows, 120 and 110 minutes when nil
+	windows *catalog.Windows
 	// wrap replaces the faulty local provider in the registry, given the local provider's root
 	wrap      func(l *local.Provider, root string) provider.Provider
 	transfers config.Transfers // the transfer settings, each zero field at its default
@@ -373,6 +375,10 @@ func newEnv(t *testing.T, opts options) *env {
 	st := store.New(pool, store.WithSessionMaxEvents(sess.MaxEvents))
 	_, keys := testenv.DataPlaneKeys(t)
 	writer := sessions.NewWriter(st, keys, discard)
+	windows := catalog.Windows{CPU: 120, GPU: 110}
+	if opts.windows != nil {
+		windows = *opts.windows
+	}
 	sg := saga.New(saga.Deps{
 		Store: st, Engine: engine, Registry: reg, Catalog: cat, River: rc, Valkey: vk,
 		Prefix: prefix, OrderKey: pub, HandleKey: handleKey, Rule: doubled,
@@ -380,7 +386,7 @@ func newEnv(t *testing.T, opts options) *env {
 		Events: edgeevents.New(vk, prefix, discard), Budget: budgetDefaults, Keys: keys,
 		SSH: saga.SSHSettings{LocalSSHDPath: fakeSSHDPath}, Wallets: opts.wallets,
 		Sessions: writer, SessionKeep: sess.Keep, SessionAbuseHold: sess.AbuseHold,
-		Reserve: opts.reserve, Telemetry: opts.tel,
+		Reserve: opts.reserve, Telemetry: opts.tel, Windows: windows,
 	})
 	t.Cleanup(sg.Wait)
 	t.Cleanup(sg.Close)
@@ -457,7 +463,7 @@ func newEnv(t *testing.T, opts options) *env {
 		Estimator: est,
 		Store:     st, Saga: sg, Jobs: js, Engine: apiEngine, Catalog: apiCat, Registry: reg,
 		Valkey: apiVK, Prefix: prefix, Rule: rule, QuoteHold: opts.quoteHold,
-		QuoteRise: opts.quoteRise, Log: log,
+		QuoteRise: opts.quoteRise, Windows: windows, Log: log,
 		SandboxOpsPerSecond: opts.opsPerSecond, SandboxOpsBurst: opts.opsBurst,
 		Budget: budgetDefaults, Keys: apiKeys, Transfers: opts.transfers, TransferHost: host,
 		PreviewDomain: previewDomain, Previews: previewSettings, River: rc,

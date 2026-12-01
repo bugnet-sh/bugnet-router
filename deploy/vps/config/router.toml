@@ -73,6 +73,8 @@ base_url = "https://sessions.bugnet.sh"
 markup = 0.10
 quote_hold = "45m"
 quote_rise_micros = 30000
+max_window = "120m"       # founder pick 2 a, 2026-12-01
+max_gpu_window = "110m"   # founder pick 2 a, 2026-12-01
 
 [pricing.overhead]
 boat = "10s"

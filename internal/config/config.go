@@ -722,7 +722,10 @@ type bootstrapFile struct {
 // defaults are the settings of an empty file, an empty string in the file also means its default
 func defaults() file {
 	return file{
-		Pricing: pricingFile{Markup: 0.10, QuoteHold: "45m", QuoteRiseMicros: 30_000},
+		Pricing: pricingFile{
+			Markup: 0.10, QuoteHold: "45m", QuoteRiseMicros: 30_000,
+			MaxWindow: "120m", MaxGPUWindow: "110m",
+		},
 		// A fresh list each call, since go-toml decodes a list into the slice it finds
 		GPUOrder:         []string{"lium", "hf"},
 		GPUPlacingBudget: "13m",

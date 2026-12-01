@@ -239,6 +239,8 @@ type Deps struct {
 	// QuoteRise is how far over what the order paid a held start's cost may be,
 	// pricing.quote_rise_micros
 	QuoteRise int64
+	// Windows is the longest paid window of a start, pricing.max_window and max_gpu_window
+	Windows catalog.Windows
 	// Hedger starts a second attempt beside one that runs long, none for no hedges
 	Hedger *Hedger
 	// ReadyTimeouts is each provider's ready timeout by name, 60 s for one it leaves out

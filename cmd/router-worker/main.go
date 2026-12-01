@@ -228,6 +228,7 @@ func serve(
 		ReserveShare:     cfg.Pools.ReserveShare,
 		QuoteHold:        cfg.Pricing.QuoteHold,
 		QuoteRise:        cfg.Pricing.QuoteRiseMicros,
+		Windows:          cfg.Pricing.Windows,
 		Hedger: saga.NewHedger(saga.HedgerDeps{
 			Settings: cfg.Hedge, Health: shared, Valkey: vk, Prefix: cfg.ValkeyPrefix,
 			CreatesPerSecond: cfg.CreatesPerSecond,

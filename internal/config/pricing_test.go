@@ -1,9 +1,13 @@
 package config
 
 import (
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bugnet-sh/bugnet-router/internal/catalog"
 )
 
 func TestPricingDefaults(t *testing.T) {
@@ -15,6 +19,7 @@ func TestPricingDefaults(t *testing.T) {
 		c.Pricing.QuoteHold != 45*time.Minute || c.Pricing.QuoteRiseMicros != 30000 {
 		t.Fatalf("pricing defaults %+v", c.Pricing)
 	}
+	eq(t, c.Pricing.Windows, catalog.Windows{CPU: 120, GPU: 110})
 	if c.Boxd.USDPerEUR != 1.12 {
 		t.Fatalf("boxd usd_per_eur %v, want 1.12", c.Boxd.USDPerEUR)
 	}
@@ -53,6 +58,16 @@ usd_per_eur = 1.2
 	if err != nil || c.Pricing.QuoteHold != 24*time.Hour || c.Pricing.QuoteRiseMicros != 0 {
 		t.Fatalf("a 24h hold and no rise gave %+v, %v", c.Pricing, err)
 	}
+	c, err = LoadFile(writeFile(t, "[pricing]\nmax_window = \"60m\"\nmax_gpu_window = \"2h\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, c.Pricing.Windows, catalog.Windows{CPU: 60, GPU: 120})
+	c, err = LoadFile(writeFile(t, "[pricing]\nmax_window = \"24h\"\nmax_gpu_window = \"1m\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, c.Pricing.Windows, catalog.Windows{CPU: 1440, GPU: 1})
 }
 
 func TestPricingRefusals(t *testing.T) {
@@ -78,4 +93,39 @@ func TestPricingRefusals(t *testing.T) {
 			t.Errorf("%s: err %v, want it to name %s", c.name, err, c.want)
 		}
 	}
+	for _, key := range []string{"max_window", "max_gpu_window"} {
+		for _, v := range []string{"0s", "30s", "90s", "24h1m", "-10m", "soon"} {
+			_, err := LoadFile(writeFile(t, "[pricing]\n"+key+" = \""+v+"\"\n"))
+			want := "pricing." + key + " must be a whole number of minutes from 1m to 24h"
+			if err == nil || !strings.Contains(err.Error(), want) ||
+				strings.Contains(err.Error(), v) {
+				t.Errorf("%s = %q: err %v, want it to name the key and not the value", key, v, err)
+			}
+		}
+	}
+}
+
+func TestExampleTomlHoldsPricingDefaults(t *testing.T) {
+	empty, err := LoadFile(writeFile(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, loadExample(t).Pricing, empty.Pricing)
+	doc, err := outline([]byte(committed(t, "example.toml")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var written, keys []string
+	for _, s := range doc {
+		if len(s.path) == 2 && s.path[0] == "pricing" {
+			written = append(written, s.path[1])
+		}
+	}
+	schema := reflect.TypeFor[pricingFile]()
+	for i := range schema.NumField() {
+		keys = append(keys, schema.Field(i).Tag.Get("toml"))
+	}
+	slices.Sort(written)
+	slices.Sort(keys)
+	eq(t, written, keys)
 }
