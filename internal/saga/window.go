@@ -12,7 +12,7 @@ import (
 // ReasonWindowInvalid is the failure reason of a start whose paid minutes its package never sells
 const ReasonWindowInvalid = "window_invalid"
 
-// ReasonExceedsLifetime is the failure reason of a start window no free server's lifetime takes
+// ReasonExceedsLifetime fails a start window over its class cap or every free server's lifetime
 const ReasonExceedsLifetime = "exceeds_lifetime"
 
 // ErrBadWindow means a start's paid minutes are not a window its package sells
@@ -31,7 +31,7 @@ type WindowError struct {
 
 func (e *WindowError) Error() string {
 	if errors.Is(e.Err, ErrExceedsLifetime) {
-		return fmt.Sprintf("saga: no free server takes %d minutes of %s, the longest window is %d",
+		return fmt.Sprintf("saga: %d minutes of %s is past the longest window, %d",
 			e.Minutes, e.PackageID, e.MaxWindowMinutes)
 	}
 	return fmt.Sprintf("%v: %d minutes of %s", e.Err, e.Minutes, e.PackageID)
