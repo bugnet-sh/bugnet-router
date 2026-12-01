@@ -16,10 +16,9 @@ events_url = ""               # signed events stay pending in the outbox when em
 markup = 0.10                 # 0 to 10, finite, price is ceil(cost x (1 + markup)) in whole micros
 quote_hold = "45m"            # how long an estimate's quoted price stays payable, 1m to 24h
 quote_rise_micros = 30000     # most a held start may cost over what was paid, 0 to 1000000
-max_window = "120m"           # longest paid window of a CPU start, whole minutes, 1m to 24h
-max_gpu_window = "110m"       # the same for a GPU package (resources.gpu_count above 0)
-# a start's window is a multiple of its package's minutes up to these; a start of its package's
-# own minutes is always taken, so "10m" turns windows off
+# a start's paid window is a multiple of its package's minutes up to its class's setting below
+max_window = "120m"           # CPU packages, whole minutes from 1m to 24h, "10m" turns windows off
+max_gpu_window = "110m"       # GPU packages (resources.gpu_count above 0), the same bounds
 
 [pricing.overhead]            # billed boot and destroy time added to each start, 0s to 5m
 # boat = "10s"               # production values are boat 10s, boxd 10s, e2b 15s

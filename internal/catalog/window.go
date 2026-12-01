@@ -3,11 +3,7 @@ package catalog
 // maxWindow is the longest window in minutes any start may buy, a day
 const maxWindow = 24 * 60
 
-// Window is the package with w paid minutes, a whole multiple of its own minutes
-//
-// A fixed price and the package's own edge and egress bytes scale with the multiple; resources,
-// rates, transfer size and egress hosts stay as they are. w equal to the package's minutes is
-// the package itself.
+// Window copies the package for w paid minutes, its fixed price and own bytes times w/Minutes
 func (p Package) Window(w int) (Package, bool) {
 	if p.Minutes <= 0 || w < p.Minutes || w%p.Minutes != 0 {
 		return Package{}, false

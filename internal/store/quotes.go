@@ -68,8 +68,8 @@ func (s *Store) PutQuotes(ctx context.Context, estimateID uuid.UUID, qs []Quote)
 const quoteColumns = `package_id, provider, size_name, cost_micros, price_micros, quoted_at,
 	coalesce(order_id, ''), hourly_micros`
 
-// QuoteFor reads the quote of a package of an estimate for minutes, 0 for the package's own, and
-// reports false when there is none or it is older than maxAge
+// QuoteFor reads the quote of a package of an estimate for minutes and reports false when there
+// is none or it is older than maxAge
 func (s *Store) QuoteFor(
 	ctx context.Context, estimateID uuid.UUID, packageID string, minutes int,
 	maxAge time.Duration,
@@ -97,9 +97,8 @@ func (s *Store) QuoteFor(
 	return q, ok, nil
 }
 
-// ClaimQuote claims for the order the quote of a package of an estimate for minutes, 0 for the
-// package's own, and reads it, false when the quote is older than maxAge, paid is short of its
-// price or another order holds it
+// ClaimQuote claims for the order the quote of a package of an estimate for minutes and reads it,
+// false when the quote is older than maxAge, paid is short of its price or another order holds it
 func (s *Store) ClaimQuote(
 	ctx context.Context, estimateID uuid.UUID, packageID string, minutes int, orderID string,
 	paid int64, maxAge time.Duration,

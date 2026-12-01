@@ -2,8 +2,7 @@ package placement
 
 import "time"
 
-// LongestRun is the most minutes, a whole number of steps up to ceiling, a server whose
-// lifetime limit is limit takes with LifetimeSlack to spare, 0 for none and no limit while 0
+// LongestRun is the longest run in steps up to ceiling that a lifetime limit takes, 0 unlimited
 func LongestRun(limit time.Duration, step, ceiling int) int {
 	if step <= 0 {
 		return 0
