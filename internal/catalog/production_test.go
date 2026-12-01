@@ -76,15 +76,17 @@ func TestProductionCatalog(t *testing.T) {
 	}
 }
 
-// TestProductionWindows holds each production start package's longest window to a server
+// TestProductionWindows holds each production start package's longest window to a server, under
+// the shipped settings, the kill switch and the founder's longest windows
 func TestProductionWindows(t *testing.T) {
 	c, err := catalog.Load("../../config/packages.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	reg, cfg := productionRegistry(t)
-	if want := (catalog.Windows{CPU: 120, GPU: 10}); cfg.Pricing.Windows != want {
-		t.Fatalf("production windows %+v, want %+v", cfg.Pricing.Windows, want)
+	most := catalog.Windows{CPU: 120, GPU: 110}
+	if w := cfg.Pricing.Windows; w.CPU > most.CPU || w.GPU > most.GPU {
+		t.Fatalf("production windows %+v, want at most %+v", w, most)
 	}
 	e := placement.New(reg, upHealth{}, nil)
 	caps := map[string]provider.Capabilities{}
@@ -99,33 +101,37 @@ func TestProductionWindows(t *testing.T) {
 	if got := placement.LongestRun(caps["e2b"].MaxLifetime, 10, 120); got != 50 {
 		t.Errorf("e2b's longest 10-minute window is %d, want 50", got)
 	}
-	starts := 0
-	for _, p := range c.All() {
-		if p.ExtensionOf != "" {
-			continue
-		}
-		starts++
-		top := cfg.Pricing.Windows.Cap(p)
-		w, ok := p.Window(top)
-		if !ok {
-			t.Errorf("package %s refuses its own longest window %d", p.ID, top)
-			continue
-		}
-		if p.Resources.GPUCount > 0 {
-			// Lium prices each live node, so the window is held to its lifetime alone
-			if w.Minutes != top || placement.LongestRun(lium.MaxLifetime, p.Minutes, top) != top {
-				t.Errorf("package %s's %d-minute window does not fit lium", p.ID, w.Minutes)
+	for _, ws := range []catalog.Windows{cfg.Pricing.Windows, {CPU: 10, GPU: 10}, most} {
+		starts := 0
+		for _, p := range c.All() {
+			if p.ExtensionOf != "" {
+				continue
 			}
-			continue
+			starts++
+			top := ws.Cap(p)
+			w, ok := p.Window(top)
+			if !ok {
+				t.Errorf("package %s refuses its own longest window %d under %+v", p.ID, top, ws)
+				continue
+			}
+			if p.Resources.GPUCount > 0 {
+				// Lium prices each live node, so the window is held to its lifetime alone
+				if placement.LongestRun(lium.MaxLifetime, p.Minutes, top) != top {
+					t.Errorf("package %s's %d-minute window does not fit lium", p.ID, w.Minutes)
+				}
+				continue
+			}
+			in := placement.Inputs{
+				Package: w, Rule: cfg.Pricing.Rule, ImageAccept: cfg.Images.Accept,
+			}
+			if len(e.Lands(in)) == 0 {
+				t.Errorf("package %s's %d-minute window lands on no production server", p.ID,
+					w.Minutes)
+			}
 		}
-		in := placement.Inputs{Package: w, Rule: cfg.Pricing.Rule, ImageAccept: cfg.Images.Accept}
-		if w.Minutes != 120 || len(e.Lands(in)) == 0 {
-			t.Errorf("package %s's %d-minute window lands on no production server", p.ID,
-				w.Minutes)
+		if starts == 0 {
+			t.Fatal("the production catalog sells no start package")
 		}
-	}
-	if starts == 0 {
-		t.Fatal("the production catalog sells no start package")
 	}
 }
 
