@@ -94,6 +94,26 @@ func TestTrackerReadyP95(t *testing.T) {
 	}
 }
 
+func TestTrackerForgetsReadyTimesPastTheWindow(t *testing.T) {
+	c := newClock()
+	tr := NewTracker(c.now)
+	tr.RecordReady("a", 12*time.Second)
+	if n, got := tr.ReadySamples("a"), tr.ReadyP95("a"); n != 1 || got != 12*time.Second {
+		t.Fatalf("samples %d, p95 %v, want 1 and 12s", n, got)
+	}
+	c.advance(readyWindow - time.Second)
+	tr.RecordReady("a", 2*time.Second)
+	c.advance(time.Second)
+	// The 12 s outlier is past the window, the 2 s start is not
+	if n, got := tr.ReadySamples("a"), tr.ReadyP95("a"); n != 1 || got != 2*time.Second {
+		t.Fatalf("samples %d, p95 %v, want 1 and 2s", n, got)
+	}
+	c.advance(readyWindow)
+	if n, got := tr.ReadySamples("a"), tr.ReadyP95("a"); n != 0 || got != 0 {
+		t.Fatalf("samples %d, p95 %v, want none", n, got)
+	}
+}
+
 func TestTrackerConcurrent(*testing.T) {
 	tr := NewTracker(time.Now)
 	var wg sync.WaitGroup

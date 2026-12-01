@@ -12,12 +12,20 @@ const (
 	failureWindow   = 60 * time.Second
 	unhealthyFor    = 120 * time.Second
 	readySampleSize = 50
+	// readyWindow ages ready times as the shared rollup's default window does
+	readyWindow = 15 * time.Minute
 )
+
+// readySample is one ready time and when it was recorded
+type readySample struct {
+	at time.Time
+	d  time.Duration
+}
 
 type providerState struct {
 	failures       []time.Time
 	unhealthyUntil time.Time
-	ready          []time.Duration
+	ready          []readySample
 }
 
 // Tracker records provider outcomes and implements Health, safe for concurrent use
@@ -47,7 +55,7 @@ func (t *Tracker) RecordReady(name string, d time.Duration) {
 	defer t.mu.Unlock()
 	s := t.state(name)
 	s.failures = nil
-	s.ready = append(s.ready, d)
+	s.ready = append(s.ready, readySample{at: t.now(), d: d})
 	if len(s.ready) > readySampleSize {
 		s.ready = s.ready[len(s.ready)-readySampleSize:]
 	}
@@ -76,15 +84,36 @@ func (t *Tracker) Healthy(name string) bool {
 	return !ok || !t.now().Before(s.unhealthyUntil)
 }
 
-// ReadyP95 is the nearest-rank 95th percentile of recent ready durations, 0 without samples
+// ReadySamples is how many ready durations of the last window the tracker holds for name
+func (t *Tracker) ReadySamples(name string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.recent(name))
+}
+
+// recent are name's ready durations of the last window, the caller holding mu
+func (t *Tracker) recent(name string) []time.Duration {
+	s, ok := t.states[name]
+	if !ok {
+		return nil
+	}
+	var out []time.Duration
+	for _, r := range s.ready {
+		if t.now().Sub(r.at) < readyWindow {
+			out = append(out, r.d)
+		}
+	}
+	return out
+}
+
+// ReadyP95 is the nearest-rank 95th percentile of the last window's ready durations, 0 for none
 func (t *Tracker) ReadyP95(name string) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	s, ok := t.states[name]
-	if !ok || len(s.ready) == 0 {
+	sorted := t.recent(name)
+	if len(sorted) == 0 {
 		return 0
 	}
-	sorted := slices.Clone(s.ready)
 	slices.Sort(sorted)
 	rank := int(math.Ceil(0.95 * float64(len(sorted))))
 	return sorted[rank-1]

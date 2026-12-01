@@ -87,10 +87,13 @@ func (s *Shared) Healthy(name string) bool {
 	return !s.view()[name].out
 }
 
-// ReadyP95 is the shared reading with at least 5 samples, else the local tracker's
+// ReadyP95 is the shared reading with at least 5 samples, else the local tracker's with as many
 func (s *Shared) ReadyP95(name string) time.Duration {
 	if r := s.view()[name]; r.samples >= minSamples && r.readyP95 > 0 {
 		return r.readyP95
+	}
+	if s.local.ReadySamples(name) < minSamples {
+		return 0
 	}
 	return s.local.ReadyP95(name)
 }

@@ -1,7 +1,9 @@
 package saga_test
 
 import (
+	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -244,5 +246,34 @@ func TestOrdinaryErrorsAskForNothing(t *testing.T) {
 		if n := e.jobCount(t, kind, `{}`); n != 0 {
 			t.Fatalf("%d %s jobs after a capacity error", n, kind)
 		}
+	}
+}
+
+// slowSetup is a local provider whose first command after ready moves clk by setup
+type slowSetup struct {
+	*local.Provider
+	clk   *clock
+	setup time.Duration
+	once  *sync.Once
+}
+
+func (s slowSetup) Exec(
+	ctx context.Context, ref provider.Ref, spec provider.ExecSpec,
+) (provider.ExecStream, error) {
+	s.once.Do(func() { s.clk.Advance(s.setup) })
+	return s.Provider.Exec(ctx, ref, spec)
+}
+
+func TestTrackerTimesTheReadyPhaseNotTheSetup(t *testing.T) {
+	clk := &clock{}
+	a := slowSetup{Provider: newLocal(t, local.Options{Name: "a",
+		ReadyDelay: 200 * time.Millisecond}), clk: clk, setup: 12 * time.Second, once: &sync.Once{}}
+	var tracker *placement.Tracker
+	e := newEnvWith(t, func(d *saga.Deps) { d.Now, tracker = clk.Now, d.Tracker }, a)
+	e.placeReady(t, "order-a")
+	// The shared health times create and ready alone, so a slow setup is not a slow provider
+	got := tracker.ReadyP95("a")
+	if tracker.ReadySamples("a") != 1 || got < 200*time.Millisecond || got >= 10*time.Second {
+		t.Fatalf("tracker ready p95 = %v, want the create and ready time under 10s", got)
 	}
 }

@@ -113,8 +113,15 @@ func TestReadyP95FollowsTheLocalTracker(t *testing.T) {
 	tracker := c.tracker()
 	shared := health.NewShared(st, tracker, nil, health.WithClock(c.Now))
 	tracker.RecordReady("a", 3*time.Second)
+	// One slow start is no reading, as for the shared figure
+	tracker.RecordReady("b", 12*time.Second)
+	eq(t, shared.ReadyP95("a"), 0)
+	eq(t, shared.ReadyP95("b"), 0)
+	for range 4 {
+		tracker.RecordReady("a", 3*time.Second)
+	}
 	if got := shared.ReadyP95("a"); got != 3*time.Second {
-		t.Fatalf("ready p95 = %v, want the tracker's 3s", got)
+		t.Fatalf("ready p95 = %v, want the tracker's 3s from 5 samples", got)
 	}
 }
 

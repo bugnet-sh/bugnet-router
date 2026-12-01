@@ -965,6 +965,8 @@ func (s *Saga) attemptCold(
 	}
 	s.stampReady(&smp, p)
 	s.recordSample(ctx, prov, c.Size, smp, nil)
+	// The tracker times create and ready, as the shared health does, never runner, setup or harden
+	s.d.Tracker.RecordReady(name, time.Duration(max(smp.ReadyMS, 0))*time.Millisecond)
 	prep := Prepared{
 		Ref: ref, KeyID: p.KeyID, GateReadyAt: boot.GateReadyAt, SSHHost: boot.SSH,
 		CAVersion: boot.CAVersion, GateMS: boot.GateMS, Image: boot.Image,
@@ -1163,9 +1165,6 @@ func (s *Saga) commitReady(
 	prov := c.Provider
 	ref := prep.Ref
 	readyAt := s.now()
-	if mem == nil {
-		s.d.Tracker.RecordReady(prov.Name(), readyAt.Sub(started))
-	}
 	deadline := readyAt.Add(time.Duration(pkg.Minutes) * time.Minute)
 	until := LifetimeUntil(prov, sandboxBorn(mem, started), deadline.Add(lifetimeSlack))
 	if until.Before(deadline.Add(minReadySlack)) {

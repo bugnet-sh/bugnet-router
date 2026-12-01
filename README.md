@@ -2297,7 +2297,10 @@ lower bound under `down_below`, `slow` when its ready p95 is over `slow_ready_p9
 When canary failures alone would mark every one of two or more providers down, the rollup keeps
 each state and logs at error level. Every replica reads `provider_health` every 10 s: a provider
 is skipped when it is `down` or blocked, and the shared ready p95 stands with at least 5 samples.
-The local breaker still closes a provider at 3 failures in 60 s without the rollup.
+Under that, a replica's own ready p95 stands with at least 5 of its cold starts of the last 15
+minutes, each timed from create to the provider's ready, as `ready_ms` is; with fewer, no
+provider ranks slow. The local breaker still closes a provider at 3 failures in 60 s without the
+rollup.
 
 `/monitor` also reports `provider X is down for N minutes` past `down_alert_after`, `provider X
 has had no canary for N minutes` when a canary is 3 intervals late and no placement got ready
