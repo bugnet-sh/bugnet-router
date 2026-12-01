@@ -33,6 +33,8 @@ type Package struct {
 	Edge Edge
 	// EgressAllow lists the only hosts a restricted package reaches, unrestricted when empty
 	EgressAllow []string
+	// BaseMinutes is a window's catalog minutes, 0 for the catalog's own package
+	BaseMinutes int
 }
 
 // Edge is a package's own edge budget, a zero field keeps the router's setting
