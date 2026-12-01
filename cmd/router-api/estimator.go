@@ -14,7 +14,6 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/estimator"
 	"github.com/bugnet-sh/bugnet-router/internal/estimator/fetch"
 	"github.com/bugnet-sh/bugnet-router/internal/estimator/rules"
-	"github.com/bugnet-sh/bugnet-router/internal/provider"
 	"github.com/bugnet-sh/bugnet-router/internal/store"
 )
 
@@ -24,7 +23,7 @@ const tokenCheckTimeout = 15 * time.Second
 // buildEstimator wires the estimator to its fetchers and stores the catalog it quotes from
 func buildEstimator(
 	ctx context.Context, log *slog.Logger, cfg config.Config, st *store.Store, vk valkey.Client,
-	cat *catalog.Catalog, reg *provider.Registry,
+	cat *catalog.Catalog,
 ) (*estimator.Service, error) {
 	cache := fetch.NewCache(vk, cfg.ValkeyPrefix, st, cfg.Estimator, cfg.ReplicaID, log)
 	guard := fetch.NewGuard(vk, cfg.ValkeyPrefix, cfg.Estimator.GithubReserve, log)
@@ -39,9 +38,7 @@ func buildEstimator(
 	hf := fetch.NewHuggingFace(cfg.Estimator, cfg.HFToken, cache, guard, log)
 	svc, err := estimator.New(estimator.Deps{
 		Store: st, Valkey: vk, Prefix: cfg.ValkeyPrefix, Config: cfg.Estimator, Catalog: cat,
-		Images:             imageManifests(cfg.Images, cfg.Providers),
-		MaxLifetimeMinutes: maxLifetimeMinutes(reg),
-		GitHub:             gh, HuggingFace: hf, Log: log,
+		Images: imageManifests(cfg.Images, cfg.Providers), GitHub: gh, HuggingFace: hf, Log: log,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("estimator: %w", err)
@@ -81,16 +78,3 @@ func imageManifests(images config.Images, providers []string) []rules.Image {
 
 // estimatorTools are the five tools the rules read
 var estimatorTools = []string{"git", "tar", "python3", "node", "docker"}
-
-// maxLifetimeMinutes is the longest run any provider allows, 0 when one has no limit
-func maxLifetimeMinutes(reg *provider.Registry) int {
-	longest := time.Duration(0)
-	for _, p := range reg.Ordered() {
-		l := reg.Capabilities(p).MaxLifetime
-		if l == 0 {
-			return 0
-		}
-		longest = max(longest, l)
-	}
-	return int(longest / time.Minute)
-}

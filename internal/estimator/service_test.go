@@ -3,6 +3,7 @@ package estimator_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +18,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/catalog"
 	"github.com/bugnet-sh/bugnet-router/internal/config"
 	"github.com/bugnet-sh/bugnet-router/internal/estimator"
+	"github.com/bugnet-sh/bugnet-router/internal/estimator/canon"
 	"github.com/bugnet-sh/bugnet-router/internal/estimator/estimatortest"
 	"github.com/bugnet-sh/bugnet-router/internal/estimator/fetch"
 	"github.com/bugnet-sh/bugnet-router/internal/estimator/rules"
@@ -427,5 +429,66 @@ func TestEstimateTakesHandedPrices(t *testing.T) {
 	eq(t, err, nil)
 	if dearer.EstimateID == a.EstimateID || dearer.InputsSHA256 == a.InputsSHA256 {
 		t.Fatalf("other prices reused the row %q", a.EstimateID)
+	}
+}
+
+// a request's run caps are stored with the inputs and replayed, and a row without them replays
+// under the global limit
+func TestRunCapsSurviveReplay(t *testing.T) {
+	r := newRig(t, nil, nil)
+	fitOf := func(o rules.Output, id string) rules.Fit {
+		for _, f := range o.Fits {
+			if f.PackageID == id {
+				return f
+			}
+		}
+		t.Fatalf("no fit for %s", id)
+		return rules.Fit{}
+	}
+	req := estimator.Request{Workload: rules.WorkloadScript, ExpectedMinutes: 50,
+		MinutesGiven: true, RunCaps: map[string]int{"small-30m": 40, "big-30m": 1440}}
+	a, err := r.svc.Estimate(t.Context(), req)
+	eq(t, err, nil)
+	eq(t, fitOf(a.Output, "small-30m").ShortOn, []rules.Dimension{rules.DimensionMinutes})
+	st, err := r.svc.Get(t.Context(), uuid.MustParse(a.EstimateID))
+	eq(t, err, nil)
+	var in struct {
+		RunCaps map[string]int `json:"run_caps"`
+	}
+	eq(t, json.Unmarshal(st.Inputs, &in), nil)
+	eq(t, in.RunCaps, req.RunCaps)
+	got, err := estimator.Replay(st.Inputs, st.Catalog, st.Output)
+	eq(t, err, nil)
+	eq(t, string(got), string(st.Output))
+
+	// Other caps are another row
+	req.RunCaps = map[string]int{"small-30m": 1440, "big-30m": 1440}
+	b, err := r.svc.Estimate(t.Context(), req)
+	eq(t, err, nil)
+	if b.EstimateID == a.EstimateID {
+		t.Fatalf("other caps reused the row %q", a.EstimateID)
+	}
+	eq(t, fitOf(b.Output, "small-30m").ExtensionsNeeded, 2)
+
+	// A row stored before caps replays equal, under its global limit
+	var cd struct{ Packages []catalog.Package }
+	eq(t, json.Unmarshal(st.Catalog, &cd), nil)
+	for limit, short := range map[int]bool{0: false, 40: true} {
+		old := rules.Input{Request: rules.Request{Workload: rules.WorkloadScript, Minutes: 50},
+			Catalog: cd.Packages, MaxLifetimeMinutes: limit}
+		out := rules.Run(old)
+		rec := rules.Recommend(old, out, func(string) bool { return true })
+		ob, err := canon.Marshal(struct {
+			rules.Output
+			Recommendation rules.Recommendation `json:"recommendation"`
+			Available      []string             `json:"available"`
+		}{out, rec, []string{"big-30m", "small-30m"}})
+		eq(t, err, nil)
+		ib := fmt.Sprintf(`{"v": "est-2026.11.5", "request": {"workload": "script", `+
+			`"minutes": 50}, "max_lifetime_minutes": %d}`, limit)
+		got, err := estimator.Replay([]byte(ib), st.Catalog, ob)
+		eq(t, err, nil)
+		eq(t, string(got), string(ob))
+		eq(t, len(fitOf(out, "small-30m").ShortOn) > 0, short)
 	}
 }

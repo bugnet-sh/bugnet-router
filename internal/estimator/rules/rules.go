@@ -12,7 +12,7 @@ import (
 )
 
 // Version names the rule set, any change to a rule or a constant bumps it
-const Version = "est-2026.11.5"
+const Version = "est-2026.12.1"
 
 const (
 	mib = int64(1) << 20
@@ -176,8 +176,12 @@ type Input struct {
 	Catalog []catalog.Package
 	// Images holds every configured provider's manifest
 	Images []Image
-	// MaxLifetimeMinutes is the longest run any provider allows, 0 when unlimited
+	// MaxLifetimeMinutes is the longest run any provider allows, 0 when unlimited, read only
+	// when RunCaps is nil
 	MaxLifetimeMinutes int
+	// RunCaps is the longest run in minutes each start package's servers take, net of the
+	// slack, nil only in a row stored before it
+	RunCaps map[string]int
 	// Prices is the price of each package for this answer, a package missing from it keeps its
 	// fixed price
 	Prices map[string]int64

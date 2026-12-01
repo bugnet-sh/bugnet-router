@@ -355,6 +355,75 @@ func TestPastMaxLifetimeFromWholeExtensions(t *testing.T) {
 	eq(t, hasWarning(Run(in), WarningPastMaxLifetime), false)
 }
 
+// runCapsInput is three 10-minute packages with an extension each and a 60-minute floor
+func runCapsInput(caps map[string]int) Input {
+	res := provider.Resources{VCPU: 1, MemoryMiB: 1024, DiskGiB: 5}
+	var pkgs []catalog.Package
+	for _, id := range []string{"short", "long", "missing"} {
+		pkgs = append(pkgs, catalog.Package{ID: id, Resources: res, Minutes: 10},
+			catalog.Package{ID: id + "-more", Resources: res, Minutes: 10, ExtensionOf: id})
+	}
+	return Input{Request: Request{Workload: WorkloadScript, Minutes: 60}, Catalog: pkgs,
+		Prices: map[string]int64{"short": 3355, "long": 3355, "missing": 3355,
+			"short-more": 3300, "long-more": 3300, "missing-more": 3300}, RunCaps: caps}
+}
+
+func fitOf(o Output, id string) Fit {
+	return o.Fits[slices.IndexFunc(o.Fits, func(f Fit) bool { return f.PackageID == id })]
+}
+
+func TestRunCapsPerPackage(t *testing.T) {
+	o := Run(runCapsInput(map[string]int{"short": 50, "long": 1440}))
+	eq(t, fitOf(o, "short"), Fit{PackageID: "short", TotalPriceMicros: 3355,
+		ShortOn: []Dimension{DimensionMinutes}})
+	eq(t, fitOf(o, "long"), Fit{PackageID: "long", Fits: true, ExtensionsNeeded: 5,
+		ExtensionPackageID: "long-more", TotalPriceMicros: 3355 + 5*3300})
+	eq(t, fitOf(o, "missing"), Fit{PackageID: "missing", TotalPriceMicros: 3355,
+		ShortOn: []Dimension{DimensionMinutes}})
+	eq(t, hasWarning(o, WarningPastMaxLifetime), true)
+
+	// Without caps the global limit applies, unlimited at 0
+	legacy := runCapsInput(nil)
+	for _, id := range []string{"short", "long", "missing"} {
+		eq(t, fitOf(Run(legacy), id).ExtensionsNeeded, 5)
+	}
+	eq(t, hasWarning(Run(legacy), WarningPastMaxLifetime), false)
+	legacy.MaxLifetimeMinutes = 50
+	for _, id := range []string{"short", "long", "missing"} {
+		eq(t, fitOf(Run(legacy), id).ShortOn, []Dimension{DimensionMinutes})
+	}
+	eq(t, hasWarning(Run(legacy), WarningPastMaxLifetime), true)
+
+	// Caps set, the global limit is left unread
+	capped := runCapsInput(map[string]int{"short": 1440, "long": 1440, "missing": 1440})
+	capped.MaxLifetimeMinutes = 20
+	o = Run(capped)
+	for _, id := range []string{"short", "long", "missing"} {
+		eq(t, fitOf(o, id).Fits, true)
+	}
+	eq(t, hasWarning(o, WarningPastMaxLifetime), false)
+}
+
+func TestPastMaxLifetimeFromRunCaps(t *testing.T) {
+	message := func(o Output) string {
+		i := slices.IndexFunc(o.Warnings, func(w Warning) bool {
+			return w.Code == WarningPastMaxLifetime
+		})
+		if i < 0 {
+			return ""
+		}
+		return o.Warnings[i].Message
+	}
+	in := runCapsInput(map[string]int{"short": 50, "long": 110, "missing": 30})
+	in.Request.Minutes = 130
+	eq(t, message(Run(in)), "Needs 130 minutes, the longest run on sale is 110 minutes")
+	in.Request.Minutes = 60
+	eq(t, message(Run(in)), "Needs 60 minutes, whole extensions on some packages pass the "+
+		"longest run on sale, 110 minutes")
+	in.Request.Minutes = 30
+	eq(t, message(Run(in)), "")
+}
+
 func TestWarningCodeNames(t *testing.T) {
 	b, err := json.Marshal(Warning{Code: WarningContextAssumed})
 	eq(t, [2]any{string(b), err}, [2]any{`{"code":"CONTEXT_ASSUMED","message":""}`, error(nil)})

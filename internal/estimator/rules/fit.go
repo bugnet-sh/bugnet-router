@@ -189,7 +189,7 @@ func (e *eval) contextFit(p catalog.Package, pa path, memShort, gpuMemShort bool
 }
 
 // extension is the cheapest extension of p and how many cover the minutes, with pastLifetime
-// set when they exist but pass the longest lifetime on sale
+// set when they exist but pass the longest run p's servers take
 func (e *eval) extension(p catalog.Package, minutes int) (q catalog.Package, n int, ok,
 	pastLifetime bool) {
 	var exts []catalog.Package
@@ -206,10 +206,26 @@ func (e *eval) extension(p catalog.Package, minutes int) (q catalog.Package, n i
 	})
 	q = exts[0]
 	n = int(ceilDiv(int64(minutes-p.Minutes), int64(q.Minutes)))
-	if limit := e.in.MaxLifetimeMinutes; limit > 0 && p.Minutes+n*q.Minutes > limit {
+	if run := p.Minutes + n*q.Minutes; e.in.RunCaps != nil {
+		if run > max(e.in.RunCaps[p.ID], p.Minutes) {
+			return catalog.Package{}, 0, false, true
+		}
+	} else if limit := e.in.MaxLifetimeMinutes; limit > 0 && run > limit {
 		return catalog.Package{}, 0, false, true
 	}
 	return q, n, true, false
+}
+
+// longestRun is the longest run on sale in minutes, 0 when unlimited
+func (in Input) longestRun() int {
+	if in.RunCaps == nil {
+		return in.MaxLifetimeMinutes
+	}
+	longest := 0
+	for _, m := range in.RunCaps {
+		longest = max(longest, m)
+	}
+	return longest
 }
 
 /* Gates */
@@ -289,7 +305,7 @@ func (e *eval) gates(f Floor, fits []Fit) []Warning {
 	if e.docker && !e.imagesHaveDocker() {
 		add(WarningNeedsDocker, "Docker is not installed in the sandbox image")
 	}
-	switch limit := e.in.MaxLifetimeMinutes; {
+	switch limit := e.in.longestRun(); {
 	case limit > 0 && f.Minutes > limit:
 		add(WarningPastMaxLifetime, "Needs %d minutes, the longest run on sale is %d minutes",
 			f.Minutes, limit)

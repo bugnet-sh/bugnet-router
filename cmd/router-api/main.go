@@ -262,7 +262,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg config.Config, read vkinfo
 		ReadyTimeouts:    cfg.ReadyTimeouts,
 		GPUPlacingBudget: cfg.GPUPlacingBudget,
 	})
-	est, err := buildEstimator(ctx, log, cfg, st, vk, cat, reg)
+	est, err := buildEstimator(ctx, log, cfg, st, vk, cat)
 	if err != nil {
 		return err
 	}
