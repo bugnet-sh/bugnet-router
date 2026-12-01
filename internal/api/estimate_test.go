@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"encoding/json"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -435,6 +436,25 @@ func TestEstimateMaxWindowPerServer(t *testing.T) {
 	// boat's lifetime still counts the extensions
 	eq(t, trio(o), []any{true, uint32(5), morePkg, int64(3355 + 5*3300)})
 	eq(t, e.windowQuotes(t, q.GetEstimateId()), map[string]store.Quote{})
+}
+
+func TestEstimateRunCapsMarkPackagesNoServerTakes(t *testing.T) {
+	s := newServers(t, rate{"boat", boatRate}, rate{"e2b", e2bRate})
+	e := newEnv(t, liveOptions(s))
+	q := e.scriptQuote(t, minutesOf(60))
+	var raw []byte
+	if err := e.pool.QueryRow(t.Context(), `select inputs from estimates where id = $1`,
+		uuid.MustParse(q.GetEstimateId())).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var in struct {
+		RunCaps map[string]int `json:"run_caps"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		t.Fatal(err)
+	}
+	// No CPU server takes the GPU package, so its cap is 0, not its own 10 minutes
+	eq(t, []any{in.RunCaps[gpuPkg], in.RunCaps[smallPkg] >= 120}, []any{0, true})
 }
 
 func TestEstimateStoresWindowQuotes(t *testing.T) {

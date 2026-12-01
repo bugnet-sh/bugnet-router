@@ -378,8 +378,9 @@ func TestRunCapsPerPackage(t *testing.T) {
 		ShortOn: []Dimension{DimensionMinutes}})
 	eq(t, fitOf(o, "long"), Fit{PackageID: "long", Fits: true, ExtensionsNeeded: 5,
 		ExtensionPackageID: "long-more", TotalPriceMicros: 3355 + 5*3300})
-	eq(t, fitOf(o, "missing"), Fit{PackageID: "missing", TotalPriceMicros: 3355,
-		ShortOn: []Dimension{DimensionMinutes}})
+	// A package missing from the caps has no server, so no lifetime bounds it
+	eq(t, fitOf(o, "missing"), Fit{PackageID: "missing", Fits: true, ExtensionsNeeded: 5,
+		ExtensionPackageID: "missing-more", TotalPriceMicros: 3355 + 5*3300})
 	eq(t, hasWarning(o, WarningPastMaxLifetime), true)
 
 	// Without caps the global limit applies, unlimited at 0
@@ -422,6 +423,72 @@ func TestPastMaxLifetimeFromRunCaps(t *testing.T) {
 		"longest run on sale, 110 minutes")
 	in.Request.Minutes = 30
 	eq(t, message(Run(in)), "")
+}
+
+// pastLifetime is the PAST_MAX_LIFETIME message of o, empty when it has none
+func pastLifetime(o Output) string {
+	i := slices.IndexFunc(o.Warnings, func(w Warning) bool {
+		return w.Code == WarningPastMaxLifetime
+	})
+	if i < 0 {
+		return ""
+	}
+	return o.Warnings[i].Message
+}
+
+// gpuCapsInput is a CPU and a GPU 10-minute package with an extension each
+func gpuCapsInput(req Request, caps map[string]int) Input {
+	cpu := provider.Resources{VCPU: 2, MemoryMiB: 2048, DiskGiB: 10}
+	gpu := provider.Resources{VCPU: 8, MemoryMiB: 32768, DiskGiB: 50, GPUCount: 1,
+		GPUMemoryGiB: 24}
+	pkgs := []catalog.Package{
+		{ID: "cpu", Resources: cpu, Minutes: 10},
+		{ID: "cpu-more", Resources: cpu, Minutes: 10, ExtensionOf: "cpu"},
+		{ID: "gpu", Resources: gpu, Minutes: 10},
+		{ID: "gpu-more", Resources: gpu, Minutes: 10, ExtensionOf: "gpu"},
+	}
+	return Input{Request: req, Catalog: pkgs, RunCaps: caps, Prices: map[string]int64{
+		"cpu": 3355, "cpu-more": 3300, "gpu": 66_734, "gpu-more": 66_000}}
+}
+
+func TestPastMaxLifetimeLeavesGPUPackagesOutOfCPUWork(t *testing.T) {
+	script := func(minutes int) Request {
+		return Request{Workload: WorkloadScript, Minutes: minutes}
+	}
+	// A GPU package that ends sooner, or that no server takes, says nothing of CPU work
+	for _, gpuCap := range []int{110, 0} {
+		in := gpuCapsInput(script(120), map[string]int{"cpu": 1440, "gpu": gpuCap})
+		eq(t, fitOf(Run(in), "cpu").Fits, true)
+		eq(t, pastLifetime(Run(in)), "")
+	}
+	in := gpuCapsInput(script(1500), map[string]int{"cpu": 1440, "gpu": 110})
+	eq(t, pastLifetime(Run(in)), "Needs 1500 minutes, the longest run on sale is 1440 minutes")
+	// GPU work reads the GPU packages' runs alone
+	gpuWork := Request{Workload: WorkloadScript, Minutes: 130, Needs: []Need{NeedGPU}}
+	in = gpuCapsInput(gpuWork, map[string]int{"cpu": 1440, "gpu": 110})
+	eq(t, pastLifetime(Run(in)), "Needs 130 minutes, the longest run on sale is 110 minutes")
+}
+
+func TestPastMaxLifetimeLeavesOutPackagesNoServerTakes(t *testing.T) {
+	in := runCapsInput(map[string]int{"short": 0, "long": 1440, "missing": 1440})
+	o := Run(in)
+	// A package no server takes is off sale, so no lifetime keeps it short
+	eq(t, fitOf(o, "short"), Fit{PackageID: "short", Fits: true, ExtensionsNeeded: 5,
+		ExtensionPackageID: "short-more", TotalPriceMicros: 3355 + 5*3300})
+	eq(t, pastLifetime(o), "")
+	in = runCapsInput(map[string]int{"short": 0, "long": 50, "missing": 0})
+	eq(t, pastLifetime(Run(in)), "Needs 60 minutes, the longest run on sale is 50 minutes")
+	// With nothing on sale the answer is BUSY, as before run caps
+	in = runCapsInput(map[string]int{"short": 0, "long": 0, "missing": 0})
+	o = Run(in)
+	rec := Recommend(in, o, func(string) bool { return false })
+	eq(t, []any{pastLifetime(o), rec.PackageID, hasWarningIn(rec.Warnings, WarningBusy)},
+		[]any{"", "long", true})
+}
+
+// hasWarningIn is whether ws holds a warning of code c
+func hasWarningIn(ws []Warning, c WarningCode) bool {
+	return slices.ContainsFunc(ws, func(w Warning) bool { return w.Code == c })
 }
 
 func TestWarningCodeNames(t *testing.T) {

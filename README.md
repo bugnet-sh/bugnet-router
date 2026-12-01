@@ -947,8 +947,11 @@ and `source_read`. A GitHub or Hugging Face source that was read also sets `sour
 The extension counts, `fits`, `extensions_needed` and `total_price_micros`, count the start
 package's own minutes plus extensions against that package's own servers. The router hands the
 rules `run_caps`, for each start package the longest run in its minutes that a free server of the
-package takes, else one it lands on, else its own minutes, and never one cap over every provider.
-A floor past a package's run cap leaves it short on minutes. Each stored estimate keeps its
+package takes, else one it lands on, else 0, and never one cap over every provider. A floor past a
+package's run cap leaves it short on minutes. A cap of 0 means no server takes the package now:
+it is off sale, no lifetime bounds its extensions, and the recommendation turns it away as BUSY.
+`PAST_MAX_LIFETIME` and its longest run count only the packages that serve the floor: GPU packages
+for GPU work, and CPU packages for CPU work that one fits. Each stored estimate keeps its
 `run_caps`, so a replay counts the same.
 
 `bugnet-dev estimate --replay ID` fetches the stored estimate through `OperatorService`'s

@@ -101,6 +101,7 @@ func (e *eval) fits(f Floor) []Fit {
 			256))
 	}
 	var out []Fit
+	var capped []bool
 	cpuFits := false
 	for _, p := range startPackages(e.in.Catalog) {
 		hasGPU := p.Resources.GPUCount > 0
@@ -108,21 +109,32 @@ func (e *eval) fits(f Floor) []Fit {
 		if f.GPU == GPURequired || f.GPU == GPURecommended && hasGPU {
 			pa = gpuPath
 		}
-		fit := e.fit(p, pa, f)
+		fit, c := e.fit(p, pa, f)
 		cpuFits = cpuFits || fit.Fits && !hasGPU
-		out = append(out, fit)
+		out, capped = append(out, fit), append(capped, c)
 	}
-	if f.GPU == GPUNone && cpuFits {
-		for i, p := range startPackages(e.in.Catalog) {
-			if p.Resources.GPUCount > 0 {
-				out[i].Fits = false
-			}
+	for i, p := range startPackages(e.in.Catalog) {
+		if f.GPU == GPUNone && cpuFits && p.Resources.GPUCount > 0 {
+			out[i].Fits = false
 		}
+		e.lifetimeCapped = e.lifetimeCapped || capped[i] && serves(p, f, cpuFits)
 	}
 	return out
 }
 
-func (e *eval) fit(p catalog.Package, pa path, f Floor) Fit {
+// serves is whether p can be the package for f, GPU packages left out of CPU work a CPU one fits
+func serves(p catalog.Package, f Floor, cpuFits bool) bool {
+	switch f.GPU {
+	case GPURequired:
+		return p.Resources.GPUCount > 0
+	case GPUNone:
+		return p.Resources.GPUCount == 0 || !cpuFits
+	}
+	return true
+}
+
+// fit is p's fit to f, and whether a server's lifetime alone keeps p short on minutes
+func (e *eval) fit(p catalog.Package, pa path, f Floor) (Fit, bool) {
 	r := p.Resources
 	fit := Fit{PackageID: p.ID, TotalPriceMicros: e.in.price(p)}
 	short := func(d Dimension) { fit.ShortOn = append(fit.ShortOn, d) }
@@ -160,10 +172,7 @@ func (e *eval) fit(p catalog.Package, pa path, f Floor) Fit {
 		}
 	}
 	fit.Fits = len(fit.ShortOn) == 0
-	if capped && len(fit.ShortOn) == 1 {
-		e.lifetimeCapped = true
-	}
-	return fit
+	return fit, capped && len(fit.ShortOn) == 1
 }
 
 // contextFit is the largest context the package holds when memory alone falls short
@@ -206,7 +215,8 @@ func (e *eval) extension(p catalog.Package, minutes int) (q catalog.Package, n i
 	q = exts[0]
 	n = int(ceilDiv(int64(minutes-p.Minutes), int64(q.Minutes)))
 	if run := p.Minutes + n*q.Minutes; e.in.RunCaps != nil {
-		if run > max(e.in.RunCaps[p.ID], p.Minutes) {
+		// A package no server takes is off sale, so no lifetime bounds its extensions
+		if c := e.in.RunCaps[p.ID]; c > 0 && run > max(c, p.Minutes) {
 			return catalog.Package{}, 0, false, true
 		}
 	} else if limit := e.in.MaxLifetimeMinutes; limit > 0 && run > limit {
@@ -215,14 +225,16 @@ func (e *eval) extension(p catalog.Package, minutes int) (q catalog.Package, n i
 	return q, n, true, false
 }
 
-// longestRun is the longest run on sale in minutes, 0 when unlimited
-func (in Input) longestRun() int {
-	if in.RunCaps == nil {
-		return in.MaxLifetimeMinutes
+// longestRun is the longest run on sale among the packages that serve f, 0 for none or unlimited
+func (e *eval) longestRun(f Floor, cpuFits bool) int {
+	if e.in.RunCaps == nil {
+		return e.in.MaxLifetimeMinutes
 	}
 	longest := 0
-	for _, m := range in.RunCaps {
-		longest = max(longest, m)
+	for _, p := range startPackages(e.in.Catalog) {
+		if serves(p, f, cpuFits) {
+			longest = max(longest, e.in.RunCaps[p.ID])
+		}
 	}
 	return longest
 }
@@ -304,7 +316,7 @@ func (e *eval) gates(f Floor, fits []Fit) []Warning {
 	if e.docker && !e.imagesHaveDocker() {
 		add(WarningNeedsDocker, "Docker is not installed in the sandbox image")
 	}
-	switch limit := e.in.longestRun(); {
+	switch limit := e.longestRun(f, cpuFits); {
 	case limit > 0 && f.Minutes > limit:
 		add(WarningPastMaxLifetime, "Needs %d minutes, the longest run on sale is %d minutes",
 			f.Minutes, limit)

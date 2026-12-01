@@ -434,9 +434,8 @@ func (s *Server) Estimate(
 	runCaps := make(map[string]int, len(starts))
 	for _, pkg := range starts {
 		reach[pkg.ID] = s.reachOf(pkg, need, free[pkg.ID])
-		// A package always runs its own minutes, even where nothing lands it
-		runCaps[pkg.ID] = max(s.d.Engine.MaxWindow(reach[pkg.ID], pkg.Minutes, longestRun),
-			pkg.Minutes)
+		// 0 marks a package no server takes, which the estimator still sells for its own minutes
+		runCaps[pkg.ID] = s.d.Engine.MaxWindow(reach[pkg.ID], pkg.Minutes, longestRun)
 	}
 	ans, err := s.d.Estimator.Estimate(ctx, estimator.Request{
 		Source: m.GetSource(), Workload: workloadOf(m.GetWorkload()),

@@ -12,7 +12,7 @@ import (
 )
 
 // Version names the rule set, any change to a rule or a constant bumps it
-const Version = "est-2026.12.1"
+const Version = "est-2026.12.2"
 
 const (
 	mib = int64(1) << 20
@@ -178,7 +178,7 @@ type Input struct {
 	Images []Image
 	// MaxLifetimeMinutes is the longest run on sale, 0 when unlimited, unread while RunCaps is set
 	MaxLifetimeMinutes int
-	// RunCaps is each start package's longest run in minutes net of the slack, nil in an old row
+	// RunCaps is each start package's longest run net of the slack, 0 when no server takes it
 	RunCaps map[string]int
 	// Prices is the price of each package for this answer, a package missing from it keeps its
 	// fixed price
@@ -307,7 +307,7 @@ type eval struct {
 	// ranOutPackage and ranOutMiB name the largest package the push cleared
 	ranOutPackage string
 	ranOutMiB     int
-	// lifetimeCapped is set when the lifetime alone keeps some package short on minutes
+	// lifetimeCapped is set when the lifetime alone keeps a package that serves the floor short
 	lifetimeCapped bool
 }
 

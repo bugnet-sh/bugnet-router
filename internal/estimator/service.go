@@ -104,7 +104,7 @@ type Request struct {
 	Available func(packageID string) bool
 	// Prices is each package's price for this answer, a missing package keeping its fixed price
 	Prices map[string]int64
-	// RunCaps is the longest run in minutes each start package's servers take, net of the slack
+	// RunCaps is each start package's longest run in minutes net of the slack, 0 for no server
 	RunCaps map[string]int
 }
 
