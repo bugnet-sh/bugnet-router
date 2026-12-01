@@ -188,8 +188,7 @@ func (e *eval) contextFit(p catalog.Package, pa path, memShort, gpuMemShort bool
 	return int(ctx), true
 }
 
-// extension is the cheapest extension of p and how many cover the minutes, with pastLifetime
-// set when they exist but pass the longest run p's servers take
+// extension is p's cheapest extension and how many cover minutes, pastLifetime past p's run cap
 func (e *eval) extension(p catalog.Package, minutes int) (q catalog.Package, n int, ok,
 	pastLifetime bool) {
 	var exts []catalog.Package

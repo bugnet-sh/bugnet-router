@@ -432,8 +432,7 @@ func TestEstimateTakesHandedPrices(t *testing.T) {
 	}
 }
 
-// a request's run caps are stored with the inputs and replayed, and a row without them replays
-// under the global limit
+// run caps are stored with the inputs and replayed, a row without them under the global limit
 func TestRunCapsSurviveReplay(t *testing.T) {
 	r := newRig(t, nil, nil)
 	fitOf := func(o rules.Output, id string) rules.Fit {

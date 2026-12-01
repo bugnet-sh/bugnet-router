@@ -176,11 +176,9 @@ type Input struct {
 	Catalog []catalog.Package
 	// Images holds every configured provider's manifest
 	Images []Image
-	// MaxLifetimeMinutes is the longest run any provider allows, 0 when unlimited, read only
-	// when RunCaps is nil
+	// MaxLifetimeMinutes is the longest run on sale, 0 when unlimited, unread while RunCaps is set
 	MaxLifetimeMinutes int
-	// RunCaps is the longest run in minutes each start package's servers take, net of the
-	// slack, nil only in a row stored before it
+	// RunCaps is each start package's longest run in minutes net of the slack, nil in an old row
 	RunCaps map[string]int
 	// Prices is the price of each package for this answer, a package missing from it keeps its
 	// fixed price
