@@ -953,8 +953,7 @@ func (e *env) sessionMinutes(t *testing.T, id uuid.UUID) map[string]int {
 	return out
 }
 
-// ranFor checks a ready start of minutes of a 10-minute package: its paid seconds, its lifetime
-// at create and at ready, its deadline, deadline job and ready event, budgets and session events
+// ranFor checks a ready start of minutes: seconds, lifetimes, deadline, budgets and events
 func (e *env) ranFor(
 	t *testing.T, p store.Placement, root string, asked []time.Duration, minutes int,
 ) {

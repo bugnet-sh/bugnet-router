@@ -402,8 +402,7 @@ func (e *env) holdGPUWindow(t *testing.T, minutes int, cost, price, hourly int64
 	return id
 }
 
-// An hour at $0.28 costs 280,000 and the 7-minute start once 32,667, 312,667 priced at 343,934;
-// at $0.30 it is 300,000 and 35,000, priced at 368,500
+// An hour and the 7-minute start cost 312,667 at $0.28, priced 343,934; at $0.30 priced 368,500
 const (
 	gpuHourCost      = 312_667
 	gpuHourPrice     = 343_934
