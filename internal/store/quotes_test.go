@@ -251,6 +251,14 @@ func TestWindowQuotesAreIndependent(t *testing.T) {
 	if _, ok, err := s.QuoteFor(ctx, id, "small-10m", 30, time.Hour); err != nil || ok {
 		t.Fatalf("a window nobody quoted = %v, %v", ok, err)
 	}
+	if _, ok, err := s.ClaimQuote(ctx, id, "small-10m", 60, "order-c", 3355,
+		time.Hour); err != nil || ok {
+		t.Fatalf("order C's short window claim = %v, %v", ok, err)
+	}
+	window, ok, err = s.QuoteFor(ctx, id, "small-10m", 60, time.Hour)
+	if err != nil || !ok || window.OrderID != "" {
+		t.Fatalf("window quote after a short claim = %+v, %v, %v", window, ok, err)
+	}
 	got, ok, err := s.ClaimQuote(ctx, id, "small-10m", 60, "order-a", 19855, time.Hour)
 	if err != nil || !ok || got.OrderID != "order-a" || got.Minutes != 60 ||
 		got.PriceMicros != 19855 {
@@ -263,10 +271,6 @@ func TestWindowQuotesAreIndependent(t *testing.T) {
 	if _, ok, err := s.ClaimQuote(ctx, id, "small-10m", 60, "order-b", 19855,
 		time.Hour); err != nil || ok {
 		t.Fatalf("order B's window claim = %v, %v", ok, err)
-	}
-	if _, ok, err := s.ClaimQuote(ctx, id, "small-10m", 60, "order-c", 3355,
-		time.Hour); err != nil || ok {
-		t.Fatalf("order C's short window claim = %v, %v", ok, err)
 	}
 	if err := s.PutQuotes(ctx, id, []store.Quote{windowQuote("x", -10, 1)}); err == nil {
 		t.Fatal("a quote of negative minutes was stored")
