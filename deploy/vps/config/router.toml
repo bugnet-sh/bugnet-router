@@ -74,7 +74,7 @@ markup = 0.10
 quote_hold = "45m"
 quote_rise_micros = 30000
 max_window = "120m"       # founder pick 2 a, 2026-12-01
-max_gpu_window = "110m"   # founder pick 2 a, 2026-12-01
+max_gpu_window = "10m"    # founder F1 c, 2026-12-01: off until a Lium top-up
 
 [pricing.overhead]
 boat = "10s"

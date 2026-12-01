@@ -83,7 +83,7 @@ func TestProductionWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg, cfg := productionRegistry(t)
-	if want := (catalog.Windows{CPU: 120, GPU: 110}); cfg.Pricing.Windows != want {
+	if want := (catalog.Windows{CPU: 120, GPU: 10}); cfg.Pricing.Windows != want {
 		t.Fatalf("production windows %+v, want %+v", cfg.Pricing.Windows, want)
 	}
 	e := placement.New(reg, upHealth{}, nil)
@@ -92,6 +92,7 @@ func TestProductionWindows(t *testing.T) {
 		caps[p.Name()] = reg.Capabilities(p)
 	}
 	lium, ok := caps["lium"]
+	// Lium already runs the 110-minute window a top-up would turn on
 	if !ok || lium.MaxLifetime < 110*time.Minute+placement.LifetimeSlack {
 		t.Errorf("lium runs %s at most, want 110m and the slack", lium.MaxLifetime)
 	}
@@ -112,7 +113,7 @@ func TestProductionWindows(t *testing.T) {
 		}
 		if p.Resources.GPUCount > 0 {
 			// Lium prices each live node, so the window is held to its lifetime alone
-			if w.Minutes != 110 || placement.LongestRun(lium.MaxLifetime, p.Minutes, top) != top {
+			if w.Minutes != top || placement.LongestRun(lium.MaxLifetime, p.Minutes, top) != top {
 				t.Errorf("package %s's %d-minute window does not fit lium", p.ID, w.Minutes)
 			}
 			continue
