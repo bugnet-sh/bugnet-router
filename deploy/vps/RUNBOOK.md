@@ -87,13 +87,14 @@ or, for Payments and the gateway, a release of that service.
 | Switch | State | Where |
 | --- | --- | --- |
 | Placement providers | boat, e2b, boxd; lium for GPU packages alone (since 2026-11-17) | `router.toml` `providers`, `gpu_order = ["lium"]` |
-| GPU (Lium) | 8 single-GPU sizes T4 to H100, 3 pods at most, never secrets, previews or SSH; the Lium balance pays every run and must cover 15 minutes of each slot | `[lium]`, `[[lium.sizes]]`, `[images.lium]`; `LIUM_API_KEY`, `LIUM_SSH_SEED` in `router.env` |
+| GPU (Lium) | 8 single-GPU sizes T4 to H100, 3 pods at most, never secrets, previews or SSH; the Lium balance pays every run and must cover each pod's time to removal and each slot's sold window, at least 15 minutes each. From the windows release one start can prepay up to `max_gpu_window` (110 minutes): about $17.40 with no pod and $34 with three H100 windows running (F1). The founder chose no top-up on 2026-12-01, which means `max_gpu_window = "10m"` at the ship, GPU windows off and today's 15 minutes | `[lium]`, `[[lium.sizes]]`, `[images.lium]`; `LIUM_API_KEY`, `LIUM_SSH_SEED` in `router.env` |
 | Previews | boat, e2b, boxd | `[previews] providers` |
 | Sealed secrets and x402 | boat, e2b, boxd (x402 pays only on a provider listed here) | `[secrets] providers` |
 | SSH into a sandbox | off: no provider | `[ssh] providers = []` |
 | x402 | on in the router, the gateway and Payments | `[x402] enabled`; gateway `[x402]`; Payments `[x402]` |
 | x402 shared hosts | none: the 13 reviewed services each have their own host | `[x402] allowed_shared_hosts`, written from `/etc/bugnet/router-x402-index.json` |
 | Prices | official cost + 10%, a live quote held 45 minutes | `[pricing]`, `[pricing.overhead]` |
+| Start windows | from the windows release: one payment buys 10 to 120 minutes of a CPU package, 10 to 110 of a GPU package, priced by the same rule over the window; no user can buy one until Payments turns `minutes_claim` on | `[pricing] max_window`, `max_gpu_window` |
 | Hedged starts | off (pricing D5) | `[hedge] enabled = false` |
 | Warm pools | none | no `[pools]` table |
 | Reserve | built; the gateway never calls it | none |
@@ -101,7 +102,7 @@ or, for Payments and the gateway, a release of that service.
 | Provider webhooks | off | no `[hooks]` table |
 | Loopback rule for egress 9443 | on since 2026-11-17: haproxy and the router only (pick 3a) | `bugnet-nft.service`; `check.sh loopback` |
 | Router backups | the database and `/etc/bugnet/keys` every night at 03:15 UTC and before each deploy, encrypted with age (pick 2a) | `bugnet-router-backup.timer`; section 5.7 |
-| Payments `[router]` claims | on: `get_order`, `check_payer`, `token_payer_claims`, `allowance_claim`, `token_issued_at`, `fee_claim` (since 2026-11-14 01:19 UTC) | `/etc/bugnet/payments.toml` `[router]` |
+| Payments `[router]` claims | on: `get_order`, `check_payer`, `token_payer_claims`, `allowance_claim`, `token_issued_at`, `fee_claim` (since 2026-11-14 01:19 UTC); `minutes_claim` off until the windows release is live, then Payments turns it on (bugnet-04) | `/etc/bugnet/payments.toml` `[router]` |
 | Paying by address (deposits) | on since 2026-11-12 | `/etc/bugnet/payments.toml` `[deposits]` |
 
 ## 2. First-time server setup
@@ -312,6 +313,11 @@ One `ship.sh` run ships all of them: it builds `router-api`, `router-worker`, `b
    mismatch: a checkout with an `origin/deploy/prod` must sit exactly on it, and every checkout
    must contain the canonical checkout's `HEAD`. `--allow-mixed` ships anyway with a warning;
    use it only as a last resort.
+5. **Proto first for windows.** The windows release reads `PricePackageRequest.minutes` and the
+   `PackageOption` window fields, which came in with proto b9e2fd9. `lanes/c1/proto` `deploy/prod`
+   (0ef6c07 until then) must first fast-forward to the proto `feat/router-v1-rest` head that holds
+   b9e2fd9, and be pushed, or `ship.sh --check-heads` fails. Run `go vet ./...` in
+   `lanes/c1/edges` after it.
 
 ### 5.2 First time only
 
@@ -530,6 +536,9 @@ sudo systemctl restart 'bugnet-secrets@*'
   hand (section 7.1).
 - E2B is in `secrets.providers` since 2026-11-10, when its templates got the production egress
   CA. A rebuilt template must bake the same CA, or E2B leaves that list again.
+- `[pricing] max_window = "10m"` turns start windows off for every CPU package, and
+  `max_gpu_window = "10m"` for every GPU package, with a settings ship and no release. A start
+  of a package's own minutes sells as before, and a windowed order is refused and refunded.
 - `config/mining-pools.txt` is the list `harden` blocks, installed as
   `/etc/bugnet/mining-pools.txt`. Refresh it about monthly: run `deploy/vps/mining-pools.py` on
   the Mac, read what it printed, commit, and ship. Add or remove pool hosts in
@@ -984,6 +993,12 @@ git -C lanes/c1/router diff <old commit>..<new commit> -- migrations/
 If one drops or renames a column or table, or adds `NOT NULL` without a default, do not roll
 back; ship a fix forward. Never run a Down migration in production.
 
+Before rolling the router back below the windows release, turn Payments `[router] minutes_claim`
+off and wait for it to be live. A router before that release refuses every token that carries
+`minutes`, so each windowed start would be refused after payment and wait for Payments' unredeemed
+refund. Its migration 00031 only adds the table `price_window_quotes`, so the rollback itself is
+allowed.
+
 ### 10.2 Payments
 
 With the old tarball still in `~/bugnet-payments-release`, the script switches back (it skips
@@ -1082,6 +1097,8 @@ Before:
 - [ ] The four `lanes/c1` checkouts on `deploy/prod`, pushed, trees clean
       (`ship.sh --check-heads` prints `ok` four times).
 - [ ] Payments tarball: `grep -c` printed `0`.
+- [ ] Payments `[router] minutes_claim` matches the router: on only while a release with start
+      windows runs.
 
 Router side:
 
