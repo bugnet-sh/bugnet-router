@@ -58,6 +58,19 @@ type Claims struct {
 	FeeMicros int64 `json:"fee_micros,omitempty"`
 	// IssuedAt is when Payments signed the token after settlement, the start of the 5 s target
 	IssuedAt *time.Time `json:"issued_at,omitempty"`
+	// Minutes is the paid minutes of a start, nil for its package's own; start tokens only
+	Minutes *int `json:"minutes,omitempty"`
+}
+
+// maxMinutes is the longest minutes claim, since Payments signs at most 1440
+const maxMinutes = 1440
+
+// WindowMinutes is the start's paid minutes, own when the token claims none
+func (c Claims) WindowMinutes(own int) int {
+	if c.Minutes == nil {
+		return own
+	}
+	return *c.Minutes
 }
 
 // paidWindow is how long before an order arrives its issued_at still counts as the payment time
@@ -135,7 +148,7 @@ func Verify(pub ed25519.PublicKey, token string, now time.Time) (Claims, error) 
 	return c, nil
 }
 
-// payment reports whether the payment claims are well formed, each one optional
+// payment reports whether the payment and minutes claims are well formed, each one optional
 func payment(c Claims) bool {
 	for _, addr := range []string{c.Payer, c.FeePayer} {
 		if _, err := wallet.ParseSolana(addr); addr != "" && err != nil {
@@ -146,7 +159,10 @@ func payment(c Claims) bool {
 	if _, ok := solana.Signature(c.Tx); c.Tx != "" && !ok {
 		return false
 	}
-	if (c.AllowanceMicros != 0 || c.FeeMicros != 0) && c.Kind != KindStart {
+	if (c.AllowanceMicros != 0 || c.FeeMicros != 0 || c.Minutes != nil) && c.Kind != KindStart {
+		return false
+	}
+	if c.Minutes != nil && (*c.Minutes < 1 || *c.Minutes > maxMinutes) {
 		return false
 	}
 	if c.AllowanceMicros < 0 || c.AllowanceMicros > c.AmountMicros {

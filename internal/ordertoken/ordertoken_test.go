@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -282,6 +283,8 @@ func TestUnknownClaimsStillRefused(t *testing.T) {
 		`{"kind":"start","issued":"2026-11-04T12:00:00Z",` + exp + `}`,
 		`{"kind":"start","payer":"` + payerAddr + `","allowance":1,` + exp + `}`,
 		`{"kind":"start","fee":1,` + exp + `}`,
+		`{"kind":"start","minute":60,` + exp + `}`,
+		`{"kind":"start","window_minutes":60,` + exp + `}`,
 	} {
 		if _, err := Verify(pub, signRaw(priv, payload), now); !errors.Is(err, ErrMalformed) {
 			t.Errorf("%s: got %v, want ErrMalformed", payload, err)
@@ -330,6 +333,67 @@ func TestIssuedAtWindow(t *testing.T) {
 		got, ok := c.claims.PaidAt(created)
 		if !got.Equal(c.want) || ok != c.ok {
 			t.Errorf("%s: got %v %v, want %v %v", name, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestMinutesClaimRoundTrip(t *testing.T) {
+	pub, priv := keys(t)
+	s := start()
+	minutes := 60
+	s.Minutes = &minutes
+	tok, _ := Sign(priv, s)
+	got, err := Verify(pub, tok, now)
+	if err != nil || got.Minutes == nil || *got.Minutes != 60 {
+		t.Fatalf("start with minutes: %+v %v", got, err)
+	}
+	if w := got.WindowMinutes(10); w != 60 {
+		t.Fatalf("window minutes %d, want 60", w)
+	}
+}
+
+func TestTokenWithoutMinutesDecodesAsBefore(t *testing.T) {
+	pub, priv := keys(t)
+	tok, _ := Sign(priv, start())
+	if seg := strings.Split(tok, ".")[1]; strings.Contains(decode(t, seg), "minutes\"") {
+		t.Fatalf("a token without minutes sends the claim: %s", decode(t, seg))
+	}
+	got, err := Verify(pub, tok, now)
+	if err != nil || got.Minutes != nil || got != start() {
+		t.Fatalf("got %+v %v, want the claims as signed", got, err)
+	}
+	if w := got.WindowMinutes(10); w != 10 {
+		t.Fatalf("window minutes %d, want the package's own 10", w)
+	}
+}
+
+func TestMinutesClaimStartOnly(t *testing.T) {
+	pub, priv := keys(t)
+	e := start()
+	minutes := 60
+	e.Kind, e.HandleSHA256, e.Minutes = KindExtend, "ab", &minutes
+	tok, _ := Sign(priv, e)
+	if _, err := Verify(pub, tok, now); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("extend with minutes: %v", err)
+	}
+}
+
+func TestMinutesClaimBounds(t *testing.T) {
+	pub, priv := keys(t)
+	claim := func(v string) string {
+		return `{"order_id":"o","kind":"start","package_id":"p","amount_micros":1,` +
+			`"minutes":` + v + `,"expires_at":"2026-11-04T12:01:00Z"}`
+	}
+	for _, v := range []string{"0", "-10", "1441", "60.5", `"60"`, "6e1",
+		"99999999999999999999"} {
+		if _, err := Verify(pub, signRaw(priv, claim(v)), now); !errors.Is(err, ErrMalformed) {
+			t.Errorf("minutes %s: got %v, want ErrMalformed", v, err)
+		}
+	}
+	for _, v := range []int{1, 10, 1440} {
+		got, err := Verify(pub, signRaw(priv, claim(fmt.Sprint(v))), now)
+		if err != nil || got.Minutes == nil || *got.Minutes != v {
+			t.Errorf("minutes %d: %+v %v", v, got, err)
 		}
 	}
 }
