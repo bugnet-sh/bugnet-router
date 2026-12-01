@@ -12,6 +12,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -340,8 +341,8 @@ func Servers(
 				ID: pkg.ID, Minutes: int64(pkg.Minutes), PriceMicros: l.PriceMicros,
 			})
 			if caps.MaxLifetime > 0 {
-				run := longestRun(caps.MaxLifetime, pkg.Minutes)
-				*s.LongestRunMinutes = max(*s.LongestRunMinutes, run)
+				run := placement.LongestRun(caps.MaxLifetime, pkg.Minutes, math.MaxInt)
+				*s.LongestRunMinutes = max(*s.LongestRunMinutes, int64(run))
 			}
 		}
 	}
@@ -389,12 +390,6 @@ func newServer(
 		s.LongestRunMinutes = new(int64)
 	}
 	return s
-}
-
-// longestRun is the most whole runs of minutes that fit limit less the extend check's slack
-func longestRun(limit time.Duration, minutes int) int64 {
-	run := time.Duration(minutes) * time.Minute
-	return int64((limit-placement.LifetimeSlack)/run) * int64(minutes)
 }
 
 // gpu is nil without a GPU
