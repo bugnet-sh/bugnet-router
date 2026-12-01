@@ -94,7 +94,7 @@ or, for Payments and the gateway, a release of that service.
 | x402 | on in the router, the gateway and Payments | `[x402] enabled`; gateway `[x402]`; Payments `[x402]` |
 | x402 shared hosts | none: the 13 reviewed services each have their own host | `[x402] allowed_shared_hosts`, written from `/etc/bugnet/router-x402-index.json` |
 | Prices | official cost + 10%, a live quote held 45 minutes | `[pricing]`, `[pricing.overhead]` |
-| Start windows | from the windows release: one payment buys 10 to 120 minutes of a CPU package, 10 to 110 of a GPU package, priced by the same rule over the window; no user can buy one until Payments turns `minutes_claim` on | `[pricing] max_window`, `max_gpu_window` |
+| Start windows | from the windows release: one payment buys 10 to 120 minutes of a CPU package, priced by the same rule over the window. GPU windows ship off (`max_gpu_window = "10m"`, F1, see the Lium row): a GPU start stays 10 minutes until a Lium top-up and a settings ship raise it to 110. No user can buy a window until Payments turns `minutes_claim` on | `[pricing] max_window`, `max_gpu_window` |
 | Hedged starts | off (pricing D5) | `[hedge] enabled = false` |
 | Warm pools | none | no `[pools]` table |
 | Reserve | built; the gateway never calls it | none |
