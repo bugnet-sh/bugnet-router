@@ -411,6 +411,12 @@ func TestWithinLifetimeCountsFromSandboxCreatedAt(t *testing.T) {
 	if err := saga.WithinLifetime(c, provider.Ref{}, p, deadline); err == nil {
 		t.Fatal("a sandbox 30 minutes old was allowed 85 minutes")
 	}
+	// The provider counts from the creation's whole second, so the hour from born itself is over
+	born := time.Date(2026, 12, 1, 10, 0, 0, 400_000_000, time.UTC)
+	p = store.Placement{CreatedAt: born}
+	if err := saga.WithinLifetime(c, provider.Ref{}, p, born.Add(55*time.Minute)); err == nil {
+		t.Fatal("a deadline 400 ms past the hour from the creation's second was allowed")
+	}
 }
 
 // unparkFails is a local provider whose parked sandboxes cannot be woken once fail is set

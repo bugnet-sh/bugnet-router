@@ -536,10 +536,10 @@ func TestSpeculativePathRunsPrepareOnce(t *testing.T) {
 
 func TestSetLifetimeCappedAtMaxLifetime(t *testing.T) {
 	prov := newCapped(t, t.TempDir(), 21*time.Minute)
-	born := time.Now()
-	// A want past the limit is cut to the limit, one inside it stands
-	eq(t, saga.LifetimeUntil(prov, born, born.Add(30*time.Minute)).Equal(born.Add(21*time.Minute)),
-		true)
+	born := time.Date(2026, 12, 1, 10, 0, 0, 400_000_000, time.UTC)
+	// A want past the limit is cut to it from born's whole second, which adapters keep
+	eq(t, saga.LifetimeUntil(prov, born, born.Add(30*time.Minute)),
+		time.Date(2026, 12, 1, 10, 21, 0, 0, time.UTC))
 	eq(t, saga.LifetimeUntil(prov, born, born.Add(10*time.Minute)).Equal(born.Add(10*time.Minute)),
 		true)
 	unlimited := newLocal(t, local.Options{Name: "u"})

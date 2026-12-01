@@ -895,10 +895,11 @@ func (s *Saga) startMember(
 	return ref, nil
 }
 
-// LifetimeUntil is want, never past what the provider allows from the sandbox's creation
+// LifetimeUntil is want, never past what the provider allows from born's whole second
 func LifetimeUntil(prov provider.Provider, born time.Time, want time.Time) time.Time {
 	if life := prov.Capabilities().MaxLifetime; life > 0 && !born.IsZero() {
-		if limit := born.Add(life); want.After(limit) {
+		// Adapters keep a sandbox's creation to the second, and count the limit from that
+		if limit := born.Truncate(time.Second).Add(life); want.After(limit) {
 			return limit
 		}
 	}

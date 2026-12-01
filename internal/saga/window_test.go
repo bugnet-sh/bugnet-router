@@ -97,7 +97,7 @@ func TestFiftyMinuteWindowOnAnHourServerCannotExtend(t *testing.T) {
 	}
 }
 
-// limited lives at most limit from its sandbox's creation, refusing a later lifetime as invalid
+// limited lives at most limit from its sandbox's creation cut to the second, as adapters keep it
 type limited struct {
 	*local.Provider
 	limit time.Duration
@@ -130,7 +130,7 @@ func (l limited) Capabilities() provider.Capabilities {
 func (l limited) SetLifetime(ctx context.Context, ref provider.Ref, until time.Time) error {
 	l.mu.Lock()
 	*l.asked = append(*l.asked, until)
-	end := l.born.Add(l.limit)
+	end := l.born.Truncate(time.Second).Add(l.limit)
 	l.mu.Unlock()
 	if until.After(end) {
 		return &provider.Error{Code: provider.CodeInvalid, Err: errors.New("past its lifetime")}
@@ -153,9 +153,9 @@ func TestReadyAtTheLongestWindowKeepsTheProviderLifetime(t *testing.T) {
 	if !near(*p.Deadline, born.Add(116*time.Minute)) {
 		t.Fatalf("deadline %v, want 116 minutes after creation at %v", p.Deadline, born)
 	}
-	if len(asked) != 1 || asked[0].After(born.Add(2*time.Hour)) || !asked[0].After(*p.Deadline) {
-		t.Fatalf("lifetimes %v, want one after %v and by %v", asked, p.Deadline,
-			born.Add(2*time.Hour))
+	limit := born.Truncate(time.Second).Add(2 * time.Hour)
+	if len(asked) != 1 || asked[0].After(limit) || !asked[0].After(*p.Deadline) {
+		t.Fatalf("lifetimes %v, want one after %v and by %v", asked, p.Deadline, limit)
 	}
 	if warned(logs.String()) {
 		t.Fatalf("a warning was logged:\n%s", logs.String())

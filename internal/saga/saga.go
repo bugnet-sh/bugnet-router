@@ -1834,6 +1834,8 @@ func withinLifetime(
 	if p.SandboxCreatedAt != nil && p.SandboxCreatedAt.Before(born) {
 		born = *p.SandboxCreatedAt
 	}
+	// Adapters keep the creation to the second, so the provider's count starts at born's second
+	born = born.Truncate(time.Second)
 	if life := deadline.Add(lifetimeSlack).Sub(born); limit > 0 && life > limit {
 		// The limit can come from the settings file, so the refusal the caller sees leaves it out
 		return fmt.Errorf("%w: %v from creation", ErrExceedsLifetime, life.Round(time.Second))

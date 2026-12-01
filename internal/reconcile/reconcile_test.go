@@ -102,17 +102,19 @@ func TestFixLifetimeLeavesACappedLifetime(t *testing.T) {
 		expires  time.Duration // after the sandbox was made
 		pooled   time.Duration // how long the sandbox was made before its placement
 		want     []time.Duration
+		// whole counts want from the whole second the sandbox was made in
+		whole bool
 	}{
 		{"capped one minute short of the slack", 2*time.Hour + time.Minute - slack, 2 * time.Hour,
-			0, nil},
+			0, nil, false},
 		{"capped from a later attempt", 2*time.Hour + 2*time.Minute, 2*time.Hour + 6*time.Minute,
-			0, nil},
+			0, nil, false},
 		{"capped from a pooled sandbox's making", 2*time.Hour + time.Minute - slack,
-			2 * time.Hour, 30 * time.Minute, nil},
+			2 * time.Hour, 30 * time.Minute, nil, false},
 		{"past the slack comes down to it", time.Hour, 3 * time.Hour, 0,
-			[]time.Duration{time.Hour + slack}},
+			[]time.Duration{time.Hour + slack}, false},
 		{"short of the cap goes up to it", 2*time.Hour + time.Minute - slack, time.Hour, 0,
-			[]time.Duration{2 * time.Hour}},
+			[]time.Duration{2 * time.Hour}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			prov := &lifeProbe{limit: 2 * time.Hour}
@@ -121,9 +123,13 @@ func TestFixLifetimeLeavesACappedLifetime(t *testing.T) {
 			r.fixLifetime(t.Context(), prov, p, provider.Status{
 				State: provider.StateRunning, ExpiresAt: born.Add(c.expires),
 			})
+			from := born
+			if c.whole {
+				from = born.Truncate(time.Second)
+			}
 			var got []time.Duration
 			for _, at := range prov.asked {
-				got = append(got, at.Sub(born))
+				got = append(got, at.Sub(from))
 			}
 			eq(t, got, c.want)
 		})
