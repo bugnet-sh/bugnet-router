@@ -31,7 +31,7 @@ Owners are agent sessions, and a session's name changes when it restarts. When t
 
 | Part | Version |
 | --- | --- |
-| bugnet-router, bugnet-edges, bugnet-run, bugnet-proto | release `20261201-0943-29ba862`: `29ba862`, `109942f`, `3ddbadb`, `233441f` (deployed 2026-12-01 09:48Z from `deploy/prod` in `lanes/c1`; previous `20261201-0854-d38d9c4`, payment windows with migration 00031; GPU on Lium since `20261117-1724-d81e4a5`) |
+| bugnet-router, bugnet-edges, bugnet-run, bugnet-proto | release `20261201-1950-f0d0896`: `f0d0896`, `109942f`, `3ddbadb`, `233441f` (deployed 2026-12-01 19:56Z from `deploy/prod` in `lanes/c1`; payment windows with migration 00031 since `20261201-0854-d38d9c4`; GPU on Lium since `20261117-1724-d81e4a5`) |
 | Gateway | `8e64c44` (deployed 2026-12-01 05:49Z with internal `deploy/gateway/deploy.sh`; pay link fixes, payment windows built with `[payments] windows` off) |
 | Payments | `f88af40` (deployed 2026-11-16 06:59Z; router refunds under 1000 micros are kept, pricing D4) |
 | Website | `7ea89c6` (`bugnet-website@20261117T180039Z-7ea89c6`) |
