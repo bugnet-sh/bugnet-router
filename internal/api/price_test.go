@@ -630,6 +630,11 @@ func TestPricePackageWindowInvalid(t *testing.T) {
 			"package_id": c.pkg, "minutes": strconv.Itoa(int(c.minutes)),
 			"max_window_minutes": "120",
 		})
+		// A price query has paid nothing, so the message never says it did
+		var ce *connect.Error
+		eq(t, errors.As(err, &ce), true)
+		eq(t, ce.Message(), "saga: minutes are not a window of the package: "+
+			strconv.Itoa(int(c.minutes))+" minutes of "+c.pkg)
 	}
 }
 

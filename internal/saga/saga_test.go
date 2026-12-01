@@ -1035,7 +1035,7 @@ func TestWindowErrorNamesTheLongestWindow(t *testing.T) {
 	eq(t, past.Error(), "saga: 130 minutes of small-10m is past the longest window, 120")
 	bad := &saga.WindowError{PackageID: smallPkg, Minutes: 25, Err: saga.ErrBadWindow}
 	eq(t, bad.Error(),
-		"saga: paid minutes are not a window of the package: 25 minutes of small-10m")
+		"saga: minutes are not a window of the package: 25 minutes of small-10m")
 }
 
 func TestCreateWindowPastLifetimeFailsExceedsLifetime(t *testing.T) {

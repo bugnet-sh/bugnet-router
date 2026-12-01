@@ -16,13 +16,13 @@ const ReasonWindowInvalid = "window_invalid"
 // ReasonExceedsLifetime fails a start window over its class cap or every free server's lifetime
 const ReasonExceedsLifetime = "exceeds_lifetime"
 
-// ErrBadWindow means a start's paid minutes are not a window its package sells
-var ErrBadWindow = errors.New("saga: paid minutes are not a window of the package")
+// ErrBadWindow means a start's or a price query's minutes are not a window its package sells
+var ErrBadWindow = errors.New("saga: minutes are not a window of the package")
 
 // WindowError is a start window the router refused and the longest one a free server takes now
 type WindowError struct {
 	PackageID string
-	// Minutes is the window the order paid for
+	// Minutes is the window the order paid for or the price query asked about
 	Minutes int
 	// MaxWindowMinutes is the longest window of the package a free server takes, 0 for none
 	MaxWindowMinutes int
