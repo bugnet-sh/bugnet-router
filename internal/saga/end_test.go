@@ -878,3 +878,52 @@ func TestGuardHoldsAnEndInsideItsTransaction(t *testing.T) {
 	eq(t, err, nil)
 	eq(t, []string{sigs[0].Action, sigs[0].HeldClass}, []string{"held", "abuse"})
 }
+
+// windowPaid is a 60-minute start of small-10m with a 3,000 micro fee beside its allowance
+func windowPaid(order string) ordertoken.Claims {
+	c := windowFor(smallPkg, order, 6*smallPrice+1003000, 60)
+	c.AllowanceMicros, c.FeeMicros = 1000000, 3000
+	return c
+}
+
+func TestWindowRefundsAtTheWindowRate(t *testing.T) {
+	clk := &clock{}
+	e := endEnv(t, nil, clk, nil)
+	failed := saga.End{Reason: saga.ReasonProviderFailed, Actor: wallets.ActorRouter}
+	// 300,000 plus the 3,000 fee over 3,600 s is 84 a second
+	p, _ := e.startReady(t, windowPaid("order-1"))
+	o, err := e.store.OrderByID(t.Context(), "order-1")
+	eq(t, []any{o.AmountMicros, o.FeeMicros, o.SecondsBought, err},
+		[]any{int64(300000), int64(3000), int64(3600), nil})
+	clk.Advance(30 * time.Minute)
+	e.end(t, p.ID, failed)
+	ev, _ := e.terminated(t, p.ID)
+	unused := *ev.UnusedSeconds
+	eq(t, unused > 1790 && unused <= 1800, true)
+	eq(t, ev.Refunds, []saga.Refund{rf("order-1", 84*unused)})
+
+	// An extension bought first goes back first, its 600 s at 75 a second
+	p, h := e.startReady(t, windowPaid("order-2"))
+	if _, err := e.saga.Extend(t.Context(), h,
+		e.extendToken(t, "ext-2", morePkg, morePrice, h)); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(30 * time.Minute)
+	e.end(t, p.ID, failed)
+	ev, _ = e.terminated(t, p.ID)
+	unused = *ev.UnusedSeconds
+	eq(t, unused > 2390 && unused <= 2400, true)
+	eq(t, ev.Refunds, []saga.Refund{rf("ext-2", 75*600), rf("order-2", 84*(unused-600))})
+}
+
+func TestStopOfAWindowRefundsNothing(t *testing.T) {
+	e := endEnv(t, nil, nil, nil)
+	_, h := e.startReady(t, windowPaid("order-1"))
+	stopped, err := e.saga.Stop(t.Context(), h)
+	eq(t, err, nil)
+	ev, raw := e.terminated(t, stopped.ID)
+	eq(t, *ev.UnusedSeconds, int64(0))
+	eq(t, ev.Refunds, []saga.Refund{})
+	f := fields(t, raw)
+	eq(t, []string{f["unused_seconds"], f["refunds"]}, []string{"0", "[]"})
+}

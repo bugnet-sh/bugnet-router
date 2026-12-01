@@ -87,3 +87,18 @@ func TestFailedPlacementEndsItsSessionRecord(t *testing.T) {
 		e.sessionEnded(t, p.ID)
 	})
 }
+
+func TestSessionEventsCarryTheWindow(t *testing.T) {
+	e := newEnvWith(t, withSessions, newLocal(t, local.Options{Name: "a"}))
+	p, h := e.startReady(t, windowFor(smallPkg, "order-1", 6*smallPrice, 60))
+	if _, err := e.saga.Extend(t.Context(), h,
+		e.extendToken(t, "ext-1", morePkg, morePrice, h)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.saga.Stop(t.Context(), h); err != nil {
+		t.Fatal(err)
+	}
+	e.saga.Wait()
+	eq(t, e.sessionMinutes(t, p.ID),
+		map[string]int{"placed": 60, "ready": 60, "extended": 10, "ended": 60})
+}

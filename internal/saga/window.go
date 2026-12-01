@@ -7,6 +7,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/catalog"
 	"github.com/bugnet-sh/bugnet-router/internal/ordertoken"
 	"github.com/bugnet-sh/bugnet-router/internal/placement"
+	"github.com/bugnet-sh/bugnet-router/internal/store"
 )
 
 // ReasonWindowInvalid is the failure reason of a start whose paid minutes its package never sells
@@ -86,4 +87,16 @@ func (s *Saga) maxWindow(own catalog.Package, req placement.Requirements) int {
 func (s *Saga) startsNow(pkg catalog.Package, req placement.Requirements) bool {
 	_, err := s.d.Engine.Candidates(s.quoteInputs(pkg, req))
 	return err == nil
+}
+
+// StartPackage is p's package windowed to its start order's paid minutes, the catalog's for none
+func StartPackage(cat *catalog.Catalog, p store.Placement) catalog.Package {
+	pkg, _ := cat.Get(p.PackageID)
+	if pkg.ExtensionOf != "" || p.StartSeconds <= 0 || p.StartSeconds%60 != 0 {
+		return pkg
+	}
+	if cp, ok := pkg.Window(int(p.StartSeconds / 60)); ok {
+		return cp
+	}
+	return pkg
 }

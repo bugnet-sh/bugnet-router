@@ -56,7 +56,7 @@ func (s *Saga) sessionEnded(ctx context.Context, id uuid.UUID) {
 			"err", err)
 		return
 	}
-	pkg, _ := s.d.Catalog.Get(p.PackageID)
+	pkg := StartPackage(s.d.Catalog, p)
 	s.d.Sessions.Placement(ctx, id, sessions.PhaseEnded, pkg, p.Deadline,
 		sessions.EndedBecause(p.State, p.TerminationReason))
 }

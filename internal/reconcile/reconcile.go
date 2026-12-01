@@ -262,7 +262,7 @@ func Drifted(prov string, expires time.Time, deadline *time.Time, bound time.Dur
 	return abs(expires.Sub(deadline.Add(saga.LifetimeSlack))) > bound
 }
 
-// fixLifetime keeps the provider-side lifetime at the deadline plus the slack (CP 10.4). It never
+// fixLifetime sets the provider-side lifetime lifetimeFix asks for (CP 10.4). It never
 // acts on the reading alone: an extension holds the placement row until its new deadline commits.
 func (r *Reconciler) fixLifetime(
 	ctx context.Context, prov provider.Provider, p store.Placement, st provider.Status,
@@ -279,8 +279,8 @@ func (r *Reconciler) fixLifetime(
 		if cur.State != store.PlacementReady || cur.Deadline == nil {
 			return nil
 		}
-		want := cur.Deadline.Add(saga.LifetimeSlack)
-		if abs(st.ExpiresAt.Sub(want)) <= drift || !r.lifeDue(ctx, p) {
+		want, ok := lifetimeFix(prov, cur, st.ExpiresAt, drift)
+		if !ok || !r.lifeDue(ctx, p) {
 			return nil
 		}
 		sctx, cancel := context.WithTimeout(ctx, InspectTimeout)
@@ -296,6 +296,26 @@ func (r *Reconciler) fixLifetime(
 		r.d.Log.Warn("set lifetime from reconcile failed", "placement", p.ID,
 			"provider", p.Provider, "err", err)
 	}
+}
+
+// lifetimeFix is the lifetime p's sandbox needs in place of expires, false when expires will do
+func lifetimeFix(
+	prov provider.Provider, p store.Placement, expires time.Time, drift time.Duration,
+) (time.Time, bool) {
+	want := p.Deadline.Add(saga.LifetimeSlack)
+	// The provider took expires, so it takes the earlier deadline plus the slack as well
+	if expires.Sub(want) > drift {
+		return want, true
+	}
+	// No sandbox is made before its placement or pooled member, so the provider allows this much
+	born := p.CreatedAt
+	if p.SandboxCreatedAt != nil && p.SandboxCreatedAt.Before(born) {
+		born = *p.SandboxCreatedAt
+	}
+	if least := saga.LifetimeUntil(prov, born, want); least.Sub(expires) > drift {
+		return least, true
+	}
+	return time.Time{}, false
 }
 
 // lifeDue takes the placement's 10 minute slot for a lifetime fix, true when it was free

@@ -1166,7 +1166,8 @@ func (s *Saga) commitReady(
 	}
 	deadline := readyAt.Add(time.Duration(pkg.Minutes) * time.Minute)
 	lctx, cancel := step(ctx)
-	err := prov.SetLifetime(lctx, ref, deadline.Add(lifetimeSlack))
+	err := prov.SetLifetime(lctx, ref,
+		LifetimeUntil(prov, sandboxBorn(mem, started), deadline.Add(lifetimeSlack)))
 	cancel()
 	if err != nil {
 		// The lifetime set at create still outlasts the deadline unless ready took the full slack
@@ -1203,6 +1204,17 @@ func (s *Saga) commitReady(
 		s.d.Sessions.Placement(ctx, p.ID, sessions.PhaseReady, pkg, &deadline, "")
 	}
 	return outcome{done: true, kept: &ref}
+}
+
+// sandboxBorn is no later than the provider made the attempt's sandbox, zero when that is unknown
+func sandboxBorn(mem *store.Member, started time.Time) time.Time {
+	if mem == nil {
+		return started
+	}
+	if mem.SandboxCreatedAt != nil {
+		return *mem.SandboxCreatedAt
+	}
+	return time.Time{}
 }
 
 // readyWrites makes a placing placement ready inside tx with everything that goes with it, the

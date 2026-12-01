@@ -1113,11 +1113,12 @@ func TestCreateWindowInvalid(t *testing.T) {
 		c.Payer, c.FeePayer = payerA, facilitator
 		first, err := e.startClaims(t, c, uuid.Nil)
 		windowRefused(t, first, err, tc.reason, want)
-		// The order keeps the minutes it paid for, and the placed event the window when sold
+		// The order keeps the minutes it paid for, and both events the window when sold
 		o, err := e.store.OrderByID(t.Context(), c.OrderID)
 		eq(t, []any{o.SecondsBought, first.StartSeconds, err},
 			[]any{int64(tc.minutes * 60), int64(tc.minutes * 60), nil})
-		eq(t, e.sessionMinutes(t, first.ID)["placed"], tc.placed)
+		eq(t, e.sessionMinutes(t, first.ID),
+			map[string]int{"placed": tc.placed, "ended": tc.placed})
 		again, err := e.startClaims(t, c, uuid.Nil)
 		windowRefused(t, again, err, tc.reason, want)
 		eq(t, again.ID, first.ID)

@@ -895,8 +895,8 @@ func (s *Saga) startMember(
 	return ref, nil
 }
 
-// lifetimeUntil is want, never past what the provider allows from the sandbox's creation
-func lifetimeUntil(prov provider.Provider, born time.Time, want time.Time) time.Time {
+// LifetimeUntil is want, never past what the provider allows from the sandbox's creation
+func LifetimeUntil(prov provider.Provider, born time.Time, want time.Time) time.Time {
 	if life := prov.Capabilities().MaxLifetime; life > 0 && !born.IsZero() {
 		if limit := born.Add(life); want.After(limit) {
 			return limit
@@ -919,7 +919,7 @@ func (s *Saga) setReservedLifetime(
 		lifetimeSlack)
 	lctx, cancel := step(ctx)
 	defer cancel()
-	if err := prov.SetLifetime(lctx, ref, lifetimeUntil(prov, born, want)); err != nil {
+	if err := prov.SetLifetime(lctx, ref, LifetimeUntil(prov, born, want)); err != nil {
 		s.d.Log.Warn("set the lifetime of a reserved sandbox", "reservation", r.ID, "err", err)
 	}
 }
@@ -1090,7 +1090,7 @@ func (s *Saga) afterBind(
 		if b.member.SandboxCreatedAt != nil {
 			born = *b.member.SandboxCreatedAt
 		}
-		want := lifetimeUntil(b.prov, born, b.deadline.Add(lifetimeSlack))
+		want := LifetimeUntil(b.prov, born, b.deadline.Add(lifetimeSlack))
 		lctx, cancel := step(ctx)
 		defer cancel()
 		if err := b.prov.SetLifetime(lctx, b.ref, want); err != nil {
