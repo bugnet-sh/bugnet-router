@@ -377,7 +377,7 @@ func (s *Saga) Create(
 	np := store.NewPlacement{
 		ID: uuid.New(), HandleSHA256: sha, OrderID: c.OrderID, PackageID: pkg.ID, KeyID: s.keyID,
 		NeedsSecrets: req.Secrets, FeePayer: c.FeePayer, AmountMicros: c.PackageMicros(),
-		FeeMicros: c.FeeMicros, SecondsBought: int64(pkg.Minutes) * 60,
+		FeeMicros: c.FeeMicros, SecondsBought: int64(c.WindowMinutes(own.Minutes)) * 60,
 		Tx:            c.Tx,
 		Source:        in.Source,
 		PaidAt:        s.paidAt(c, arrived),

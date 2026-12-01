@@ -1086,21 +1086,22 @@ func TestCreateWindowInvalid(t *testing.T) {
 	a := newLocal(t, local.Options{Name: "a"})
 	g := gpuLocal{newLocal(t, local.Options{Name: "g", Sizes: []provider.Size{t4}})}
 	e := newEnvWith(t, func(d *saga.Deps) {
+		withSessions(d)
 		d.Catalog = loadCatalog(t, windowCatalogJSON)
 		d.Wallets = config.Wallets{
 			UsePayer: true, FacilitatorAddresses: []string{facilitator}, MaxConcurrent: 50,
 		}
 	}, a, g)
 	for _, tc := range []struct {
-		pkg          string
-		minutes, max int
-		reason       string
+		pkg                  string
+		minutes, max, placed int
+		reason               string
 	}{
-		{smallPkg, 25, 120, saga.ReasonWindowInvalid},
-		{smallPkg, 5, 120, saga.ReasonWindowInvalid},
-		{smallPkg, 130, 120, saga.ReasonExceedsLifetime},
-		{gpuPkg, 120, 110, saga.ReasonExceedsLifetime},
-		{morePkg, 60, 0, saga.ReasonWindowInvalid},
+		{smallPkg, 25, 120, 10, saga.ReasonWindowInvalid},
+		{smallPkg, 5, 120, 10, saga.ReasonWindowInvalid},
+		{smallPkg, 130, 120, 130, saga.ReasonExceedsLifetime},
+		{gpuPkg, 120, 110, 120, saga.ReasonExceedsLifetime},
+		{morePkg, 60, 0, 10, saga.ReasonWindowInvalid},
 	} {
 		want := saga.WindowError{
 			PackageID: tc.pkg, Minutes: tc.minutes, MaxWindowMinutes: tc.max,
@@ -1113,6 +1114,11 @@ func TestCreateWindowInvalid(t *testing.T) {
 		c.Payer, c.FeePayer = payerA, facilitator
 		first, err := e.startClaims(t, c, uuid.Nil)
 		windowRefused(t, first, err, tc.reason, want)
+		// The order keeps the minutes it paid for, and the placed event the window when sold
+		o, err := e.store.OrderByID(t.Context(), c.OrderID)
+		eq(t, []any{o.SecondsBought, first.StartSeconds, err},
+			[]any{int64(tc.minutes * 60), int64(tc.minutes * 60), nil})
+		eq(t, e.sessionMinutes(t, first.ID)["placed"], tc.placed)
 		again, err := e.startClaims(t, c, uuid.Nil)
 		windowRefused(t, again, err, tc.reason, want)
 		eq(t, again.ID, first.ID)

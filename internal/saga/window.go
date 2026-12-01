@@ -40,7 +40,7 @@ func (e *WindowError) Error() string {
 // Unwrap makes a WindowError match its Err
 func (e *WindowError) Unwrap() error { return e.Err }
 
-// window is the start's package for the order's paid minutes, and why the router refuses them
+// window is the copy of pkg for the order's paid minutes, pkg for none it sells, and any refusal
 func (s *Saga) window(pkg catalog.Package, c ordertoken.Claims) (catalog.Package, string) {
 	w := c.WindowMinutes(pkg.Minutes)
 	if w == pkg.Minutes {
@@ -51,7 +51,7 @@ func (s *Saga) window(pkg catalog.Package, c ordertoken.Claims) (catalog.Package
 		return pkg, ReasonWindowInvalid
 	}
 	if w > s.d.Windows.Cap(pkg) {
-		return pkg, ReasonExceedsLifetime
+		return cp, ReasonExceedsLifetime
 	}
 	return cp, ""
 }
