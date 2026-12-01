@@ -875,6 +875,36 @@ func TestCreateRejectsExpiredAndForgedTokens(t *testing.T) {
 	}
 }
 
+func TestCreateStartsOnlyThePackagesOwnMinutes(t *testing.T) {
+	e := newEnv(t, newLocal(t, local.Options{Name: "a"}))
+	minutes := func(n int) *int { return &n }
+	window := e.token(t, ordertoken.Claims{
+		OrderID: "order-60", Kind: ordertoken.KindStart, PackageID: smallPkg,
+		AmountMicros: 6 * smallPrice, Minutes: minutes(60),
+	})
+	_, h, err := e.saga.Create(t.Context(), saga.CreateInput{Token: window})
+	if !errors.Is(err, saga.ErrBadToken) || h != "" {
+		t.Fatalf("a 60-minute claim on %s = %q, %v, want ErrBadToken", smallPkg, h, err)
+	}
+	if n := e.placementCount(t); n != 0 {
+		t.Fatalf("%d placements recorded for a 60-minute claim", n)
+	}
+	own := e.token(t, ordertoken.Claims{
+		OrderID: "order-10", Kind: ordertoken.KindStart, PackageID: smallPkg,
+		AmountMicros: smallPrice, Minutes: minutes(10),
+	})
+	p, _, err := e.saga.Create(t.Context(), saga.CreateInput{Token: own})
+	if err != nil {
+		t.Fatalf("a claim of the package's own 10 minutes: %v", err)
+	}
+	e.saga.Wait()
+	got := e.reload(t, p.ID)
+	if got.State != store.PlacementReady || got.ReadyAt == nil || got.Deadline == nil ||
+		!near(*got.Deadline, got.ReadyAt.Add(10*time.Minute)) || got.StartSeconds != 600 {
+		t.Fatalf("own-minutes start %+v", got)
+	}
+}
+
 func TestCreateRecordsAnUnderpaidStartRefundable(t *testing.T) {
 	a := newLocal(t, local.Options{Name: "a"})
 	e := newEnv(t, a)

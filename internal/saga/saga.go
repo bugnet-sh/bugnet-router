@@ -368,6 +368,11 @@ func (s *Saga) Create(
 	if err != nil {
 		return store.Placement{}, "", err
 	}
+	// Create starts only the package's own minutes, so a claim of any other is refused unrecorded
+	if w := c.WindowMinutes(pkg.Minutes); w != pkg.Minutes {
+		return store.Placement{}, "", fmt.Errorf("%w: order %s claims %d minutes of %s, not %d",
+			ErrBadToken, c.OrderID, w, pkg.ID, pkg.Minutes)
+	}
 	if s.keyID == "" {
 		return store.Placement{}, "", errNoKeys
 	}
