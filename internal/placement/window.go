@@ -2,7 +2,7 @@ package placement
 
 import "time"
 
-// LongestRun is the longest run in steps up to ceiling that a lifetime limit takes, 0 unlimited
+// LongestRun is the longest run in steps up to ceiling a limit takes, 0 for none; 0 limit is no cap
 func LongestRun(limit time.Duration, step, ceiling int) int {
 	if step <= 0 {
 		return 0
