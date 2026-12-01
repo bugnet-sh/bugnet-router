@@ -76,6 +76,58 @@ func TestProductionCatalog(t *testing.T) {
 	}
 }
 
+// TestProductionWindows holds each production start package's longest window to a server
+func TestProductionWindows(t *testing.T) {
+	c, err := catalog.Load("../../config/packages.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, cfg := productionRegistry(t)
+	if want := (catalog.Windows{CPU: 120, GPU: 110}); cfg.Pricing.Windows != want {
+		t.Fatalf("production windows %+v, want %+v", cfg.Pricing.Windows, want)
+	}
+	e := placement.New(reg, upHealth{}, nil)
+	caps := map[string]provider.Capabilities{}
+	for _, p := range reg.Ordered() {
+		caps[p.Name()] = reg.Capabilities(p)
+	}
+	lium, ok := caps["lium"]
+	if !ok || lium.MaxLifetime < 110*time.Minute+placement.LifetimeSlack {
+		t.Errorf("lium runs %s at most, want 110m and the slack", lium.MaxLifetime)
+	}
+	if got := placement.LongestRun(caps["e2b"].MaxLifetime, 10, 120); got != 50 {
+		t.Errorf("e2b's longest 10-minute window is %d, want 50", got)
+	}
+	starts := 0
+	for _, p := range c.All() {
+		if p.ExtensionOf != "" {
+			continue
+		}
+		starts++
+		top := cfg.Pricing.Windows.Cap(p)
+		w, ok := p.Window(top)
+		if !ok {
+			t.Errorf("package %s refuses its own longest window %d", p.ID, top)
+			continue
+		}
+		if p.Resources.GPUCount > 0 {
+			// Lium prices each live node, so the window is held to its lifetime alone
+			if w.Minutes != 110 || placement.LongestRun(lium.MaxLifetime, p.Minutes, top) != top {
+				t.Errorf("package %s's %d-minute window does not fit lium", p.ID, w.Minutes)
+			}
+			continue
+		}
+		in := placement.Inputs{Package: w, Rule: cfg.Pricing.Rule, ImageAccept: cfg.Images.Accept}
+		if w.Minutes != 120 || len(e.Lands(in)) == 0 {
+			t.Errorf("package %s's %d-minute window lands on no production server", p.ID,
+				w.Minutes)
+		}
+	}
+	if starts == 0 {
+		t.Fatal("the production catalog sells no start package")
+	}
+}
+
 // TestProductionExtensions holds every base package to one extension at its own rate
 func TestProductionExtensions(t *testing.T) {
 	c, err := catalog.Load("../../config/packages.json")
