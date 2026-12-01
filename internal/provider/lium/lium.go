@@ -92,6 +92,8 @@ type Options struct {
 	MaxConcurrent int
 	// AccountEvery is limits_poll.account_every, 5 minutes when 0
 	AccountEvery time.Duration
+	// SoldWindow is the longest a pod may run paid, the 15 minutes of a rent's room when shorter
+	SoldWindow time.Duration
 }
 
 // size is one size sold and the resources it guarantees
@@ -108,9 +110,10 @@ type Provider struct {
 	sizes       []size // lowest cap first
 	maxLifetime time.Duration
 	startBilled time.Duration
-	// slots and accountEvery size the balance headroom of the account check
+	// slots, accountEvery and soldWindow size the balance headroom of the account check
 	slots        int
 	accountEvery time.Duration
+	soldWindow   time.Duration
 	nodes        *nodeCache
 	nodesEvery   time.Duration
 	// countries are tried first, blocked never, others only while otherCountries is set
@@ -233,6 +236,7 @@ func newProvider(opts Options, now func() time.Time) (*Provider, error) {
 		startBilled:    opts.StartBilled,
 		slots:          opts.MaxConcurrent,
 		accountEvery:   cmp.Or(opts.AccountEvery, defaultAccountEvery),
+		soldWindow:     max(opts.SoldWindow, rentRoom),
 		nodes:          newNodeCache(a, log, now, opts.MinDownloadMbps),
 		nodesEvery:     every,
 		countries:      countrySet(opts.Countries),

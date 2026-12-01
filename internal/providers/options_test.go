@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bugnet-sh/bugnet-router/internal/catalog"
 	"github.com/bugnet-sh/bugnet-router/internal/config"
 	"github.com/bugnet-sh/bugnet-router/internal/gpu"
 	"github.com/bugnet-sh/bugnet-router/internal/provider/boxd"
@@ -112,6 +113,7 @@ func TestLiumOptionsCarryEverySetting(t *testing.T) {
 	cfg.CreatesPerSecond = map[string]int{"lium": 2, "hf": 1}
 	cfg.MaxConcurrent = map[string]int{"lium": 3, "hf": 7}
 	cfg.LimitsPoll.AccountEvery = 7 * time.Minute
+	cfg.Pricing.Windows = catalog.Windows{CPU: 120, GPU: 110}
 	digest := "ghcr.io/bugnet-sh/bugnet-base@sha256:" + strings.Repeat("b", 64)
 	cfg.Images.Lium = config.ProviderImage{Version: "2026.11.3", Ref: digest}
 	seed := []byte(strings.Repeat("s", 32))
@@ -127,7 +129,7 @@ func TestLiumOptionsCarryEverySetting(t *testing.T) {
 		MinDownloadMbps: 500, MaxLifetime: 3 * time.Hour, StartBilled: 8 * time.Minute,
 		OpsPerSecond: 4, CreatesPerSecond: 2, Image: digest, ImageVersion: "2026.11.3",
 		TemplateVolume: "/root", Termination: "lifetime", MaxConcurrent: 3,
-		AccountEvery: 7 * time.Minute,
+		AccountEvery: 7 * time.Minute, SoldWindow: 115 * time.Minute,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("lium options %+v, want %+v", got, want)
@@ -138,6 +140,29 @@ func TestLiumOptionsCarryEverySetting(t *testing.T) {
 	if got.MaxConcurrent != config.DefaultMaxConcurrent {
 		t.Errorf("max concurrent %d without a setting, want %d", got.MaxConcurrent,
 			config.DefaultMaxConcurrent)
+	}
+}
+
+func TestLiumOptionsSoldWindow(t *testing.T) {
+	var cfg config.Config
+	cfg.Lium.MaxLifetime = 2 * time.Hour
+	for _, c := range []struct {
+		gpu  int
+		life time.Duration
+		want time.Duration
+	}{
+		// The window and the lifetime slack after it
+		{110, 2 * time.Hour, 115 * time.Minute},
+		{10, 2 * time.Hour, 15 * time.Minute},
+		// No pod outlives the max lifetime
+		{110, time.Hour, time.Hour},
+	} {
+		cfg.Pricing.Windows = catalog.Windows{CPU: 120, GPU: c.gpu}
+		cfg.Lium.MaxLifetime = c.life
+		if got := liumOptions(cfg, "lium_test", nil).SoldWindow; got != c.want {
+			t.Errorf("windows of %d minutes and a %v lifetime sell %v, want %v", c.gpu, c.life,
+				got, c.want)
+		}
 	}
 }
 

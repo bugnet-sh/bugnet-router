@@ -84,9 +84,10 @@ func (p *Provider) CheckAccount(ctx context.Context) (provider.Account, error) {
 	return acc, nil
 }
 
-// headroom is design 3.9's floor, 15 minutes of each billed pod and of every slot past a check
+// headroom is design 3.9's floor: each billed pod to its removal, each slot a check and a window
 func (p *Provider) headroom(pods []podItem) int64 {
 	dearest := p.sizes[len(p.sizes)-1].MaxHourlyMicros
+	now := p.now()
 	var need int64
 	for _, pod := range pods {
 		// A stopped pod is not charged, and a deleting one is gone
@@ -97,10 +98,27 @@ func (p *Provider) headroom(pods []podItem) int64 {
 		if pod.Price != nil && *pod.Price >= 0 && *pod.Price < maxUSD {
 			price = micros(*pod.Price)
 		}
-		need += ceilDiv(price*int64(rentRoom/time.Second), 3600)
+		// A pod with no removal read may run the whole window sold
+		room := p.soldWindow
+		if at, ok := parseTime(pod.RemovalScheduledAt); ok {
+			room = max(rentRoom, min(at.Sub(now), p.maxLifetime))
+		}
+		need = addHours(need, price, room)
 	}
-	window := int64((p.accountEvery + rentRoom) / time.Second)
-	return need + ceilDiv(dearest*int64(p.slots)*window, 3600)
+	return addHours(need, dearest*int64(p.slots), p.accountEvery+p.soldWindow)
+}
+
+// addHours adds d at hourly micros an hour, rounded up, to sum, stopping at the largest int64
+func addHours(sum, hourly int64, d time.Duration) int64 {
+	s := int64(d / time.Second)
+	if s > 0 && hourly > (math.MaxInt64-3599)/s {
+		return math.MaxInt64
+	}
+	c := ceilDiv(hourly*s, 3600)
+	if sum > math.MaxInt64-c {
+		return math.MaxInt64
+	}
+	return sum + c
 }
 
 // warningKind reads balance_warning's kind from an object or a bare word, empty for none

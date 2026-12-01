@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -246,4 +247,100 @@ func TestLiumReadLimits(t *testing.T) {
 	if _, err := p.ReadLimits(ctx); err == nil {
 		t.Fatal("a failed listing gave limits")
 	}
+}
+
+// headroomOf is an adapter on the test clock of slots, a dearest cap and a sold window, offline
+func headroomOf(t *testing.T, slots int, dearest int64, sold time.Duration) (*Provider, *clock) {
+	t.Helper()
+	opts := testOptions()
+	opts.MaxConcurrent, opts.AccountEvery, opts.SoldWindow = slots, 5*time.Minute, sold
+	if dearest > 0 {
+		h := sizeH200
+		h.MaxHourlyMicros = dearest
+		opts.Sizes = []SizeSpec{h}
+	}
+	c := newClock()
+	p, err := newProvider(opts, c.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, c
+}
+
+// billed is a pod of a status at a price in USD an hour, removed at removal unless it is empty
+func billed(status string, price float64, removal string) podItem {
+	pod := podItem{Status: status, Price: &price}
+	if removal != "" {
+		pod.RemovalScheduledAt = &removal
+	}
+	return pod
+}
+
+func TestHeadroomUnchangedForTenMinutes(t *testing.T) {
+	for _, sold := range []time.Duration{0, 15 * time.Minute} {
+		p, c := headroomOf(t, 2, 0, sold)
+		eq(t, p.headroom(nil), int64(slotsMicros))
+		pods := []podItem{
+			billed("RUNNING", 0.25, ""), billed("PENDING", 0.30, ""), billed("FAILED", 0.40, ""),
+			{Status: "START_PENDING"}, billed("STOPPED", 9, ""), billed("STOP_PENDING", 9, ""),
+			billed("DELETING", 9, ""),
+		}
+		eq(t, p.headroom(pods), int64(62_500+75_000+100_000+1_225_000)+slotsMicros)
+		// A pod removed sooner than 15 minutes from now, or past its removal, still holds 15
+		for _, at := range []time.Duration{10 * time.Minute, -time.Minute} {
+			removal := c.now().Add(at).Format(time.RFC3339)
+			eq(t, p.headroom([]podItem{billed("RUNNING", 0.25, removal)}),
+				int64(62_500)+slotsMicros)
+		}
+		// The design's example: 10 pods at $9.50 for 15 minutes and 10 slots for 20 minutes
+		ten, _ := headroomOf(t, 10, 9_500_000, sold)
+		var running []podItem
+		for range 10 {
+			running = append(running, billed("RUNNING", 9.5, ""))
+		}
+		eq(t, ten.headroom(running), int64(23_750_000+31_666_667))
+	}
+}
+
+func TestHeadroomCountsTheSoldWindow(t *testing.T) {
+	p, c := headroomOf(t, 3, 2_900_000, 115*time.Minute)
+	// 3 slots at $2.90 for the 5-minute check and the 115-minute window
+	eq(t, p.headroom(nil), int64(17_400_000))
+	at := func(d time.Duration) string { return c.now().Add(d).Format(time.RFC3339) }
+	// A pod removed 100 minutes from now holds those minutes at its price
+	eq(t, p.headroom([]podItem{billed("RUNNING", 2.9, at(100*time.Minute))}),
+		int64(17_400_000+4_833_334))
+	// No pod outlives the max lifetime, and each holds 15 minutes at least
+	eq(t, p.headroom([]podItem{billed("RUNNING", 2.9, at(3*time.Hour))}),
+		int64(17_400_000+5_800_000))
+	eq(t, p.headroom([]podItem{billed("RUNNING", 2.9, at(5*time.Minute))}),
+		int64(17_400_000+725_000))
+}
+
+func TestHeadroomCountsAPodWithoutRemovalAsTheWindow(t *testing.T) {
+	p, _ := headroomOf(t, 3, 2_900_000, 115*time.Minute)
+	// 115 minutes at $2.90 are 5,558,333.3 micros, rounded up
+	for _, removal := range []string{"", "soon"} {
+		eq(t, p.headroom([]podItem{billed("RUNNING", 2.9, removal)}),
+			int64(17_400_000+5_558_334))
+	}
+	// A pod with no price is held at the dearest size for the window as well
+	eq(t, p.headroom([]podItem{{Status: "PENDING"}}), int64(17_400_000+5_558_334))
+	// Without a window a pod holds 15 minutes and the slots 20, as before
+	short, _ := headroomOf(t, 3, 2_900_000, 0)
+	eq(t, short.headroom([]podItem{billed("RUNNING", 2.9, "")}), int64(2_900_000+725_000))
+}
+
+func TestHeadroomNeverWraps(t *testing.T) {
+	opts := testOptions()
+	opts.MaxLifetime = 720 * time.Hour
+	c := newClock()
+	p, err := newProvider(opts, c.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A price just under the adapter's bound for 700 hours is past any int64
+	removal := c.now().Add(700 * time.Hour).Format(time.RFC3339)
+	pods := []podItem{billed("RUNNING", 999_999_999, removal), billed("RUNNING", 1, "")}
+	eq(t, p.headroom(pods), int64(math.MaxInt64))
 }

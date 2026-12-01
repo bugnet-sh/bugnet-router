@@ -16,6 +16,7 @@ import (
 
 	"github.com/bugnet-sh/bugnet-router/internal/catalog"
 	"github.com/bugnet-sh/bugnet-router/internal/config"
+	"github.com/bugnet-sh/bugnet-router/internal/placement"
 	"github.com/bugnet-sh/bugnet-router/internal/provider"
 	"github.com/bugnet-sh/bugnet-router/internal/provider/boat"
 	"github.com/bugnet-sh/bugnet-router/internal/provider/boxd"
@@ -303,6 +304,11 @@ func liumOptions(cfg config.Config, key string, seed []byte) lium.Options {
 		})
 	}
 	l := cfg.Lium
+	// A GPU window runs its minutes and the lifetime slack, never past Lium's max lifetime
+	sold := time.Duration(cfg.Pricing.Windows.GPU)*time.Minute + placement.LifetimeSlack
+	if l.MaxLifetime > 0 {
+		sold = min(sold, l.MaxLifetime)
+	}
 	return lium.Options{
 		APIKey: key, SSHSeed: seed, Sizes: sizes, Countries: l.Countries,
 		OtherCountries: l.OtherCountries, BlockedCountries: l.BlockedCountries,
@@ -312,7 +318,7 @@ func liumOptions(cfg config.Config, key string, seed []byte) lium.Options {
 		ImageVersion: cfg.Images.Lium.Version, TemplateVolume: l.TemplateVolume,
 		Termination:   l.Termination,
 		MaxConcurrent: cmp.Or(cfg.MaxConcurrent["lium"], config.DefaultMaxConcurrent),
-		AccountEvery:  cfg.LimitsPoll.AccountEvery,
+		AccountEvery:  cfg.LimitsPoll.AccountEvery, SoldWindow: sold,
 	}
 }
 

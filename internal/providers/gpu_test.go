@@ -153,12 +153,12 @@ func TestBuildLium(t *testing.T) {
 		t.Fatalf("lium costs %d an hour and %d, %v to start, want the cap and 6 minutes of it",
 			p.HourlyCostMicros(sizes[0]), start, ok)
 	}
-	// 3 slots at the $0.35 cap for account_every and a rent's 15 minutes is $0.4375
+	// 3 slots at $0.35 for account_every and the window cut to the 90-minute lifetime: $1.75
 	checker, _ := provider.As[provider.AccountChecker](p)
 	acc, err := checker.CheckAccount(t.Context())
 	if err != nil || acc.Block != provider.BlockUnfunded ||
-		!strings.Contains(acc.Detail, "under the headroom $0.44") {
-		t.Fatalf("account %+v, %v, want unfunded under the headroom of 3 slots and 10 minutes",
+		!strings.Contains(acc.Detail, "under the headroom $1.75") {
+		t.Fatalf("account %+v, %v, want unfunded under the headroom of 3 slots and 100 minutes",
 			acc, err)
 	}
 	for _, call := range web.calls() {
