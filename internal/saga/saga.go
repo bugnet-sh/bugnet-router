@@ -139,8 +139,10 @@ const (
 const defaultDeployment = "main"
 
 const (
-	maxAttempts      = 3
-	lifetimeSlack    = 5 * time.Minute
+	maxAttempts   = 3
+	lifetimeSlack = 5 * time.Minute
+	// minReadySlack is the least the lifetime set at ready must outlast the deadline by
+	minReadySlack    = time.Minute
 	terminateTimeout = 60 * time.Second
 	heartbeatEvery   = 10 * time.Second
 	// issuedEvery spaces the log of an issued_at claim the router cannot use
@@ -1165,9 +1167,18 @@ func (s *Saga) commitReady(
 		s.d.Tracker.RecordReady(prov.Name(), readyAt.Sub(started))
 	}
 	deadline := readyAt.Add(time.Duration(pkg.Minutes) * time.Minute)
+	until := LifetimeUntil(prov, sandboxBorn(mem, started), deadline.Add(lifetimeSlack))
+	if until.Before(deadline.Add(minReadySlack)) {
+		// The provider would end the sandbox inside the paid time or at its very end
+		err := fmt.Errorf("%s ends the sandbox %v after its deadline, under the %v it needs",
+			prov.Name(), until.Sub(deadline).Round(time.Second), minReadySlack)
+		s.abandon(ctx, prov, rec, &ref, err)
+		return outcome{
+			failOver: true, reason: ReasonExceedsLifetime, detail: "ready: " + err.Error(),
+		}
+	}
 	lctx, cancel := step(ctx)
-	err := prov.SetLifetime(lctx, ref,
-		LifetimeUntil(prov, sandboxBorn(mem, started), deadline.Add(lifetimeSlack)))
+	err := prov.SetLifetime(lctx, ref, until)
 	cancel()
 	if err != nil {
 		// The lifetime set at create still outlasts the deadline unless ready took the full slack

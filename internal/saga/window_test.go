@@ -161,3 +161,60 @@ func TestReadyAtTheLongestWindowKeepsTheProviderLifetime(t *testing.T) {
 		t.Fatalf("a warning was logged:\n%s", logs.String())
 	}
 }
+
+func TestReadyTooLateForTheWindowFailsOver(t *testing.T) {
+	clk := &clock{}
+	a := newLimited(t, 2*time.Hour, 11*time.Minute, clk)
+	b := newLocal(t, local.Options{Name: "b"})
+	e := newEnvWith(t, func(d *saga.Deps) { d.Now = clk.Now }, a, b)
+	p, _ := e.startReady(t, windowFor(smallPkg, "order-1", 11*smallPrice, 110))
+	a.mu.Lock()
+	asked := len(*a.asked)
+	a.mu.Unlock()
+	// a's lifetime would end the sandbox a minute before the paid deadline, so b runs the window
+	eq(t, []any{p.Provider, asked, len(owned(t, a))}, []any{"b", 0, 0})
+	want := []attemptRow{{1, "a", "failed", ""}, {2, "b", "ready", ""}}
+	eq(t, e.attempts(t, p.ID), want)
+}
+
+func TestReadyTooLateForTheWindowFailsRefundable(t *testing.T) {
+	for _, c := range []struct {
+		late  time.Duration
+		ready bool
+	}{
+		{8 * time.Minute, true},
+		{10 * time.Minute, false},
+		{11 * time.Minute, false},
+	} {
+		t.Run(c.late.String(), func(t *testing.T) {
+			clk := &clock{}
+			a := newLimited(t, 2*time.Hour, c.late, clk)
+			e := newEnvWith(t, func(d *saga.Deps) { d.Now = clk.Now }, a)
+			p, _, err := e.saga.Create(t.Context(), saga.CreateInput{
+				Token: e.token(t, windowFor(smallPkg, "order-1", 11*smallPrice, 110)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.saga.Wait()
+			p = e.reload(t, p.ID)
+			a.mu.Lock()
+			born, asked := *a.born, len(*a.asked)
+			a.mu.Unlock()
+			if c.ready {
+				limit := born.Truncate(time.Second).Add(2 * time.Hour)
+				if p.State != store.PlacementReady || !limit.After(p.Deadline.Add(time.Minute)) {
+					t.Fatalf("placement %s (%s) until %v, want ready a minute or more before %v",
+						p.State, p.FailureReason, p.Deadline, limit)
+				}
+				return
+			}
+			if p.State != store.PlacementFailed || !p.Refundable ||
+				p.FailureReason != saga.ReasonExceedsLifetime {
+				t.Fatalf("placement %s (%s) refundable %v, want a refundable exceeds_lifetime",
+					p.State, p.FailureReason, p.Refundable)
+			}
+			eq(t, []any{asked, len(owned(t, a))}, []any{0, 0})
+		})
+	}
+}
