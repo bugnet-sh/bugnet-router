@@ -519,7 +519,7 @@ func (s *Server) heldOption(
 	if err != nil || s.d.QuoteHold <= 0 {
 		return nil, false
 	}
-	q, ok, err := s.d.Store.QuoteFor(ctx, id, pkg.ID, s.d.QuoteHold)
+	q, ok, err := s.d.Store.QuoteFor(ctx, id, pkg.ID, pkg.QuoteMinutes(), s.d.QuoteHold)
 	if err != nil {
 		s.d.Log.Warn("api: read a quote", "estimate", id, "package", pkg.ID, "err", err)
 		return nil, false

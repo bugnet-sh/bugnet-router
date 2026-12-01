@@ -27,14 +27,14 @@ func TestQuoteKeepsItsHourly(t *testing.T) {
 	if err := s.PutQuotes(ctx, id, []store.Quote{q}); err != nil {
 		t.Fatal(err)
 	}
-	got, ok, err := s.QuoteFor(ctx, id, q.PackageID, time.Hour)
+	got, ok, err := s.QuoteFor(ctx, id, q.PackageID, 0, time.Hour)
 	eq(t, []any{got.HourlyMicros, ok, err}, []any{int64(280_000), true, nil})
 	// A second serve moves the figure with the price
 	q.HourlyMicros, q.PriceMicros = 300_000, 93_500
 	if err := s.PutQuotes(ctx, id, []store.Quote{q}); err != nil {
 		t.Fatal(err)
 	}
-	got, ok, err = s.ClaimQuote(ctx, id, q.PackageID, "order-1", 93_500, time.Hour)
+	got, ok, err = s.ClaimQuote(ctx, id, q.PackageID, 0, "order-1", 93_500, time.Hour)
 	eq(t, []any{got.HourlyMicros, ok, err}, []any{int64(300_000), true, nil})
 
 	// A row written before the column existed reads 0, no cap recorded
@@ -44,7 +44,7 @@ func TestQuoteKeepsItsHourly(t *testing.T) {
 		79334, 87268)`, old); err != nil {
 		t.Fatal(err)
 	}
-	got, ok, err = s.QuoteFor(ctx, old, "gpu-t4-10m", time.Hour)
+	got, ok, err = s.QuoteFor(ctx, old, "gpu-t4-10m", 0, time.Hour)
 	eq(t, []any{got.HourlyMicros, got.PriceMicros, ok, err}, []any{int64(0), int64(87_268), true,
 		nil})
 }

@@ -60,17 +60,18 @@ func (rw *retentionWorker) Work(ctx context.Context, _ *river.Job[jobargs.Retent
 // ages is how old a row of each table may get before retention deletes it
 func (w *Worker) ages() map[store.RetentionTable]time.Duration {
 	return map[store.RetentionTable]time.Duration{
-		store.RetainStartSamples:     w.d.Health.SamplesKeep,
-		store.RetainBenches:          benchesKeep,
-		store.RetainTransferIndex:    transferIndexKeep,
-		store.RetainProbeSlots:       probeSlotsKeep,
-		store.RetainUsageObservation: w.d.ObservationsKeep,
-		store.RetainEstimates:        w.d.EstimatesKeep,
-		store.RetainPriceQuotes:      priceQuotesKeep,
-		store.RetainSourceFacts:      w.d.SourceFactsKeep,
-		store.RetainReservations:     reservationsKeep,
-		store.RetainPoolMembers:      poolMembersKeep,
-		store.RetainPoolMisses:       poolMissesKeep,
+		store.RetainStartSamples:      w.d.Health.SamplesKeep,
+		store.RetainBenches:           benchesKeep,
+		store.RetainTransferIndex:     transferIndexKeep,
+		store.RetainProbeSlots:        probeSlotsKeep,
+		store.RetainUsageObservation:  w.d.ObservationsKeep,
+		store.RetainEstimates:         w.d.EstimatesKeep,
+		store.RetainPriceQuotes:       priceQuotesKeep,
+		store.RetainPriceWindowQuotes: priceQuotesKeep,
+		store.RetainSourceFacts:       w.d.SourceFactsKeep,
+		store.RetainReservations:      reservationsKeep,
+		store.RetainPoolMembers:       poolMembersKeep,
+		store.RetainPoolMisses:        poolMissesKeep,
 	}
 }
 

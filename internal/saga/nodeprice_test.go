@@ -373,7 +373,7 @@ func TestGPUQuoteWithoutHourlyPricesLive(t *testing.T) {
 			t.Fatalf("placement %+v %v, want refused at 90385", p, err)
 		}
 		eq(t, len(lium.caps()), 0)
-		q, ok, err := e.store.QuoteFor(t.Context(), est, gpuPkg, time.Hour)
+		q, ok, err := e.store.QuoteFor(t.Context(), est, gpuPkg, 0, time.Hour)
 		eq(t, []any{q.HourlyMicros, ok, err}, []any{int64(0), true, nil})
 	})
 	t.Run("a live price the payment covers starts capped", func(t *testing.T) {

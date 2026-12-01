@@ -1214,7 +1214,7 @@ func TestCreateQuoteHoldsForOneOrder(t *testing.T) {
 	if err != nil || p.State != store.PlacementReady || p.Provider != "boat" {
 		t.Fatalf("placement %+v %v, want ready on boat", p, err)
 	}
-	q, ok, err := e.store.QuoteFor(t.Context(), est, smallPkg, time.Hour)
+	q, ok, err := e.store.QuoteFor(t.Context(), est, smallPkg, 0, time.Hour)
 	eq(t, []any{q.OrderID, ok, err}, []any{"order-1", true, nil})
 	// The first order claimed the quote, so a second one pays the price now
 	p, err = e.startPaid(t, "order-2", 3355, est, placement.Requirements{})
@@ -1231,7 +1231,7 @@ func TestCreateRetryKeepsItsClaim(t *testing.T) {
 	e := newEnvWith(t, live(t), boat)
 	est := e.hold(t, "boat", 3050, 3355)
 	// A first call claimed the quote and ended before its order was recorded
-	if _, ok, err := e.store.ClaimQuote(t.Context(), est, smallPkg, "order-1", 3355,
+	if _, ok, err := e.store.ClaimQuote(t.Context(), est, smallPkg, 0, "order-1", 3355,
 		time.Hour); err != nil || !ok {
 		t.Fatalf("claim = %v, %v", ok, err)
 	}

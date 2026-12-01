@@ -473,8 +473,8 @@ func TestPricePackageClaimedQuoteAnswersLive(t *testing.T) {
 	s.hourly["boat"].Store(2 * boatRate)
 	eq(t, offer(e.lockedPrice(t, smallPkg, id)), []any{int64(3355), true, ""})
 	// An order claimed the quote, so the next one is told the price now
-	_, ok, err := e.store.ClaimQuote(t.Context(), uuid.MustParse(id), smallPkg, "order-1", 3355,
-		time.Hour)
+	_, ok, err := e.store.ClaimQuote(t.Context(), uuid.MustParse(id), smallPkg, 0, "order-1",
+		3355, time.Hour)
 	eq(t, []any{ok, err}, []any{true, nil})
 	eq(t, offer(e.lockedPrice(t, smallPkg, id)), []any{int64(6710), true, ""})
 	eq(t, e.lockedPrice(t, longPkg, id).GetPriceMicros(), int64(9955))

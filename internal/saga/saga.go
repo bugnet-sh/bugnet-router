@@ -465,7 +465,8 @@ func (s *Saga) heldServer(
 	if estimate == uuid.Nil || s.d.QuoteHold <= 0 {
 		return nil
 	}
-	q, ok, err := s.d.Store.ClaimQuote(ctx, estimate, pkg.ID, order, paid, s.d.QuoteHold)
+	q, ok, err := s.d.Store.ClaimQuote(ctx, estimate, pkg.ID, pkg.QuoteMinutes(), order, paid,
+		s.d.QuoteHold)
 	if err != nil {
 		s.d.Log.Warn("claim an order's quote, it starts at the price now", "estimate", estimate,
 			"package", pkg.ID, "err", err)

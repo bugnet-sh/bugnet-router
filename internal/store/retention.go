@@ -12,23 +12,25 @@ type RetentionTable string
 // The tables retention trims, in the order it trims them. A row that another table refers to
 // goes after the rows that refer to it.
 const (
-	RetainStartSamples     RetentionTable = "start_samples"
-	RetainBenches          RetentionTable = "benches"
-	RetainTransferIndex    RetentionTable = "transfer_index"
-	RetainProbeSlots       RetentionTable = "probe_slots"
-	RetainUsageObservation RetentionTable = "usage_observations"
-	RetainEstimates        RetentionTable = "estimates"
-	RetainPriceQuotes      RetentionTable = "price_quotes"
-	RetainSourceFacts      RetentionTable = "source_facts"
-	RetainReservations     RetentionTable = "reservations"
-	RetainPoolMembers      RetentionTable = "pool_members"
-	RetainPoolMisses       RetentionTable = "pool_misses"
+	RetainStartSamples      RetentionTable = "start_samples"
+	RetainBenches           RetentionTable = "benches"
+	RetainTransferIndex     RetentionTable = "transfer_index"
+	RetainProbeSlots        RetentionTable = "probe_slots"
+	RetainUsageObservation  RetentionTable = "usage_observations"
+	RetainEstimates         RetentionTable = "estimates"
+	RetainPriceQuotes       RetentionTable = "price_quotes"
+	RetainPriceWindowQuotes RetentionTable = "price_window_quotes"
+	RetainSourceFacts       RetentionTable = "source_facts"
+	RetainReservations      RetentionTable = "reservations"
+	RetainPoolMembers       RetentionTable = "pool_members"
+	RetainPoolMisses        RetentionTable = "pool_misses"
 )
 
 // RetentionTables lists the tables retention trims, in its order
 var RetentionTables = []RetentionTable{
 	RetainStartSamples, RetainBenches, RetainTransferIndex, RetainProbeSlots,
-	RetainUsageObservation, RetainEstimates, RetainPriceQuotes, RetainSourceFacts,
+	RetainUsageObservation, RetainEstimates, RetainPriceQuotes, RetainPriceWindowQuotes,
+	RetainSourceFacts,
 	// A reservation refers to its member, so reservations go first
 	RetainReservations, RetainPoolMembers, RetainPoolMisses,
 }
@@ -64,6 +66,11 @@ var retentionSQL = map[RetentionTable]string{
 	RetainPriceQuotes: `with d as (delete from price_quotes where (estimate_id, package_id) in (
 			select estimate_id, package_id from price_quotes where quoted_at < $1 limit $2)
 			returning 1)
+		select count(*) from d`,
+	RetainPriceWindowQuotes: `with d as (delete from price_window_quotes
+			where (estimate_id, package_id, minutes) in (
+			select estimate_id, package_id, minutes from price_window_quotes where quoted_at < $1
+			limit $2) returning 1)
 		select count(*) from d`,
 	RetainSourceFacts: `with d as (delete from source_facts f where (f.source_key, f.revision,
 			f.extractor_version) in (

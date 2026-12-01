@@ -160,3 +160,17 @@ func TestRetentionRunsDailyAtFourUTC(t *testing.T) {
 	zone := time.FixedZone("x", 5*3600)
 	eq(t, worker.RetentionNext(at(3, 0).In(zone)).UTC(), at(4, 0))
 }
+
+func TestRetentionKeepsWindowQuotesADay(t *testing.T) {
+	e := newEnv(t, options{})
+	for _, age := range []time.Duration{25 * time.Hour, 23 * time.Hour} {
+		sqlRun(t, e, `insert into price_window_quotes (estimate_id, package_id, minutes,
+			provider, size_name, cost_micros, price_micros, quoted_at)
+			values ($1, 'small-10m', 60, 'local', 's', 18050, 19855, now() - $2::interval)`,
+			uuid.New(), age.String())
+	}
+	eq(t, e.worker.Retain(t.Context()), false)
+	eq(t, count(t, e, `select count(*) from price_window_quotes
+		where quoted_at > now() - interval '24 hours'`), 1)
+	eq(t, count(t, e, `select count(*) from price_window_quotes`), 1)
+}
