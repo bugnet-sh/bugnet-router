@@ -742,6 +742,31 @@ func tokenFor(pkg, order string, amount int64) ordertoken.Claims {
 	}
 }
 
+// windowFor claims for a start order of a package that paid for minutes
+func windowFor(pkg, order string, amount int64, minutes int) ordertoken.Claims {
+	c := tokenFor(pkg, order, amount)
+	c.Minutes = &minutes
+	return c
+}
+
+func TestWindowedOrderNeverBindsAReservation(t *testing.T) {
+	e, _ := reserveEnv(t, reserveSettings("a"), nil, newLocal(t, local.Options{Name: "a"}))
+	eq(t, e.reserve(t, "q2.v", smallPkg).Skip, saga.Skip(""))
+	r := e.waitReservation(t, "q2.v", store.ReservationReady)
+	p, _, err := e.saga.Create(t.Context(), saga.CreateInput{
+		Token: e.token(t, windowFor(smallPkg, "order-1", 6*smallPrice, 60)), QuoteID: "q2.v",
+	})
+	eq(t, err, nil)
+	e.saga.Wait()
+	p = e.reload(t, p.ID)
+	eq(t, p.State, store.PlacementReady)
+	eq(t, p.StartPath, "cold")
+	eq(t, p.ID == r.PlacementID, false)
+	eq(t, near(*p.Deadline, p.ReadyAt.Add(time.Hour)), true)
+	// The reservation was sized for the package's own minutes, so it waits for its own order
+	eq(t, e.reservation(t, "q2.v").State, store.ReservationReady)
+}
+
 func TestBindStoresNeedsSecrets(t *testing.T) {
 	a := newLocal(t, local.Options{Name: "a"})
 	e, _ := reserveEnv(t, reserveSettings("a"), func(d *saga.Deps) {

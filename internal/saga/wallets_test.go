@@ -394,6 +394,25 @@ func TestUnderpaidUsesPackageShare(t *testing.T) {
 		Token: tok("short", 1049000), Requirements: placement.Requirements{},
 	})
 	eq(t, errors.Is(err, saga.ErrUnderpaid), true)
+
+	// A 60-minute window's share is compared with six times the package's fixed price
+	window := func(order string, amount int64) string {
+		c := windowFor(smallPkg, order, amount, 60)
+		c.AllowanceMicros, c.FeeMicros = 1000000, 3000
+		return e.token(t, c)
+	}
+	p, _, err = e.saga.Create(t.Context(), saga.CreateInput{Token: window("hour", 1303000)})
+	eq(t, err, nil)
+	o, err = e.store.OrderByID(t.Context(), "hour")
+	eq(t, []any{o.AmountMicros, o.FeeMicros, o.SecondsBought, err},
+		[]any{int64(300000), int64(3000), int64(3600), nil})
+	eq(t, p.PaidMicros, int64(300000))
+	_, _, err = e.saga.Create(t.Context(), saga.CreateInput{Token: window("hour-short", 1302999)})
+	var ue *saga.UnderpaidError
+	eq(t, errors.As(err, &ue), true)
+	eq(t, *ue, saga.UnderpaidError{
+		PackageID: smallPkg, PaidMicros: 299999, PriceMicros: 300000, Minutes: 60,
+	})
 }
 
 func TestUnderpaidStartTakesNoStartToken(t *testing.T) {

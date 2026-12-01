@@ -387,3 +387,76 @@ func TestGPUQuoteWithoutHourlyPricesLive(t *testing.T) {
 		eq(t, lium.caps(), []int64{quotedHourly})
 	})
 }
+
+// holdGPUWindow stores an estimate's quote of minutes of the T4 package on lium at hourly
+func (e *env) holdGPUWindow(t *testing.T, minutes int, cost, price, hourly int64) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	err := e.store.PutQuotes(t.Context(), id, []store.Quote{{
+		PackageID: gpuPkg, Minutes: minutes, Provider: "lium", SizeName: t4.Name,
+		CostMicros: cost, PriceMicros: price, HourlyMicros: hourly,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// An hour at $0.28 costs 280,000 and the 7-minute start once 32,667, 312,667 priced at 343,934;
+// at $0.30 it is 300,000 and 35,000, priced at 368,500
+const (
+	gpuHourCost      = 312_667
+	gpuHourPrice     = 343_934
+	gpuHourLivePrice = 368_500
+)
+
+func TestGPUWindowUsesTheHeldNodeHour(t *testing.T) {
+	lium := newNoded(t, 350_000, 250_000, 280_000, 300_000)
+	e := gpuEnv(t, lium, newHF(t, 600_000))
+	est := e.holdGPUWindow(t, 60, gpuHourCost, gpuHourPrice, quotedHourly)
+	// The $0.25 node is rented, so the live quote is $0.30
+	lium.set(280_000, 300_000)
+	p, err := e.startClaims(t, windowFor(gpuPkg, "order-1", gpuHourPrice, 60), est)
+	if err != nil || p.State != store.PlacementReady || p.Provider != "lium" ||
+		!near(*p.Deadline, p.ReadyAt.Add(time.Hour)) || p.StartSeconds != 3600 {
+		t.Fatalf("placement %+v %v, want an hour on lium", p, err)
+	}
+	// The whole hour is rented at the held node's price
+	eq(t, lium.caps(), []int64{quotedHourly})
+	eq(t, p.RentedHourlyMicros, int64(quotedHourly))
+	eq(t, e.attemptPrices(t, p.ID), [][]any{{"lium", int64(quotedHourly), int64(0)}})
+	// The same payment without the quote is short of the live hour
+	lium.set(280_000, 300_000)
+	p, err = e.startClaims(t, windowFor(gpuPkg, "order-2", gpuHourPrice, 60), uuid.Nil)
+	var ue *saga.UnderpaidError
+	if !errors.As(err, &ue) || p.FailureReason != saga.ReasonPriceChanged {
+		t.Fatalf("placement %+v %v, want refused for its price", p, err)
+	}
+	eq(t, *ue, saga.UnderpaidError{
+		PackageID: gpuPkg, PaidMicros: gpuHourPrice, PriceMicros: gpuHourLivePrice,
+		Minutes: 60,
+	})
+	eq(t, len(lium.caps()), 1)
+}
+
+func TestGPUWindowRefusesADearerNode(t *testing.T) {
+	lium := newNoded(t, 350_000, 250_000, 280_000, 300_000)
+	e := gpuEnv(t, lium)
+	est := e.holdGPUWindow(t, 60, gpuHourCost, gpuHourPrice, quotedHourly)
+	lium.set(300_000, 320_000)
+	p, err := e.startClaims(t, windowFor(gpuPkg, "order-1", gpuHourPrice, 60), est)
+	if err != nil || p.State != store.PlacementFailed || !p.Refundable {
+		t.Fatalf("placement %+v %v, want failed refundable", p, err)
+	}
+	eq(t, lium.caps(), []int64{quotedHourly})
+	eq(t, lium.free(), []int64{300_000, 320_000})
+	eq(t, len(owned(t, lium)), 0)
+
+	// Two hours is past the GPU window's 110 minutes, so nothing is rented
+	p, err = e.startClaims(t, windowFor(gpuPkg, "order-2", 2*gpuHourLivePrice, 120), uuid.Nil)
+	windowRefused(t, p, err, saga.ReasonExceedsLifetime, saga.WindowError{
+		PackageID: gpuPkg, Minutes: 120, MaxWindowMinutes: 110,
+		Err: saga.ErrExceedsLifetime,
+	})
+	eq(t, len(lium.caps()), 1)
+}

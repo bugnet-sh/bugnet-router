@@ -941,6 +941,11 @@ func (s *Saga) bindTo(
 	if in.QuoteID == "" {
 		return nil
 	}
+	if pkg.Windowed() {
+		s.d.Log.Info("a windowed order starts without a reservation", "package", pkg.ID,
+			"minutes", pkg.Minutes)
+		return nil
+	}
 	if !validQuote(in.QuoteID) {
 		s.d.Log.Info("an order carries a malformed quote id, it starts without a reservation")
 		return nil

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
@@ -30,6 +31,7 @@ import (
 	"github.com/valkey-io/valkey-go"
 
 	"github.com/bugnet-sh/bugnet-router/internal/catalog"
+	"github.com/bugnet-sh/bugnet-router/internal/config"
 	"github.com/bugnet-sh/bugnet-router/internal/dpkeys"
 	"github.com/bugnet-sh/bugnet-router/internal/edgeevents"
 	"github.com/bugnet-sh/bugnet-router/internal/handle"
@@ -40,6 +42,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/provider"
 	"github.com/bugnet-sh/bugnet-router/internal/provider/local"
 	"github.com/bugnet-sh/bugnet-router/internal/saga"
+	"github.com/bugnet-sh/bugnet-router/internal/sessions"
 	"github.com/bugnet-sh/bugnet-router/internal/store"
 	"github.com/bugnet-sh/bugnet-router/internal/testenv"
 )
@@ -875,33 +878,244 @@ func TestCreateRejectsExpiredAndForgedTokens(t *testing.T) {
 	}
 }
 
-func TestCreateStartsOnlyThePackagesOwnMinutes(t *testing.T) {
-	e := newEnv(t, newLocal(t, local.Options{Name: "a"}))
-	minutes := func(n int) *int { return &n }
-	window := e.token(t, ordertoken.Claims{
-		OrderID: "order-60", Kind: ordertoken.KindStart, PackageID: smallPkg,
-		AmountMicros: 6 * smallPrice, Minutes: minutes(60),
+// lifetimesAsked keeps the lifetime each create of a local provider asked for
+type lifetimesAsked struct {
+	mu  sync.Mutex
+	got []time.Duration
+}
+
+func (l *lifetimesAsked) hook(_ int, req provider.CreateRequest) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.got = append(l.got, req.Lifetime)
+	return nil
+}
+
+func (l *lifetimesAsked) all() []time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.got)
+}
+
+// withSessions gives the saga a session writer over its own store
+func withSessions(d *saga.Deps) { d.Sessions = sessions.NewWriter(d.Store, d.Keys, d.Log) }
+
+// watchedEnv is an env with session events over one local provider whose creates it watches
+func watchedEnv(t *testing.T) (*env, string, *lifetimesAsked) {
+	t.Helper()
+	asked := &lifetimesAsked{}
+	root := t.TempDir()
+	e := newEnvWith(t, withSessions,
+		newLocal(t, local.Options{Name: "a", Root: root, CreateHook: asked.hook}))
+	return e, root, asked
+}
+
+// startClaims creates the start order c under the estimate and waits for its placing to end
+func (e *env) startClaims(
+	t *testing.T, c ordertoken.Claims, estimate uuid.UUID,
+) (store.Placement, error) {
+	t.Helper()
+	p, _, err := e.saga.Create(t.Context(), saga.CreateInput{
+		Token: e.token(t, c), EstimateID: estimate,
 	})
-	_, h, err := e.saga.Create(t.Context(), saga.CreateInput{Token: window})
-	if !errors.Is(err, saga.ErrBadToken) || h != "" {
-		t.Fatalf("a 60-minute claim on %s = %q, %v, want ErrBadToken", smallPkg, h, err)
-	}
-	if n := e.placementCount(t); n != 0 {
-		t.Fatalf("%d placements recorded for a 60-minute claim", n)
-	}
-	own := e.token(t, ordertoken.Claims{
-		OrderID: "order-10", Kind: ordertoken.KindStart, PackageID: smallPkg,
-		AmountMicros: smallPrice, Minutes: minutes(10),
-	})
-	p, _, err := e.saga.Create(t.Context(), saga.CreateInput{Token: own})
-	if err != nil {
-		t.Fatalf("a claim of the package's own 10 minutes: %v", err)
-	}
 	e.saga.Wait()
-	got := e.reload(t, p.ID)
-	if got.State != store.PlacementReady || got.ReadyAt == nil || got.Deadline == nil ||
-		!near(*got.Deadline, got.ReadyAt.Add(10*time.Minute)) || got.StartSeconds != 600 {
-		t.Fatalf("own-minutes start %+v", got)
+	if p.ID == uuid.Nil {
+		t.Fatalf("create %s recorded nothing: %v", c.OrderID, err)
+	}
+	return e.reload(t, p.ID), err
+}
+
+// sessionMinutes are the minutes each placement event of the placement's record says, by phase
+func (e *env) sessionMinutes(t *testing.T, id uuid.UUID) map[string]int {
+	t.Helper()
+	rec, err := e.store.SessionRecordByPlacement(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs, err := e.store.SessionEvents(t.Context(), rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]int{}
+	for _, ev := range evs {
+		if ev.Kind != sessions.KindPlacement {
+			continue
+		}
+		var f struct {
+			Phase   string `json:"phase"`
+			Minutes int    `json:"minutes"`
+		}
+		if err := json.Unmarshal(ev.Data, &f); err != nil {
+			t.Fatal(err)
+		}
+		out[f.Phase] = f.Minutes
+	}
+	return out
+}
+
+// ranFor checks a ready start of minutes of a 10-minute package: its paid seconds, its lifetime
+// at create and at ready, its deadline, deadline job and ready event, budgets and session events
+func (e *env) ranFor(
+	t *testing.T, p store.Placement, root string, asked []time.Duration, minutes int,
+) {
+	t.Helper()
+	run := time.Duration(minutes) * time.Minute
+	if p.State != store.PlacementReady || p.ReadyAt == nil || p.Deadline == nil ||
+		!near(*p.Deadline, p.ReadyAt.Add(run)) {
+		t.Fatalf("placement %+v, want ready with its deadline %v after ready", p, run)
+	}
+	o, err := e.store.OrderByID(t.Context(), p.OrderID)
+	paid := int64(minutes * 60)
+	eq(t, []any{o.SecondsBought, p.StartSeconds, err}, []any{paid, paid, nil})
+	eq(t, asked, []time.Duration{run + 5*time.Minute})
+	if lt := lifetime(t, root, p.ProviderRef); !near(lt, p.Deadline.Add(5*time.Minute)) {
+		t.Fatalf("provider lifetime %v, want deadline + 5m", lt)
+	}
+	k := int64(minutes / 10)
+	eq(t, []int64{p.EdgeBudgetBytes, p.EgressBudgetBytes}, []int64{k * (2 << 30), k * (1 << 30)})
+	res, err := e.river.JobList(t.Context(), river.NewJobListParams().Kinds("deadline"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Jobs) != 1 || !near(res.Jobs[0].ScheduledAt, *p.Deadline) {
+		t.Fatalf("deadline jobs %+v, want one at %v", res.Jobs, p.Deadline)
+	}
+	ev := e.oneEvent(t, saga.EventReady)
+	if ev.Deadline == nil || !ev.Deadline.Equal(*p.Deadline) {
+		t.Fatalf("ready event deadline %v, want %v", ev.Deadline, p.Deadline)
+	}
+	eq(t, e.sessionMinutes(t, p.ID), map[string]int{"placed": minutes, "ready": minutes})
+}
+
+func TestCreateWithoutMinutesClaimKeepsTenMinutes(t *testing.T) {
+	e, root, asked := watchedEnv(t)
+	p, err := e.startClaims(t, tokenFor(smallPkg, "order-1", smallPrice), uuid.Nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.ranFor(t, p, root, asked.all(), 10)
+}
+
+func TestCreateClaimOfOwnMinutesIsTheCatalogStart(t *testing.T) {
+	e, root, asked := watchedEnv(t)
+	p, err := e.startClaims(t, windowFor(smallPkg, "order-1", smallPrice, 10), uuid.Nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.ranFor(t, p, root, asked.all(), 10)
+}
+
+func TestCreateWindowSetsDeadlineAndSecondsBought(t *testing.T) {
+	e, root, asked := watchedEnv(t)
+	p, err := e.startClaims(t, windowFor(smallPkg, "order-1", 6*smallPrice, 60), uuid.Nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.ranFor(t, p, root, asked.all(), 60)
+}
+
+// windowRefused checks a start refused for its window, failed and refundable for reason
+func windowRefused(
+	t *testing.T, p store.Placement, err error, reason string, want saga.WindowError,
+) {
+	t.Helper()
+	var we *saga.WindowError
+	if !errors.As(err, &we) || !errors.Is(err, want.Err) {
+		t.Fatalf("err %v, want a WindowError of %v", err, want.Err)
+	}
+	eq(t, *we, want)
+	if p.State != store.PlacementFailed || !p.Refundable || p.FailureReason != reason {
+		t.Fatalf("placement %+v, want failed refundable for %s", p, reason)
+	}
+}
+
+func TestCreateWindowPastLifetimeFailsExceedsLifetime(t *testing.T) {
+	a := newCapped(t, t.TempDir(), time.Hour)
+	e := newEnv(t, a)
+	c := windowFor(smallPkg, "order-1", 6*smallPrice, 60)
+	want := saga.WindowError{
+		PackageID: smallPkg, Minutes: 60, MaxWindowMinutes: 50, Err: saga.ErrExceedsLifetime,
+	}
+	first, err := e.startClaims(t, c, uuid.Nil)
+	windowRefused(t, first, err, saga.ReasonExceedsLifetime, want)
+	// A retry answers the same and records nothing more
+	again, err := e.startClaims(t, c, uuid.Nil)
+	windowRefused(t, again, err, saga.ReasonExceedsLifetime, want)
+	eq(t, again.ID, first.ID)
+	eq(t, e.placementCount(t), 1)
+	ev := e.oneEvent(t, saga.EventFailed)
+	eq(t, ev.Refundable && ev.Reason == saga.ReasonExceedsLifetime, true)
+	eq(t, len(e.attempts(t, first.ID)), 0)
+	eq(t, len(owned(t, a)), 0)
+
+	// A server without a lifetime cap takes the same window
+	b := capped{
+		Provider: newLocal(t, local.Options{Name: "b"}), calls: &atomic.Int64{},
+		hold: &atomic.Bool{},
+	}
+	e = newEnv(t, newCapped(t, t.TempDir(), time.Hour), b)
+	p, err := e.startClaims(t, windowFor(smallPkg, "order-2", 6*smallPrice, 60), uuid.Nil)
+	if err != nil || p.State != store.PlacementReady || p.Provider != "b" ||
+		!near(*p.Deadline, p.ReadyAt.Add(time.Hour)) {
+		t.Fatalf("placement %+v %v, want an hour on b", p, err)
+	}
+}
+
+// windowCatalogJSON is the test catalog's small-10m and its extension beside a GPU package
+const windowCatalogJSON = `{"packages": [
+	{"id": "small-10m", "resources": {"vcpu": 2, "memory_mib": 2048, "disk_gib": 10},
+		"minutes": 10, "price_micros": 50000},
+	{"id": "small-10m-more", "resources": {"vcpu": 2, "memory_mib": 2048, "disk_gib": 10},
+		"minutes": 10, "price_micros": 45000, "extension_of": "small-10m"},
+	{"id": "gpu-t4-10m", "resources": {"vcpu": 4, "memory_mib": 12288, "disk_gib": 40,
+		"gpu_count": 1, "gpu_memory_gib": 16, "gpu_model": "NVIDIA T4"},
+		"minutes": 10, "price_micros": 50000}
+]}`
+
+func TestCreateWindowInvalid(t *testing.T) {
+	a := newLocal(t, local.Options{Name: "a"})
+	g := gpuLocal{newLocal(t, local.Options{Name: "g", Sizes: []provider.Size{t4}})}
+	e := newEnvWith(t, func(d *saga.Deps) {
+		d.Catalog = loadCatalog(t, windowCatalogJSON)
+		d.Wallets = config.Wallets{
+			UsePayer: true, FacilitatorAddresses: []string{facilitator}, MaxConcurrent: 50,
+		}
+	}, a, g)
+	for _, tc := range []struct {
+		pkg          string
+		minutes, max int
+		reason       string
+	}{
+		{smallPkg, 25, 120, saga.ReasonWindowInvalid},
+		{smallPkg, 5, 120, saga.ReasonWindowInvalid},
+		{smallPkg, 130, 120, saga.ReasonExceedsLifetime},
+		{gpuPkg, 120, 110, saga.ReasonExceedsLifetime},
+		{morePkg, 60, 0, saga.ReasonWindowInvalid},
+	} {
+		want := saga.WindowError{
+			PackageID: tc.pkg, Minutes: tc.minutes, MaxWindowMinutes: tc.max,
+			Err: saga.ErrBadWindow,
+		}
+		if tc.reason == saga.ReasonExceedsLifetime {
+			want.Err = saga.ErrExceedsLifetime
+		}
+		c := windowFor(tc.pkg, fmt.Sprintf("%s-%d", tc.pkg, tc.minutes), 20*smallPrice, tc.minutes)
+		c.Payer, c.FeePayer = payerA, facilitator
+		first, err := e.startClaims(t, c, uuid.Nil)
+		windowRefused(t, first, err, tc.reason, want)
+		again, err := e.startClaims(t, c, uuid.Nil)
+		windowRefused(t, again, err, tc.reason, want)
+		eq(t, again.ID, first.ID)
+		eq(t, len(e.attempts(t, first.ID)), 0)
+	}
+	eq(t, e.placementCount(t), 5)
+	eq(t, len(e.events(t, saga.EventFailed)), 5)
+	eq(t, len(owned(t, a))+len(owned(t, g)), 0)
+	// The wallet still has all five starts of its burst
+	for i := range 5 {
+		if _, err := e.createPaid(t, "order-"+string(rune('a'+i)), payerA); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -1384,6 +1598,119 @@ func TestCreateFreeLiveOrderRefusedOnAPricedServer(t *testing.T) {
 	p, err := e.startPaid(t, "order-1", 0, uuid.Nil, placement.Requirements{})
 	priceChanged(t, p, err, 0, 3355)
 	eq(t, len(owned(t, boat)), 0)
+}
+
+/* Paid windows under the markup */
+
+// rated is a billed provider whose hourly rate a test may move
+type rated struct {
+	billed
+	rate *atomic.Int64
+}
+
+func newRated(t *testing.T, name string, hourly int64) rated {
+	t.Helper()
+	r := rated{billed: newBilled(t, name, hourly, 0), rate: &atomic.Int64{}}
+	r.rate.Store(hourly)
+	return r
+}
+
+func (r rated) HourlyCostMicros(provider.Size) int64 { return r.rate.Load() }
+
+// An hour and Boat's 10 s on small cost 18,050, priced at 19,855; at twice the rate 39,710
+const (
+	hourOnBoat        = 19_855
+	hourOnBoatDoubled = 39_710
+)
+
+// windowUnderpaid checks a 60-minute start of small-10m refused at the window's price now
+func windowUnderpaid(t *testing.T, p store.Placement, err error, paid, price int64) {
+	t.Helper()
+	var ue *saga.UnderpaidError
+	if !errors.As(err, &ue) {
+		t.Fatalf("err %v, want an UnderpaidError", err)
+	}
+	eq(t, *ue, saga.UnderpaidError{
+		PackageID: smallPkg, PaidMicros: paid, PriceMicros: price, Minutes: 60,
+	})
+	if p.State != store.PlacementFailed || !p.Refundable ||
+		p.FailureReason != saga.ReasonPriceChanged {
+		t.Fatalf("placement %+v, want failed refundable for %s", p, saga.ReasonPriceChanged)
+	}
+}
+
+func TestCreateWindowUnderpaidRefusesWithWindowPrice(t *testing.T) {
+	boat := newBilled(t, "boat", boatRate, 0)
+	e := newEnvWith(t, live(t), boat)
+	p, err := e.startClaims(t, windowFor(smallPkg, "order-1", 3355, 60), uuid.Nil)
+	windowUnderpaid(t, p, err, 3355, hourOnBoat)
+	eq(t, len(e.attempts(t, p.ID)), 0)
+	eq(t, len(owned(t, boat)), 0)
+	ev := e.oneEvent(t, saga.EventFailed)
+	eq(t, ev.Refundable && ev.Reason == saga.ReasonPriceChanged, true)
+}
+
+func TestWindowedOrderCannotClaimTheTenMinuteQuote(t *testing.T) {
+	boat := newBilled(t, "boat", boatRate, 0)
+	e := newEnvWith(t, live(t), boat)
+	est := e.hold(t, "boat", 3050, 3355)
+	// The held server's hour costs 18,050, inside 3,355 and the rise, so only the key refuses it
+	p, err := e.startClaims(t, windowFor(smallPkg, "order-1", 3355, 60), est)
+	windowUnderpaid(t, p, err, 3355, hourOnBoat)
+	eq(t, len(owned(t, boat)), 0)
+	q, ok, err := e.store.QuoteFor(t.Context(), est, smallPkg, 0, time.Hour)
+	eq(t, []any{q.OrderID, ok, err}, []any{"", true, nil})
+}
+
+func TestCreateHonorsTheHeldWindowQuote(t *testing.T) {
+	boat := newRated(t, "boat", boatRate)
+	e := newEnvWith(t, live(t), boat)
+	est := uuid.New()
+	err := e.store.PutQuotes(t.Context(), est, []store.Quote{
+		{PackageID: smallPkg, Provider: "boat", SizeName: small.Name, CostMicros: 3050,
+			PriceMicros: 3355},
+		{PackageID: smallPkg, Minutes: 60, Provider: "boat", SizeName: small.Name,
+			CostMicros: 18_050, PriceMicros: hourOnBoat},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	boat.rate.Store(2 * boatRate)
+	p, err := e.startClaims(t, windowFor(smallPkg, "order-1", hourOnBoat, 60), est)
+	if err != nil || p.State != store.PlacementReady || p.Provider != "boat" ||
+		!near(*p.Deadline, p.ReadyAt.Add(time.Hour)) {
+		t.Fatalf("placement %+v %v, want an hour on boat", p, err)
+	}
+	q, ok, err := e.store.QuoteFor(t.Context(), est, smallPkg, 60, time.Hour)
+	eq(t, []any{q.OrderID, ok, err}, []any{"order-1", true, nil})
+	// The first order claimed the window's hold, so a second one pays the window's price now
+	p, err = e.startClaims(t, windowFor(smallPkg, "order-2", hourOnBoat, 60), est)
+	windowUnderpaid(t, p, err, hourOnBoat, hourOnBoatDoubled)
+	p, err = e.startClaims(t, windowFor(smallPkg, "order-3", hourOnBoatDoubled, 60), est)
+	if err != nil || p.State != store.PlacementReady || p.Provider != "boat" {
+		t.Fatalf("placement %+v %v, want ready on boat", p, err)
+	}
+	q, ok, err = e.store.QuoteFor(t.Context(), est, smallPkg, 0, time.Hour)
+	eq(t, []any{q.OrderID, q.PriceMicros, ok, err}, []any{"", int64(3355), true, nil})
+}
+
+func TestRetriedWindowKeepsItsAnswer(t *testing.T) {
+	boat := newRated(t, "boat", boatRate)
+	e := newEnvWith(t, live(t), boat)
+	c := windowFor(smallPkg, "order-1", hourOnBoat, 60)
+	p, err := e.startClaims(t, c, uuid.Nil)
+	if err != nil || p.State != store.PlacementReady || p.Provider != "boat" {
+		t.Fatalf("placement %+v %v, want ready on boat", p, err)
+	}
+	// The window now costs twice what the order paid, as a rate raised after it would
+	boat.rate.Store(2 * boatRate)
+	again, err := e.startClaims(t, c, uuid.Nil)
+	if err != nil || again.ID != p.ID || again.State != store.PlacementReady ||
+		!again.Deadline.Equal(*p.Deadline) {
+		t.Fatalf("retry %+v %v", again, err)
+	}
+	eq(t, len(e.events(t, saga.EventFailed)), 0)
+	eq(t, len(owned(t, boat)), 1)
 }
 
 /* Extensions under the markup */

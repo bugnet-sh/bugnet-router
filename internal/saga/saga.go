@@ -364,15 +364,12 @@ func (s *Saga) Create(
 	if err != nil {
 		return store.Placement{}, "", err
 	}
-	pkg, err := s.lookupPackage(c.PackageID)
+	own, err := s.lookupPackage(c.PackageID)
 	if err != nil {
 		return store.Placement{}, "", err
 	}
-	// Create starts only the package's own minutes, so a claim of any other is refused unrecorded
-	if w := c.WindowMinutes(pkg.Minutes); w != pkg.Minutes {
-		return store.Placement{}, "", fmt.Errorf("%w: order %s claims %d minutes of %s, not %d",
-			ErrBadToken, c.OrderID, w, pkg.ID, pkg.Minutes)
-	}
+	// From here pkg is the window the order paid for, and own only explains a refusal
+	pkg, why := s.window(own, c)
 	if s.keyID == "" {
 		return store.Placement{}, "", errNoKeys
 	}
@@ -381,15 +378,19 @@ func (s *Saga) Create(
 		ID: uuid.New(), HandleSHA256: sha, OrderID: c.OrderID, PackageID: pkg.ID, KeyID: s.keyID,
 		NeedsSecrets: req.Secrets, FeePayer: c.FeePayer, AmountMicros: c.PackageMicros(),
 		FeeMicros: c.FeeMicros, SecondsBought: int64(pkg.Minutes) * 60,
-		Tx:     c.Tx,
-		Source: in.Source,
-		PaidAt: s.paidAt(c, arrived),
+		Tx:            c.Tx,
+		Source:        in.Source,
+		PaidAt:        s.paidAt(c, arrived),
+		FailureReason: why,
 	}
 	bind := s.bindTo(in, pkg)
 	t := terms{paid: c.PackageMicros()}
-	t.prefer = s.heldServer(ctx, in.EstimateID, pkg, req, c.OrderID, t.paid)
-	if np.FailureReason, err = s.startRefusal(ctx, c, pkg, req, t, bind); err != nil {
-		return store.Placement{}, "", fmt.Errorf("find candidates: %w", err)
+	if why == "" {
+		t.prefer = s.heldServer(ctx, in.EstimateID, pkg, req, c.OrderID, t.paid)
+		np.FailureReason, err = s.startRefusal(ctx, c, own, pkg, req, t, bind)
+		if err != nil {
+			return store.Placement{}, "", fmt.Errorf("find candidates: %w", err)
+		}
 	}
 	rec, err := s.record(ctx, c, np, bind)
 	if err != nil {
@@ -414,6 +415,8 @@ func (s *Saga) Create(
 			refusal = fmt.Errorf("%w for package %s", placement.ErrNoCandidate, pkg.ID)
 		case ReasonPriceChanged:
 			refusal = underpaid(c, pkg, s.startPrice(pkg, req))
+		case ReasonWindowInvalid, ReasonExceedsLifetime:
+			refusal = s.windowRefusal(own, c, req, p.FailureReason)
 		case ReasonWalletBusy:
 			refusal = ErrWalletBusy
 		case ReasonWalletRateLimited:
@@ -522,10 +525,10 @@ func holdOf(
 	return h
 }
 
-// startRefusal is why a start cannot begin, empty when a candidate fits what it paid
+// startRefusal is why a start of pkg, own or a window of it, cannot begin, empty when one can
 func (s *Saga) startRefusal(
-	ctx context.Context, c ordertoken.Claims, pkg catalog.Package, req placement.Requirements,
-	t terms, bind *bindRequest,
+	ctx context.Context, c ordertoken.Claims, own, pkg catalog.Package,
+	req placement.Requirements, t terms, bind *bindRequest,
 ) (string, error) {
 	if !covers(c, pkg.PriceMicros) {
 		return ReasonPriceChanged, nil
@@ -543,6 +546,10 @@ func (s *Saga) startRefusal(
 		if _, ok := s.d.Engine.Quote(s.quoteInputs(pkg, req)); ok {
 			return ReasonPriceChanged, nil
 		}
+	}
+	// No free server's lifetime takes the window while one takes the package's own minutes
+	if pkg.Windowed() && s.startsNow(own, req) {
+		return ReasonExceedsLifetime, nil
 	}
 	if s.readyFits(ctx, bind) {
 		return "", nil
@@ -742,9 +749,15 @@ type UnderpaidError struct {
 	PackageID   string
 	PaidMicros  int64
 	PriceMicros int64
+	// Minutes is a windowed start's paid minutes, 0 for a start of its package's own
+	Minutes int
 }
 
 func (e *UnderpaidError) Error() string {
+	if e.Minutes > 0 {
+		return fmt.Sprintf("%v: paid %d, %d minutes of %s cost %d", ErrUnderpaid, e.PaidMicros,
+			e.Minutes, e.PackageID, e.PriceMicros)
+	}
 	return fmt.Sprintf("%v: paid %d, %s costs %d", ErrUnderpaid, e.PaidMicros, e.PackageID,
 		e.PriceMicros)
 }
@@ -759,7 +772,11 @@ func covers(c ordertoken.Claims, price int64) bool {
 
 // underpaid is the refusal of an order that paid less than price, what pkg costs now
 func underpaid(c ordertoken.Claims, pkg catalog.Package, price int64) *UnderpaidError {
-	return &UnderpaidError{PackageID: pkg.ID, PaidMicros: c.PackageMicros(), PriceMicros: price}
+	ue := &UnderpaidError{PackageID: pkg.ID, PaidMicros: c.PackageMicros(), PriceMicros: price}
+	if pkg.Windowed() {
+		ue.Minutes = pkg.Minutes
+	}
+	return ue
 }
 
 // lookupPackage returns the catalog's package with this ID or ErrUnknownPackage
