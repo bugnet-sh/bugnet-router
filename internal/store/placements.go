@@ -70,6 +70,8 @@ type Placement struct {
 	// PaidMicros sums the package share of the start order and every extension recorded, zero
 	// once the placement failed with its charge refunded
 	PaidMicros int64
+	// StartSeconds is the start order's paid seconds, 0 for an order from before they were kept
+	StartSeconds int64
 	// EndEvidence is the signal an end for a reason recorded, nil for none
 	EndEvidence json.RawMessage
 	// EndActor is router or operator:<name> for an end for a reason, empty for none
@@ -202,6 +204,8 @@ const placementColumns = `id, handle_sha256, order_id, package_id, state, coales
 	(select coalesce(sum(o.amount_micros), 0)::bigint from orders o
 		where o.placement_id = placements.id
 			and not (placements.state = 'failed' and placements.refundable)),
+	coalesce((select o.seconds_bought from orders o where o.order_id = placements.order_id),
+		0)::bigint,
 	end_evidence, coalesce(end_actor, ''), egress_source, egress_source_bind,
 	egress_source_read_at, degraded_since, cost_micros, edge_bytes, egress_bytes,
 	coalesce(start_path, ''), sandbox_created_at, paid_at, hedged, coalesce(image_version, ''),
@@ -221,7 +225,7 @@ func (s *Store) scanPlacement(row pgx.Row) (Placement, error) {
 		&p.GateReadyAt, &p.AppliedHosts, &p.NeedsSecrets, &p.Payer, &p.EstimateID,
 		&p.SourceKind, &p.SourceCanonical, &p.SourceRef, &p.SourceRevision, &p.SourceRead,
 		&p.SourceUnread,
-		&p.PaidMicros, &p.EndEvidence, &p.EndActor, &src, &bind, &readAt,
+		&p.PaidMicros, &p.StartSeconds, &p.EndEvidence, &p.EndActor, &src, &bind, &readAt,
 		&p.DegradedSince, &p.CostMicros, &p.EdgeBytes, &p.EgressBytes, &p.StartPath,
 		&p.SandboxCreatedAt, &p.PaidAt, &p.Hedged, &p.ImageVersion, &p.ImageManifest,
 		&p.RentedHourlyMicros)
