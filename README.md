@@ -877,6 +877,15 @@ minutes. A server takes a window only when its maximum lifetime reaches W plus 5
 10-minute package's longest window is 50 on E2B's hour, 110 on Lium's 2 hours and 120 on Boat and
 boxd.
 
+At ready the router asks the provider for a lifetime to the deadline plus 5 minutes, never past its
+maximum lifetime counted from the sandbox's creation: the attempt's start for a new sandbox, the
+member's creation for a pooled one, each cut to its whole second as the adapters keep it. A window
+whose ready took more than 5 minutes therefore keeps less slack. When that cap would end the
+sandbox less than a minute after the deadline, the attempt gives the sandbox back and the order
+fails over to the next server, and with none left it fails refundable with reason
+`exceeds_lifetime`, so a paid window never starts short. On Lium's 2 hours that is a 110-minute
+window whose ready came more than about 9 minutes after its attempt began.
+
 Every start option of `Estimate` and `PricePackage` carries `max_window_minutes`, the longest
 window of the package a free server takes now, at most its class's, 0 when no server is free. An
 extension option carries 0. `PricePackage` with `minutes` W answers `minutes` W and the price of a
@@ -2407,9 +2416,12 @@ and the outage count leave an `alerted` signal out, since it ended nothing.
 - A verdict with `CheckAccount` (a Lium stop, `insufficient_balance` or `dispute_block`, HF's four
   account cancel reasons), like any `abuse` verdict, inserts `account_check{provider}` at once,
   also when the placement is already terminating. The account checker then records the block.
-- A lifetime that differs from the deadline plus five minutes by more than `lifetime_drift` is set
-  again under the placement's row lock, which an extension holds until its new deadline commits,
-  and at most once per placement every 10 minutes (`reconcile:life:<placement>`).
+- A lifetime more than `lifetime_drift` past the deadline plus five minutes is set back to it. One
+  more than `lifetime_drift` short of it is raised to it, never past the provider's maximum
+  lifetime counted from the sandbox's creation (the earlier of the placement's creation and a
+  pooled member's, cut to its whole second), and one already within `lifetime_drift` of that cap is
+  left alone. Each fix runs under the placement's row lock, which an extension holds until its new
+  deadline commits, and at most once per placement every 10 minutes (`reconcile:life:<placement>`).
 
 The sweep inserts a `reconcile{placement}` job for each placement ready on a provider for longer
 than `ready_grace` that its complete listing lacks or shows `degraded`, `stopped`, `failed` or
