@@ -84,7 +84,7 @@ func (p *Provider) CheckAccount(ctx context.Context) (provider.Account, error) {
 	return acc, nil
 }
 
-// headroom is design 3.9's floor: each billed pod to its removal, each slot a check and a window
+// headroom is design 3.9's floor: each billed pod up to a window, each slot a check and a window
 func (p *Provider) headroom(pods []podItem) int64 {
 	dearest := p.sizes[len(p.sizes)-1].MaxHourlyMicros
 	now := p.now()
@@ -98,10 +98,10 @@ func (p *Provider) headroom(pods []podItem) int64 {
 		if pod.Price != nil && *pod.Price >= 0 && *pod.Price < maxUSD {
 			price = micros(*pod.Price)
 		}
-		// A pod with no removal read may run the whole window sold
+		// A pod holds the window sold, or its time to removal when sooner, never under 15 minutes
 		room := p.soldWindow
 		if at, ok := parseTime(pod.RemovalScheduledAt); ok {
-			room = max(rentRoom, min(at.Sub(now), p.maxLifetime))
+			room = max(rentRoom, min(at.Sub(now), p.soldWindow, p.maxLifetime))
 		}
 		need = addHours(need, price, room)
 	}

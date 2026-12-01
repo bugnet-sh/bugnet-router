@@ -286,8 +286,8 @@ func TestHeadroomUnchangedForTenMinutes(t *testing.T) {
 			billed("DELETING", 9, ""),
 		}
 		eq(t, p.headroom(pods), int64(62_500+75_000+100_000+1_225_000)+slotsMicros)
-		// A pod removed sooner than 15 minutes from now, or past its removal, still holds 15
-		for _, at := range []time.Duration{10 * time.Minute, -time.Minute} {
+		// A pod removed 10 minutes or an hour from now, or past its removal, holds 15 minutes
+		for _, at := range []time.Duration{10 * time.Minute, -time.Minute, time.Hour} {
 			removal := c.now().Add(at).Format(time.RFC3339)
 			eq(t, p.headroom([]podItem{billed("RUNNING", 0.25, removal)}),
 				int64(62_500)+slotsMicros)
@@ -310,11 +310,15 @@ func TestHeadroomCountsTheSoldWindow(t *testing.T) {
 	// A pod removed 100 minutes from now holds those minutes at its price
 	eq(t, p.headroom([]podItem{billed("RUNNING", 2.9, at(100*time.Minute))}),
 		int64(17_400_000+4_833_334))
-	// No pod outlives the max lifetime, and each holds 15 minutes at least
+	// A pod holds no more than the sold window, and 15 minutes at least
 	eq(t, p.headroom([]podItem{billed("RUNNING", 2.9, at(3*time.Hour))}),
-		int64(17_400_000+5_800_000))
+		int64(17_400_000+5_558_334))
 	eq(t, p.headroom([]podItem{billed("RUNNING", 2.9, at(5*time.Minute))}),
 		int64(17_400_000+725_000))
+	// No pod outlives the max lifetime, even under a longer window
+	long, _ := headroomOf(t, 3, 2_900_000, 3*time.Hour)
+	pod := []podItem{billed("RUNNING", 2.9, at(4*time.Hour))}
+	eq(t, long.headroom(pod)-long.headroom(nil), int64(5_800_000))
 }
 
 func TestHeadroomCountsAPodWithoutRemovalAsTheWindow(t *testing.T) {
@@ -333,7 +337,7 @@ func TestHeadroomCountsAPodWithoutRemovalAsTheWindow(t *testing.T) {
 
 func TestHeadroomNeverWraps(t *testing.T) {
 	opts := testOptions()
-	opts.MaxLifetime = 720 * time.Hour
+	opts.MaxLifetime, opts.SoldWindow = 720*time.Hour, 720*time.Hour
 	c := newClock()
 	p, err := newProvider(opts, c.now)
 	if err != nil {
