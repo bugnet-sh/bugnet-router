@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -37,6 +38,8 @@ func (failingEngine) Quote(placement.Inputs) (placement.Candidate, bool) {
 
 func (failingEngine) PricesPerNode(string) bool { return false }
 
+func (failingEngine) MaxWindow([]placement.Candidate, int, int) int { return 0 }
+
 // Boat small's and E2B's hourly rates for the small size, both billed by the second
 const (
 	boatRate = 18_000
@@ -60,13 +63,22 @@ const liveCatalog = `{"packages": [
 		"minutes": 10}
 ]}`
 
-// metered is a local provider whose hourly rate a test may move
+// metered is a local provider whose hourly rate and lifetime cap a test may move
 type metered struct {
 	*local.Provider
 	hourly *atomic.Int64
+	life   *atomic.Int64 // the lifetime cap in nanoseconds, the local provider's while nil or 0
 }
 
 func (m metered) HourlyCostMicros(provider.Size) int64 { return m.hourly.Load() }
+
+func (m metered) Capabilities() provider.Capabilities {
+	c := m.Provider.Capabilities()
+	if m.life != nil && m.life.Load() > 0 {
+		c.MaxLifetime = time.Duration(m.life.Load())
+	}
+	return c
+}
 
 // rate names one server and what it bills an hour
 type rate struct {
@@ -79,20 +91,24 @@ type servers struct {
 	engine  *placement.Engine
 	tracker *placement.Tracker
 	hourly  map[string]*atomic.Int64
+	life    map[string]*atomic.Int64
 }
 
 // newServers lists one provider per rate, in the order given
 func newServers(t *testing.T, rates ...rate) *servers {
 	t.Helper()
-	s := &servers{tracker: placement.NewTracker(time.Now), hourly: map[string]*atomic.Int64{}}
+	s := &servers{
+		tracker: placement.NewTracker(time.Now), hourly: map[string]*atomic.Int64{},
+		life: map[string]*atomic.Int64{},
+	}
 	var ps []provider.Provider
 	for _, r := range rates {
-		h := &atomic.Int64{}
+		h, life := &atomic.Int64{}, &atomic.Int64{}
 		h.Store(r.hourly)
-		s.hourly[r.name] = h
+		s.hourly[r.name], s.life[r.name] = h, life
 		ps = append(ps, metered{Provider: local.New(local.Options{
 			Name: r.name, Root: t.TempDir(), Sizes: []provider.Size{small}, Increment: time.Second,
-		}), hourly: h})
+		}), hourly: h, life: life})
 	}
 	reg, err := provider.NewRegistry(ps, provider.Features{})
 	if err != nil {
@@ -107,6 +123,11 @@ func (s *servers) down(name string) {
 	for range 3 {
 		s.tracker.RecordFailure(name)
 	}
+}
+
+// limit caps how long a provider's sandboxes live
+func (s *servers) limit(name string, life time.Duration) {
+	s.life[name].Store(int64(life))
 }
 
 // liveOptions give the API server the live catalog on s at 10%, an estimator, a 45 m hold and a
@@ -152,13 +173,16 @@ func (e *env) quotes(t *testing.T, estimateID string) map[string]store.Quote {
 	return out
 }
 
-// ageQuotes moves the quotes of an estimate back to age ago
+// ageQuotes moves the quotes of an estimate, its windows' as well, back to age ago
 func (e *env) ageQuotes(t *testing.T, estimateID string, age time.Duration) {
 	t.Helper()
-	_, err := e.pool.Exec(t.Context(), `update price_quotes set quoted_at = now() - $2::interval
-		where estimate_id = $1`, uuid.MustParse(estimateID), age)
-	if err != nil {
-		t.Fatal(err)
+	for _, sql := range []string{
+		`update price_quotes set quoted_at = now() - $2::interval where estimate_id = $1`,
+		`update price_window_quotes set quoted_at = now() - $2::interval where estimate_id = $1`,
+	} {
+		if _, err := e.pool.Exec(t.Context(), sql, uuid.MustParse(estimateID), age); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -229,6 +253,8 @@ func (e *env) sameAsEstimate(t *testing.T, starts int) {
 		opts := e.estimate(t, r)
 		eq(t, len(opts), starts)
 		for _, want := range opts {
+			// The window an estimate shows is its own, which PricePackage answers when asked
+			want.WindowMinutes, want.WindowPriceMicros = 0, 0
 			if got := e.price(t, want.GetPackageId(), r); !proto.Equal(got, want) {
 				t.Fatalf("requirements %v, PricePackage %v, Estimate %v", r, got, want)
 			}
@@ -390,6 +416,10 @@ func TestPricePackageWritesNothing(t *testing.T) {
 		e.price(t, gpuPkg, &routerv1.Requirements{Ssh: true})
 		_, err := e.pricePackage(t, morePkg, nil)
 		mustCode(t, err, connect.CodeInvalidArgument, "NOT_START_PACKAGE")
+		e.windowPrice(t, smallPkg, 60, "")
+		e.windowPrice(t, smallPkg, 130, "")
+		_, err = e.priceWindow(t, smallPkg, 25, "")
+		mustCode(t, err, connect.CodeInvalidArgument, "WINDOW_INVALID")
 	}
 	eq(t, e.rowCounts(t), rows)
 	eq(t, e.keys(t), keys)
@@ -532,4 +562,133 @@ func TestPricePackageUnavailableKeepsAPrice(t *testing.T) {
 		eq(t, offer(e.lockedPrice(t, smallPkg, id)), []any{int64(3355), false, "no_candidate"})
 		eq(t, offer(e.lockedPrice(t, gpuPkg, id)), []any{int64(0), false, "feature_unavailable"})
 	}
+}
+
+// priceWindow prices minutes of a start package under the quotes of an estimate
+func (e *env) priceWindow(
+	t *testing.T, id string, minutes uint32, estimateID string,
+) (*routerv1.PackageOption, error) {
+	t.Helper()
+	resp, err := e.client.PricePackage(t.Context(), connect.NewRequest(
+		&routerv1.PricePackageRequest{PackageId: id, Minutes: minutes, EstimateId: estimateID}))
+	if err != nil {
+		return nil, err
+	}
+	return resp.Msg.GetOption(), nil
+}
+
+func (e *env) windowPrice(
+	t *testing.T, id string, minutes uint32, estimateID string,
+) *routerv1.PackageOption {
+	t.Helper()
+	opt, err := e.priceWindow(t, id, minutes, estimateID)
+	if err != nil {
+		t.Fatalf("price %d minutes of %s: %v", minutes, id, err)
+	}
+	return opt
+}
+
+// window is what an option says of its minutes, price, availability and longest window
+func window(o *routerv1.PackageOption) []any {
+	return []any{
+		o.GetMinutes(), o.GetPriceMicros(), o.GetAvailable(), o.GetUnavailableReason(),
+		o.GetMaxWindowMinutes(),
+	}
+}
+
+func TestPricePackageWindow(t *testing.T) {
+	s := newServers(t, rate{"boat", boatRate}, rate{"e2b", e2bRate})
+	e := newEnv(t, liveOptions(s))
+	// boat's 3,610 s cost 18,050, priced at 19,855
+	eq(t, window(e.windowPrice(t, smallPkg, 60, "")),
+		[]any{uint32(60), int64(19855), true, "", uint32(120)})
+	for _, minutes := range []uint32{0, 10} {
+		eq(t, window(e.windowPrice(t, smallPkg, minutes, "")),
+			[]any{uint32(10), int64(3355), true, "", uint32(120)})
+	}
+	eq(t, window(e.windowPrice(t, smallPkg, 120, "")),
+		[]any{uint32(120), int64(39655), true, "", uint32(120)})
+	eq(t, window(e.windowPrice(t, smallPkg, 30, "")),
+		[]any{uint32(30), int64(9955), true, "", uint32(120)})
+	// A window of the 30-minute package is in its own steps
+	eq(t, window(e.windowPrice(t, longPkg, 60, "")),
+		[]any{uint32(60), int64(19855), true, "", uint32(120)})
+	// The answer names the catalog package, never a copy of its own
+	eq(t, e.windowPrice(t, smallPkg, 60, "").GetPackageId(), smallPkg)
+}
+
+func TestPricePackageWindowInvalid(t *testing.T) {
+	s := newServers(t, rate{"boat", boatRate})
+	e := newEnv(t, liveOptions(s))
+	for _, c := range []struct {
+		pkg     string
+		minutes uint32
+	}{{smallPkg, 15}, {smallPkg, 5}, {longPkg, 40}, {longPkg, 10}} {
+		_, err := e.priceWindow(t, c.pkg, c.minutes, "")
+		mustCode(t, err, connect.CodeInvalidArgument, "WINDOW_INVALID")
+		eq(t, errInfo(t, err).GetMetadata(), map[string]string{
+			"package_id": c.pkg, "minutes": strconv.Itoa(int(c.minutes)),
+			"max_window_minutes": "120",
+		})
+	}
+}
+
+func TestPricePackageWindowPastReach(t *testing.T) {
+	s := newServers(t, rate{"boat", boatRate}, rate{"e2b", e2bRate})
+	s.limit("e2b", time.Hour)
+	e := newEnv(t, liveOptions(s))
+	// Past the class's longest window, whatever the servers take
+	eq(t, window(e.windowPrice(t, smallPkg, 130, "")),
+		[]any{uint32(130), int64(0), false, "exceeds_lifetime", uint32(120)})
+	eq(t, window(e.windowPrice(t, gpuPkg, 120, "")),
+		[]any{uint32(120), int64(0), false, "exceeds_lifetime", uint32(0)})
+	// With only the 1-hour e2b open, 55 minutes before the slack hold 50
+	s.down("boat")
+	eq(t, window(e.windowPrice(t, smallPkg, 60, "")),
+		[]any{uint32(60), int64(0), false, "exceeds_lifetime", uint32(50)})
+	// e2b's 3,015 s cost 111,555, priced at 122,711
+	eq(t, window(e.windowPrice(t, smallPkg, 50, "")),
+		[]any{uint32(50), int64(122711), true, "", uint32(50)})
+	eq(t, window(e.windowPrice(t, smallPkg, 10, "")),
+		[]any{uint32(10), int64(25031), true, "", uint32(50)})
+}
+
+func TestPricePackageWindowHeld(t *testing.T) {
+	s := newServers(t, rate{"boat", boatRate}, rate{"e2b", e2bRate})
+	e := newEnv(t, liveOptions(s))
+	q, err := e.quote(t, &routerv1.EstimateRequest{})
+	eq(t, err, nil)
+	id := q.GetEstimateId()
+	est := uuid.MustParse(id)
+	// The 60-minute window held on boat at 18,000 an hour
+	hold := func() {
+		t.Helper()
+		eq(t, e.store.PutQuotes(t.Context(), est, []store.Quote{{
+			PackageID: smallPkg, Provider: "boat", SizeName: "small", CostMicros: 18050,
+			PriceMicros: 19855, HourlyMicros: boatRate, Minutes: 60,
+		}}), nil)
+	}
+	hold()
+	// boat moves to 36,000 an hour: 3,610 s cost 36,100, priced at 39,710
+	s.hourly["boat"].Store(2 * boatRate)
+	eq(t, window(e.windowPrice(t, smallPkg, 60, id)),
+		[]any{uint32(60), int64(19855), true, "", uint32(120)})
+	for _, minutes := range []uint32{0, 10} {
+		eq(t, window(e.windowPrice(t, smallPkg, minutes, id)),
+			[]any{uint32(10), int64(3355), true, "", uint32(120)})
+	}
+	// Each window holds only its own minutes, and without the estimate nothing holds
+	eq(t, e.windowPrice(t, smallPkg, 30, id).GetPriceMicros(), int64(19910))
+	eq(t, e.windowPrice(t, smallPkg, 60, "").GetPriceMicros(), int64(39710))
+	// A claimed window holds nothing for the next order, and leaves the package's own hold
+	_, ok, err := e.store.ClaimQuote(t.Context(), est, smallPkg, 60, "order-1", 19855, time.Hour)
+	eq(t, []any{ok, err}, []any{true, nil})
+	eq(t, e.windowPrice(t, smallPkg, 60, id).GetPriceMicros(), int64(39710))
+	eq(t, e.windowPrice(t, smallPkg, 10, id).GetPriceMicros(), int64(3355))
+	// Held again, then past the 45 minute hold
+	hold()
+	eq(t, e.windowPrice(t, smallPkg, 60, id).GetPriceMicros(), int64(19855))
+	e.ageQuotes(t, id, 46*time.Minute)
+	eq(t, e.windowPrice(t, smallPkg, 60, id).GetPriceMicros(), int64(39710))
+	eq(t, e.windowPrice(t, smallPkg, 10, id).GetPriceMicros(), int64(6710))
 }

@@ -60,6 +60,8 @@ const (
 	reasonSessionUnknown = "SESSION_UNKNOWN"
 	// reasonPriceChanged marks an order that paid less than the price the router asks now
 	reasonPriceChanged = "PRICE_CHANGED"
+	// reasonWindowInvalid marks paid minutes that are not a window the package sells
+	reasonWindowInvalid = "WINDOW_INVALID"
 )
 
 // Transfer reasons, named as DP 11.3 names them
@@ -141,9 +143,10 @@ const (
 
 // Codes a start package's unavailable_reason takes, never error text
 const (
-	unavailableNoCandidate = saga.ReasonNoCandidate
-	unavailableFeature     = "feature_unavailable"
-	unavailableInternal    = "internal"
+	unavailableNoCandidate     = saga.ReasonNoCandidate
+	unavailableFeature         = "feature_unavailable"
+	unavailableInternal        = "internal"
+	unavailableExceedsLifetime = saga.ReasonExceedsLifetime
 )
 
 var (
@@ -173,6 +176,7 @@ var codes = []struct {
 	{wallet.ErrBadAddress, connect.CodeInvalidArgument, reasonPayerInvalid},
 	{saga.ErrBadToken, connect.CodePermissionDenied, ""},
 	{saga.ErrUnderpaid, connect.CodeFailedPrecondition, reasonPriceChanged},
+	{saga.ErrBadWindow, connect.CodeInvalidArgument, reasonWindowInvalid},
 	{saga.ErrHandleMismatch, connect.CodePermissionDenied, ""},
 	{saga.ErrUnknownPackage, connect.CodeInvalidArgument, ""},
 	{saga.ErrQuoteInvalid, connect.CodeInvalidArgument, reasonQuoteInvalid},
@@ -292,14 +296,30 @@ func rateLimited(wait time.Duration) error {
 		errors.New("too many sandbox operations, slow down")), reasonRateLimited), wait)
 }
 
-// priceChanged refuses an underpaid order, naming its package, what it paid and the price now
+// priceChanged refuses an underpaid order: its package, what it paid, the price now and its window
 func priceChanged(ue *saga.UnderpaidError) error {
-	return withMeta(connect.NewError(connect.CodeFailedPrecondition, ue), reasonPriceChanged,
-		map[string]string{
-			"package_id":   ue.PackageID,
-			"paid_micros":  strconv.FormatInt(ue.PaidMicros, 10),
-			"price_micros": strconv.FormatInt(ue.PriceMicros, 10),
-		})
+	meta := map[string]string{
+		"package_id":   ue.PackageID,
+		"paid_micros":  strconv.FormatInt(ue.PaidMicros, 10),
+		"price_micros": strconv.FormatInt(ue.PriceMicros, 10),
+	}
+	if ue.Minutes > 0 {
+		meta["minutes"] = strconv.Itoa(ue.Minutes)
+	}
+	return withMeta(connect.NewError(connect.CodeFailedPrecondition, ue), reasonPriceChanged, meta)
+}
+
+// windowRefused refuses a start window, naming its package, its minutes and the longest one now
+func windowRefused(we *saga.WindowError) error {
+	code, reason := connect.CodeInvalidArgument, reasonWindowInvalid
+	if errors.Is(we, saga.ErrExceedsLifetime) {
+		code, reason = connect.CodeFailedPrecondition, reasonExceedsLifetime
+	}
+	return withMeta(connect.NewError(code, we), reason, map[string]string{
+		"package_id":         we.PackageID,
+		"minutes":            strconv.Itoa(we.Minutes),
+		"max_window_minutes": strconv.Itoa(we.MaxWindowMinutes),
+	})
 }
 
 // withRetry attaches a google.rpc.RetryInfo holding wait to ce
@@ -362,6 +382,9 @@ func (s *Server) toConnect(err error, fileOp bool) error {
 	}
 	if ue, ok := errors.AsType[*saga.UnderpaidError](err); ok {
 		return priceChanged(ue)
+	}
+	if we, ok := errors.AsType[*saga.WindowError](err); ok {
+		return windowRefused(we)
 	}
 	for _, c := range codes {
 		if !errors.Is(err, c.err) {

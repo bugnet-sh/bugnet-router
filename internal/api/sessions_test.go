@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -154,6 +155,45 @@ func TestSnapshotWhilePlacing(t *testing.T) {
 	if deadline.Before(before.Add(10*time.Minute)) || deadline.After(after.Add(10*time.Minute)) {
 		t.Fatalf("deadline %s, want 10 minutes after %s", deadline, before)
 	}
+}
+
+// snapshotDeadline is the deadline the session page's live snapshot of p says
+func (e *env) snapshotDeadline(t *testing.T, p *routerv1.Placement) time.Time {
+	t.Helper()
+	res, err := e.record(t, p.GetSessionUrl())
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, res.GetState(), "running")
+	var snap struct {
+		Deadline time.Time `json:"deadline"`
+	}
+	if err := json.Unmarshal(res.GetLiveJson(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	return snap.Deadline
+}
+
+func TestSnapshotWhilePlacingWindow(t *testing.T) {
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	defer release()
+	e := newEnv(t, options{holdReady: hold})
+	_, tok := e.windowOrder(t, smallPkg, 6*smallPrice, 60)
+	resp, err := e.createWith(t, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now().Truncate(time.Second)
+	deadline := e.snapshotDeadline(t, resp.Msg.GetPlacement())
+	after := time.Now()
+	release()
+	if deadline.Before(before.Add(time.Hour)) || deadline.After(after.Add(time.Hour)) {
+		t.Fatalf("deadline %s, want 60 minutes after %s", deadline, before)
+	}
+	// Once ready the snapshot says the placement's own deadline
+	p := e.waitReady(t, resp.Msg.GetHandle())
+	eq(t, e.snapshotDeadline(t, p).Equal(p.GetDeadline().AsTime().Truncate(time.Second)), true)
 }
 
 func TestSessionURLShape(t *testing.T) {

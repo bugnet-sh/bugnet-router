@@ -241,6 +241,9 @@ func (s *Server) snapshotDeadline(p store.Placement, now time.Time) time.Time {
 	if p.Deadline != nil {
 		return *p.Deadline
 	}
+	if p.StartSeconds > 0 {
+		return now.Add(time.Duration(p.StartSeconds) * time.Second)
+	}
 	pkg, _ := s.d.Catalog.Get(p.PackageID)
 	return now.Add(time.Duration(pkg.Minutes) * time.Minute)
 }

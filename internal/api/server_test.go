@@ -599,6 +599,16 @@ func (e *env) startOrder(t *testing.T, pkg string, amount int64) (string, string
 	})
 }
 
+// windowOrder returns a new start order's ID and its signed token, claiming minutes of pkg
+func (e *env) windowOrder(t *testing.T, pkg string, amount int64, minutes int) (string, string) {
+	t.Helper()
+	order := fmt.Sprintf("order-%d", e.orders.Add(1))
+	return order, e.token(t, ordertoken.Claims{
+		OrderID: order, Kind: ordertoken.KindStart, PackageID: pkg, AmountMicros: amount,
+		Minutes: &minutes,
+	})
+}
+
 func (e *env) extendToken(t *testing.T, h, pkg string, amount int64) string {
 	t.Helper()
 	sha, err := handle.Hash(h)
@@ -1916,6 +1926,11 @@ func TestErrorCodes(t *testing.T) {
 		err = extend(h, e.extendToken(t, h, morePkg, morePrice-1))
 		wantPriceChanged(t, err, morePkg, morePrice-1, morePrice)
 	})
+	t.Run("window the package does not sell is invalid", func(t *testing.T) {
+		_, tok := e.windowOrder(t, smallPkg, 3*smallPrice, 25)
+		_, err := e.createWith(t, tok)
+		mustCode(t, err, connect.CodeInvalidArgument, "WINDOW_INVALID")
+	})
 	t.Run("extend for another handle is permission denied", func(t *testing.T) {
 		other, _ := handle.New()
 		wantCode(t, extend(h, e.extendToken(t, other, morePkg, morePrice)),
@@ -2582,4 +2597,74 @@ func TestHealthAndReady(t *testing.T) {
 			t.Errorf("%s: healthz %d", name, code)
 		}
 	}
+}
+
+func TestCreatePlacementWindow(t *testing.T) {
+	e := newEnv(t, options{})
+	order, tok := e.windowOrder(t, smallPkg, 6*smallPrice, 60)
+	resp, err := e.createWith(t, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := resp.Msg.GetHandle()
+	p := e.waitReady(t, h)
+	deadline := p.GetDeadline().AsTime()
+	eq(t, deadline.Sub(p.GetReadyAt().AsTime()), time.Hour)
+	o, err := e.store.OrderByID(t.Context(), order)
+	eq(t, []any{o.SecondsBought, p.GetPaidMicros(), err},
+		[]any{int64(3600), int64(6 * smallPrice), nil})
+	ext, err := e.client.ExtendPlacement(t.Context(), connect.NewRequest(
+		&routerv1.ExtendPlacementRequest{
+			Handle: h, OrderToken: e.extendToken(t, h, morePkg, morePrice),
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, ext.Msg.GetPlacement().GetDeadline().AsTime().Sub(deadline), 10*time.Minute)
+}
+
+func TestCreatePlacementWindowErrors(t *testing.T) {
+	e := newEnv(t, options{})
+	for _, c := range []struct {
+		minutes int
+		amount  int64
+		code    connect.Code
+		reason  string
+		failed  string
+		meta    map[string]string
+	}{
+		{25, 3 * smallPrice, connect.CodeInvalidArgument, "WINDOW_INVALID", "window_invalid",
+			map[string]string{"minutes": "25", "max_window_minutes": "120"}},
+		{130, 13 * smallPrice, connect.CodeFailedPrecondition, "EXCEEDS_LIFETIME",
+			"exceeds_lifetime", map[string]string{"minutes": "130", "max_window_minutes": "120"}},
+		{60, smallPrice, connect.CodeFailedPrecondition, "PRICE_CHANGED", "price_changed",
+			map[string]string{
+				"minutes": "60", "paid_micros": "50000", "price_micros": "300000",
+			}},
+	} {
+		c.meta["package_id"] = smallPkg
+		order, tok := e.windowOrder(t, smallPkg, c.amount, c.minutes)
+		for range 2 {
+			_, err := e.createWith(t, tok)
+			mustCode(t, err, c.code, c.reason)
+			eq(t, errInfo(t, err).GetMetadata(), c.meta)
+			got := e.getOrder(t, order)
+			eq(t, []any{got.GetRedeemed(), got.GetPlacementState(), got.GetRefundable(),
+				got.GetFailureReason()}, []any{true, "failed", true, c.failed})
+		}
+	}
+}
+
+func TestPriceChangedCarriesMinutes(t *testing.T) {
+	e := newEnv(t, options{})
+	_, tok := e.windowOrder(t, smallPkg, 5*smallPrice, 60)
+	_, err := e.createWith(t, tok)
+	mustCode(t, err, connect.CodeFailedPrecondition, "PRICE_CHANGED")
+	eq(t, errInfo(t, err).GetMetadata()["minutes"], "60")
+	// A start of the package's own minutes names no minutes, claimed or not
+	_, err = e.createWith(t, e.startToken(t, smallPkg, smallPrice-1))
+	wantPriceChanged(t, err, smallPkg, smallPrice-1, smallPrice)
+	_, tok = e.windowOrder(t, smallPkg, smallPrice-1, 10)
+	_, err = e.createWith(t, tok)
+	wantPriceChanged(t, err, smallPkg, smallPrice-1, smallPrice)
 }

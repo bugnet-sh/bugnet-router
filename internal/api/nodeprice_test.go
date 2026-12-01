@@ -95,3 +95,22 @@ func TestQuotesHoldAPerNodeServerByItsHour(t *testing.T) {
 	boatHour.Store(2 * boatRate)
 	eq(t, offer(e.lockedPrice(t, smallPkg, id)), []any{int64(3355), true, ""})
 }
+
+func TestPricePackageWindowOnAPerNodeServer(t *testing.T) {
+	hour := &atomic.Int64{}
+	hour.Store(280_000)
+	lium := perNode{Provider: local.New(local.Options{Name: "lium", Root: t.TempDir(),
+		Sizes: []provider.Size{l4Node}, Increment: time.Second}), quote: hour}
+	reg, err := provider.NewRegistry([]provider.Provider{lium}, provider.Features{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := placement.New(reg, placement.NewTracker(time.Now), nil)
+	e := newEnv(t, options{apiCatalog: liveCatalog, apiEngine: engine, apiRule: &tenPercent})
+	// The node's hour for the whole window and its 7-minute start once: 312,667, so 343,934
+	fee, _ := lium.StartCostAt(l4Node, 280_000)
+	cost := placement.CostMicros(280_000, tenPercent.Billed("lium", time.Hour), time.Second) + fee
+	eq(t, tenPercent.Price(cost), int64(343_934))
+	eq(t, window(e.windowPrice(t, gpuPkg, 60, "")),
+		[]any{uint32(60), int64(343_934), true, "", uint32(110)})
+}

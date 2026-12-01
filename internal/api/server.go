@@ -119,6 +119,8 @@ type Engine interface {
 	Quote(in placement.Inputs) (placement.Candidate, bool)
 	// PricesPerNode reports whether the named provider prices each node on its own under a cap
 	PricesPerNode(name string) bool
+	// MaxWindow is the longest run in steps of minutes up to ceiling that any of cs takes
+	MaxWindow(cs []placement.Candidate, minutes, ceiling int) int
 }
 
 // Deps are the services and settings a Server works with
@@ -417,7 +419,7 @@ func (s *Server) Estimate(
 		if pkg.ExtensionOf != "" {
 			continue
 		}
-		opt, q := s.startOption(pkg, need)
+		opt, q, _ := s.startOption(pkg, need)
 		opts = append(opts, opt)
 		quoted[pkg.ID] = q
 	}
@@ -489,7 +491,7 @@ func (s *Server) putQuotes(
 	}
 }
 
-// PricePackage answers a start package as Estimate lists it or as its quote holds, writing nothing
+// PricePackage answers a start of a package or a window of it as held or as live, writing nothing
 func (s *Server) PricePackage(
 	ctx context.Context, req *connect.Request[routerv1.PricePackageRequest],
 ) (*connect.Response[routerv1.PricePackageResponse], error) {
@@ -503,11 +505,37 @@ func (s *Server) PricePackage(
 		return nil, withInfo(ce, reasonNotStartPackage)
 	}
 	need := requirements(req.Msg.GetRequirements())
-	opt, held := s.heldOption(ctx, pkg, need, req.Msg.GetEstimateId())
-	if !held {
-		opt, _ = s.startOption(pkg, need)
+	estimate := req.Msg.GetEstimateId()
+	live, _, _ := s.startOption(pkg, need)
+	most := live.GetMaxWindowMinutes()
+	answer := func(opt *routerv1.PackageOption) *connect.Response[routerv1.PricePackageResponse] {
+		opt.MaxWindowMinutes = most
+		return connect.NewResponse(&routerv1.PricePackageResponse{Option: opt})
 	}
-	return connect.NewResponse(&routerv1.PricePackageResponse{Option: opt}), nil
+	w := int(req.Msg.GetMinutes())
+	if w == 0 || w == pkg.Minutes {
+		if held, ok := s.heldOption(ctx, pkg, need, estimate); ok {
+			return answer(held), nil
+		}
+		return answer(live), nil
+	}
+	win, ok := pkg.Window(w)
+	switch {
+	case w < pkg.Minutes || w%pkg.Minutes != 0:
+		return nil, windowRefused(&saga.WindowError{
+			PackageID: pkg.ID, Minutes: w, MaxWindowMinutes: int(most), Err: saga.ErrBadWindow,
+		})
+	case w > s.d.Windows.Cap(pkg) || most > 0 && w > int(most) || !ok:
+		// A refused window has no price, so it never advertises a start the router will not sell
+		opt := packageOption(pkg, 0, false, unavailableExceedsLifetime)
+		opt.Minutes = uint32(w)
+		return answer(opt), nil
+	}
+	if held, ok := s.heldOption(ctx, win, need, estimate); ok {
+		return answer(held), nil
+	}
+	opt, _, _ := s.startOption(win, need)
+	return answer(opt), nil
 }
 
 // heldOption is pkg at the price the estimate's quote holds, false when it holds none a start
@@ -537,10 +565,10 @@ func (s *Server) heldOption(
 	return packageOption(pkg, q.PriceMicros, true, ""), true
 }
 
-// startOption prices a start package on its quoted server and says whether one can host it now
+// startOption prices a start of pkg on its quoted server and gives the servers that take it now
 func (s *Server) startOption(
 	pkg catalog.Package, need placement.Requirements,
-) (*routerv1.PackageOption, placement.Candidate) {
+) (*routerv1.PackageOption, placement.Candidate, []placement.Candidate) {
 	in := placement.Inputs{
 		Package: pkg, Requirements: need, Rule: s.d.Rule, ImageAccept: s.d.ImageAccept,
 	}
@@ -556,7 +584,12 @@ func (s *Server) startOption(
 	if pkg.FixedPrice {
 		price = pkg.PriceMicros
 	}
-	return packageOption(pkg, price, err == nil, s.candidateReason(pkg, err)), q
+	opt := packageOption(pkg, price, err == nil, s.candidateReason(pkg, err))
+	if !pkg.Windowed() {
+		// Only a server free now counts, so a package none can host has a longest window of 0
+		opt.MaxWindowMinutes = uint32(s.d.Engine.MaxWindow(cs, pkg.Minutes, s.d.Windows.Cap(pkg)))
+	}
+	return opt, q, cs
 }
 
 // candidateReason is why no provider can host pkg after a candidates call, empty for none
