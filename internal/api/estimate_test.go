@@ -1,7 +1,9 @@
 package api_test
 
 import (
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +17,9 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/estimator"
 	"github.com/bugnet-sh/bugnet-router/internal/estimator/estimatortest"
 	"github.com/bugnet-sh/bugnet-router/internal/estimator/fetch"
+	"github.com/bugnet-sh/bugnet-router/internal/placement"
+	"github.com/bugnet-sh/bugnet-router/internal/provider"
+	"github.com/bugnet-sh/bugnet-router/internal/provider/local"
 	"github.com/bugnet-sh/bugnet-router/internal/store"
 )
 
@@ -303,4 +308,186 @@ func TestEstimateReusedRowRequotes(t *testing.T) {
 	eq(t, e.quotes(t, dear.GetEstimateId())[smallPkg], store.Quote{PackageID: smallPkg,
 		Provider: "e2b", SizeName: "small", CostMicros: 22755, PriceMicros: 25031})
 	eq(t, e.lockedPrice(t, smallPkg, dear.GetEstimateId()).GetPriceMicros(), int64(25031))
+}
+
+// minutesOf is an expected_minutes argument
+func minutesOf(n uint32) *uint32 { return &n }
+
+// windowOf is what an Estimate option says of its window
+func windowOf(o *routerv1.PackageOption) []any {
+	return []any{o.GetWindowMinutes(), o.GetWindowPriceMicros(), o.GetMaxWindowMinutes()}
+}
+
+// trio is what an Estimate option says of the 10-minute start and its extensions
+func trio(o *routerv1.PackageOption) []any {
+	return []any{o.GetFits(), o.GetExtensionsNeeded(), o.GetExtensionPackageId(),
+		o.GetTotalPriceMicros()}
+}
+
+// scriptQuote quotes script work of expected minutes, none when nil
+func (e *env) scriptQuote(t *testing.T, minutes *uint32) *routerv1.EstimateResponse {
+	t.Helper()
+	q, err := e.quote(t, &routerv1.EstimateRequest{Workload: routerv1.Workload_WORKLOAD_SCRIPT,
+		ExpectedMinutes: minutes})
+	if err != nil {
+		t.Fatalf("estimate: %v", err)
+	}
+	return q
+}
+
+// windowQuotes reads the stored window quotes of an estimate by package and minutes
+func (e *env) windowQuotes(t *testing.T, estimateID string) map[string]store.Quote {
+	t.Helper()
+	rows, err := e.pool.Query(t.Context(), `select package_id, minutes, provider, size_name,
+		cost_micros, price_micros, hourly_micros from price_window_quotes
+		where estimate_id = $1`, uuid.MustParse(estimateID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]store.Quote{}
+	for rows.Next() {
+		var q store.Quote
+		if err := rows.Scan(&q.PackageID, &q.Minutes, &q.Provider, &q.SizeName, &q.CostMicros,
+			&q.PriceMicros, &q.HourlyMicros); err != nil {
+			t.Fatal(err)
+		}
+		out[q.PackageID+"/"+strconv.Itoa(q.Minutes)] = q
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestEstimateWindowFields(t *testing.T) {
+	s := newServers(t, rate{"boat", boatRate}, rate{"e2b", e2bRate})
+	e := newEnv(t, liveOptions(s))
+	small := func(minutes *uint32) *routerv1.PackageOption {
+		return byPackage(e.scriptQuote(t, minutes).GetOptions())[smallPkg]
+	}
+	// boat's 3,610 s cost 18,050, priced at 19,855, and the start is still its 10 minutes
+	o := small(minutesOf(60))
+	eq(t, windowOf(o), []any{uint32(60), int64(19855), uint32(120)})
+	eq(t, offer(o), []any{int64(3355), true, ""})
+	eq(t, o.GetMinutes(), uint32(10))
+	eq(t, trio(o), []any{true, uint32(5), morePkg, int64(3355 + 5*3300)})
+	// 41 minutes take 50: 3,010 s cost 15,050, priced at 16,555
+	eq(t, windowOf(small(minutesOf(41))), []any{uint32(50), int64(16555), uint32(120)})
+	// 200 minutes stop at the longest window, 7,210 s priced at 39,655, and 19 extensions follow
+	o = small(minutesOf(200))
+	eq(t, windowOf(o), []any{uint32(120), int64(39655), uint32(120)})
+	eq(t, trio(o), []any{true, uint32(19), morePkg, int64(3355 + 19*3300)})
+	// No expected minutes is the package's own start
+	eq(t, windowOf(small(nil)), []any{uint32(10), int64(3355), uint32(120)})
+	// A window of the 30-minute package is in its own steps
+	long := byPackage(e.scriptQuote(t, minutesOf(41)).GetOptions())[longPkg]
+	eq(t, windowOf(long), []any{uint32(60), int64(19855), uint32(120)})
+
+	// On a per-node server the window is priced at the node's hour, which its row keeps
+	hour := &atomic.Int64{}
+	hour.Store(280_000)
+	lium := perNode{Provider: local.New(local.Options{Name: "lium", Root: t.TempDir(),
+		Sizes: []provider.Size{l4Node}, Increment: time.Second}), quote: hour}
+	reg, err := provider.NewRegistry([]provider.Provider{lium}, provider.Features{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gpu := newEnv(t, options{
+		apiCatalog: liveCatalog, apiEngine: placement.New(reg, placement.NewTracker(time.Now), nil),
+		apiRule: &tenPercent, quoteHold: 45 * time.Minute, quoteRise: 30_000, estimator: true,
+	})
+	q := gpu.scriptQuote(t, minutesOf(60))
+	// The node's hour for the whole window and its 7-minute start once: 312,667, so 343,934
+	eq(t, windowOf(byPackage(q.GetOptions())[gpuPkg]),
+		[]any{uint32(60), int64(343_934), uint32(110)})
+	held, ok, err := gpu.store.QuoteFor(t.Context(), uuid.MustParse(q.GetEstimateId()), gpuPkg,
+		60, time.Hour)
+	eq(t, []any{ok, err}, []any{true, nil})
+	eq(t, []any{held.Provider, held.PriceMicros, held.HourlyMicros},
+		[]any{"lium", int64(343_934), int64(280_000)})
+}
+
+func TestEstimateMaxWindowPerServer(t *testing.T) {
+	s := newServers(t, rate{"boat", boatRate}, rate{"e2b", e2bRate})
+	s.limit("e2b", time.Hour)
+	e := newEnv(t, liveOptions(s))
+	// Only the 1-hour e2b is free: 55 minutes before the slack hold 50
+	s.down("boat")
+	q := e.scriptQuote(t, minutesOf(60))
+	o := byPackage(q.GetOptions())[smallPkg]
+	// e2b's 3,015 s cost 111,555, priced at 122,711
+	eq(t, windowOf(o), []any{uint32(50), int64(122_711), uint32(50)})
+	eq(t, []any{o.GetFits(), o.GetShortOn()},
+		[]any{false, []routerv1.Dimension{routerv1.Dimension_DIMENSION_MINUTES}})
+	warned := false
+	for _, w := range q.GetWarnings() {
+		warned = warned || w.GetCode() == routerv1.WarningCode_WARNING_CODE_PAST_MAX_LIFETIME
+	}
+	eq(t, warned, true)
+	eq(t, len(e.windowQuotes(t, q.GetEstimateId())), 1)
+
+	// No server is free: no longest window, and the window and its price come from the landings
+	s.down("e2b")
+	q = e.scriptQuote(t, minutesOf(60))
+	o = byPackage(q.GetOptions())[smallPkg]
+	eq(t, windowOf(o), []any{uint32(60), int64(19855), uint32(0)})
+	eq(t, offer(o), []any{int64(3355), false, "no_candidate"})
+	// boat's lifetime still counts the extensions
+	eq(t, trio(o), []any{true, uint32(5), morePkg, int64(3355 + 5*3300)})
+	eq(t, e.windowQuotes(t, q.GetEstimateId()), map[string]store.Quote{})
+}
+
+func TestEstimateStoresWindowQuotes(t *testing.T) {
+	s := newServers(t, rate{"boat", boatRate}, rate{"e2b", e2bRate})
+	e := newEnv(t, liveOptions(s))
+	q := e.scriptQuote(t, minutesOf(60))
+	id := q.GetEstimateId()
+	eq(t, e.quotes(t, id), map[string]store.Quote{
+		smallPkg: {PackageID: smallPkg, Provider: "boat", SizeName: "small", CostMicros: 3050,
+			PriceMicros: 3355},
+		longPkg: {PackageID: longPkg, Provider: "boat", SizeName: "small", CostMicros: 9050,
+			PriceMicros: 9955},
+	})
+	eq(t, e.windowQuotes(t, id), map[string]store.Quote{
+		smallPkg + "/60": {PackageID: smallPkg, Minutes: 60, Provider: "boat", SizeName: "small",
+			CostMicros: 18050, PriceMicros: 19855, HourlyMicros: boatRate},
+		longPkg + "/60": {PackageID: longPkg, Minutes: 60, Provider: "boat", SizeName: "small",
+			CostMicros: 18050, PriceMicros: 19855, HourlyMicros: boatRate},
+	})
+	// A window of the package's own minutes is its own row alone
+	for _, minutes := range []*uint32{nil, minutesOf(10)} {
+		own := e.scriptQuote(t, minutes)
+		eq(t, len(e.quotes(t, own.GetEstimateId())), 2)
+		eq(t, e.windowQuotes(t, own.GetEstimateId()), map[string]store.Quote{})
+	}
+	// A window no server takes now stores nothing
+	s.down("boat")
+	s.down("e2b")
+	busy := e.scriptQuote(t, minutesOf(60))
+	eq(t, byPackage(busy.GetOptions())[smallPkg].GetWindowMinutes(), uint32(60))
+	eq(t, e.windowQuotes(t, busy.GetEstimateId()), map[string]store.Quote{})
+}
+
+func TestEstimateWithoutEstimatorFillsOnlyMaxWindow(t *testing.T) {
+	s := newServers(t, rate{"boat", boatRate}, rate{"e2b", e2bRate})
+	opts := liveOptions(s)
+	opts.estimator = false
+	e := newEnv(t, opts)
+	q := e.scriptQuote(t, minutesOf(60))
+	eq(t, q.GetEstimateId(), "")
+	got := byPackage(q.GetOptions())
+	eq(t, windowOf(got[smallPkg]), []any{uint32(0), int64(0), uint32(120)})
+	eq(t, windowOf(got[longPkg]), []any{uint32(0), int64(0), uint32(120)})
+	eq(t, windowOf(got[gpuPkg]), []any{uint32(0), int64(0), uint32(0)})
+	eq(t, e.rowCounts(t)[`"public"."price_window_quotes"`], int64(0))
+}
+
+func TestEstimateFixedPackageWindow(t *testing.T) {
+	e := newEnv(t, options{estimator: true})
+	q := e.scriptQuote(t, minutesOf(30))
+	got := byPackage(q.GetOptions())
+	// Three steps of the fixed 50,000 start
+	eq(t, windowOf(got[smallPkg]), []any{uint32(30), int64(150_000), uint32(120)})
+	eq(t, windowOf(got[longPkg]), []any{uint32(30), int64(longPrice), uint32(120)})
+	eq(t, e.windowQuotes(t, q.GetEstimateId())[smallPkg+"/30"].PriceMicros, int64(150_000))
 }

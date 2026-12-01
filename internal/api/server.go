@@ -121,6 +121,8 @@ type Engine interface {
 	PricesPerNode(name string) bool
 	// MaxWindow is the longest run in steps of minutes up to ceiling that any of cs takes
 	MaxWindow(cs []placement.Candidate, minutes, ceiling int) int
+	// Lands returns each provider that can host in.Package, health aside
+	Lands(in placement.Inputs) []placement.Landing
 }
 
 // Deps are the services and settings a Server works with
@@ -413,18 +415,28 @@ func (s *Server) Estimate(
 		return nil, invalid("needs holds more than %d entries", maxEstimateNeeds)
 	}
 	need := estimateNeeds(requirements(m.GetRequirements()), m.GetNeeds())
+	var starts []catalog.Package
 	var opts []*routerv1.PackageOption
 	quoted := map[string]placement.Candidate{}
+	free := map[string][]placement.Candidate{}
 	for _, pkg := range s.d.Catalog.All() {
 		if pkg.ExtensionOf != "" {
 			continue
 		}
-		opt, q, _ := s.startOption(pkg, need)
-		opts = append(opts, opt)
-		quoted[pkg.ID] = q
+		opt, q, cs := s.startOption(pkg, need)
+		starts, opts = append(starts, pkg), append(opts, opt)
+		quoted[pkg.ID], free[pkg.ID] = q, cs
 	}
 	if s.d.Estimator == nil {
 		return connect.NewResponse(&routerv1.EstimateResponse{Options: opts}), nil
+	}
+	reach := make(map[string][]placement.Candidate, len(starts))
+	runCaps := make(map[string]int, len(starts))
+	for _, pkg := range starts {
+		reach[pkg.ID] = s.reachOf(pkg, need, free[pkg.ID])
+		// A package always runs its own minutes, even where nothing lands it
+		runCaps[pkg.ID] = max(s.d.Engine.MaxWindow(reach[pkg.ID], pkg.Minutes, longestRun),
+			pkg.Minutes)
 	}
 	ans, err := s.d.Estimator.Estimate(ctx, estimator.Request{
 		Source: m.GetSource(), Workload: workloadOf(m.GetWorkload()),
@@ -435,13 +447,80 @@ func (s *Server) Estimate(
 				return o.GetPackageId() == id && o.GetAvailable()
 			})
 		},
-		Prices: s.prices(opts, quoted),
+		Prices: s.prices(opts, quoted), RunCaps: runCaps,
 	})
 	if err != nil {
 		return nil, estimateStatus(err)
 	}
-	s.putQuotes(ctx, ans.EstimateID, opts, quoted)
+	windows := s.showWindows(ans.Output.Floor.Minutes, m.ExpectedMinutes != nil, starts, opts,
+		reach, need)
+	s.putQuotes(ctx, ans.EstimateID, opts, quoted, windows)
 	return connect.NewResponse(estimateResponse(ans, opts)), nil
+}
+
+// longestRun is the most minutes a run cap counts, the longest floor an estimate answers
+const longestRun = 24 * 60
+
+// reachOf is free when a server takes pkg now, else the servers it lands on, health aside
+func (s *Server) reachOf(
+	pkg catalog.Package, need placement.Requirements, free []placement.Candidate,
+) []placement.Candidate {
+	if len(free) > 0 {
+		return free
+	}
+	in := placement.Inputs{
+		Package: pkg, Requirements: need, Rule: s.d.Rule, ImageAccept: s.d.ImageAccept,
+	}
+	var out []placement.Candidate
+	for _, l := range s.d.Engine.Lands(in) {
+		out = append(out, l.Candidate)
+	}
+	return out
+}
+
+// showWindows sets each start option's window for the floor and quotes the longer ones taken now
+func (s *Server) showWindows(
+	floor int, given bool, starts []catalog.Package, opts []*routerv1.PackageOption,
+	reach map[string][]placement.Candidate, need placement.Requirements,
+) []store.Quote {
+	var qs []store.Quote
+	for i, pkg := range starts {
+		o := opts[i]
+		o.WindowMinutes, o.WindowPriceMicros = o.GetMinutes(), o.GetPriceMicros()
+		if !given {
+			continue
+		}
+		top := int(o.GetMaxWindowMinutes())
+		if top == 0 {
+			// A package no server takes now shows the window its landings would take
+			top = s.d.Engine.MaxWindow(reach[pkg.ID], pkg.Minutes, s.d.Windows.Cap(pkg))
+		}
+		win, ok := pkg.Window(coveringWindow(pkg.Minutes, floor, top))
+		if !ok || !win.Windowed() {
+			continue
+		}
+		opt, q, _ := s.startOption(win, need)
+		o.WindowMinutes, o.WindowPriceMicros = uint32(win.Minutes), opt.GetPriceMicros()
+		// A busy window's price is its cheapest landing's, which no order may start at
+		if !opt.GetAvailable() || q.Provider == nil {
+			continue
+		}
+		qs = append(qs, store.Quote{
+			PackageID: pkg.ID, Minutes: win.Minutes, Provider: q.Provider.Name(),
+			SizeName: q.Size.Name, CostMicros: q.CostMicros, PriceMicros: q.PriceMicros,
+			HourlyMicros: q.HourlyMicros,
+		})
+	}
+	return qs
+}
+
+// coveringWindow is the least whole steps of minutes covering floor, from one step up to top
+func coveringWindow(minutes, floor, top int) int {
+	if minutes <= 0 {
+		return minutes
+	}
+	w := (max(floor, 1) + minutes - 1) / minutes * minutes
+	return min(w, max(top, minutes))
 }
 
 // prices are each start package's answered price and each extension's price on its start's server
@@ -464,10 +543,10 @@ func (s *Server) prices(
 	return out
 }
 
-// putQuotes stores the server and price of each available start package under the answer's id
+// putQuotes stores each available start's server and price under the answer's id, windows too
 func (s *Server) putQuotes(
 	ctx context.Context, estimateID string, opts []*routerv1.PackageOption,
-	quoted map[string]placement.Candidate,
+	quoted map[string]placement.Candidate, windows []store.Quote,
 ) {
 	// An answer that was not stored has no id
 	id, err := uuid.Parse(estimateID)
@@ -486,6 +565,7 @@ func (s *Server) putQuotes(
 			CostMicros: q.CostMicros, PriceMicros: q.PriceMicros, HourlyMicros: q.HourlyMicros,
 		})
 	}
+	qs = append(qs, windows...)
 	if err := s.d.Store.PutQuotes(ctx, id, qs); err != nil {
 		s.d.Log.Warn("api: store the quotes", "estimate", id, "err", err)
 	}

@@ -40,6 +40,8 @@ func (failingEngine) PricesPerNode(string) bool { return false }
 
 func (failingEngine) MaxWindow([]placement.Candidate, int, int) int { return 0 }
 
+func (failingEngine) Lands(placement.Inputs) []placement.Landing { return nil }
+
 // Boat small's and E2B's hourly rates for the small size, both billed by the second
 const (
 	boatRate = 18_000
@@ -661,19 +663,17 @@ func TestPricePackageWindowPastReach(t *testing.T) {
 func TestPricePackageWindowHeld(t *testing.T) {
 	s := newServers(t, rate{"boat", boatRate}, rate{"e2b", e2bRate})
 	e := newEnv(t, liveOptions(s))
-	q, err := e.quote(t, &routerv1.EstimateRequest{})
-	eq(t, err, nil)
-	id := q.GetEstimateId()
-	est := uuid.MustParse(id)
-	// The 60-minute window held on boat at 18,000 an hour
-	hold := func() {
+	// An estimate of 60 minutes holds the window on boat at 18,000 an hour
+	hold := func() string {
 		t.Helper()
-		eq(t, e.store.PutQuotes(t.Context(), est, []store.Quote{{
-			PackageID: smallPkg, Provider: "boat", SizeName: "small", CostMicros: 18050,
-			PriceMicros: 19855, HourlyMicros: boatRate, Minutes: 60,
-		}}), nil)
+		q, err := e.quote(t, &routerv1.EstimateRequest{ExpectedMinutes: minutesOf(60)})
+		eq(t, err, nil)
+		return q.GetEstimateId()
 	}
-	hold()
+	id := hold()
+	est := uuid.MustParse(id)
+	q, ok, err := e.store.QuoteFor(t.Context(), est, smallPkg, 60, time.Hour)
+	eq(t, []any{ok, err, q.Provider, q.PriceMicros}, []any{true, nil, "boat", int64(19855)})
 	// boat moves to 36,000 an hour: 3,610 s cost 36,100, priced at 39,710
 	s.hourly["boat"].Store(2 * boatRate)
 	eq(t, window(e.windowPrice(t, smallPkg, 60, id)),
@@ -686,12 +686,14 @@ func TestPricePackageWindowHeld(t *testing.T) {
 	eq(t, e.windowPrice(t, smallPkg, 30, id).GetPriceMicros(), int64(19910))
 	eq(t, e.windowPrice(t, smallPkg, 60, "").GetPriceMicros(), int64(39710))
 	// A claimed window holds nothing for the next order, and leaves the package's own hold
-	_, ok, err := e.store.ClaimQuote(t.Context(), est, smallPkg, 60, "order-1", 19855, time.Hour)
+	_, ok, err = e.store.ClaimQuote(t.Context(), est, smallPkg, 60, "order-1", 19855, time.Hour)
 	eq(t, []any{ok, err}, []any{true, nil})
 	eq(t, e.windowPrice(t, smallPkg, 60, id).GetPriceMicros(), int64(39710))
 	eq(t, e.windowPrice(t, smallPkg, 10, id).GetPriceMicros(), int64(3355))
-	// Held again, then past the 45 minute hold
-	hold()
+	// The same estimate at boat's own rate holds both again, then past the 45 minute hold
+	s.hourly["boat"].Store(boatRate)
+	eq(t, hold(), id)
+	s.hourly["boat"].Store(2 * boatRate)
 	eq(t, e.windowPrice(t, smallPkg, 60, id).GetPriceMicros(), int64(19855))
 	e.ageQuotes(t, id, 46*time.Minute)
 	eq(t, e.windowPrice(t, smallPkg, 60, id).GetPriceMicros(), int64(39710))
