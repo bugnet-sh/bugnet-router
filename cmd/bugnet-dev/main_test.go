@@ -321,7 +321,9 @@ func recvCall[T any](t *testing.T, calls chan *T) *T {
 }
 
 // quoteSettings serves r and returns a settings file with the catalog and the router's address
-func quoteSettings(t *testing.T, r *quoteRouter, catalog string) string {
+func quoteSettings(
+	t *testing.T, r routerv1connect.SandboxRouterServiceHandler, catalog string,
+) string {
 	t.Helper()
 	packages := filepath.Join(t.TempDir(), "packages.json")
 	if err := os.WriteFile(packages, []byte(catalog), 0o644); err != nil {
@@ -414,6 +416,143 @@ func TestTokenExtensionPriceFromCheckExtend(t *testing.T) {
 	req := recvCall(t, r.checkReqs)
 	if req.GetHandle() != h || req.GetPackageId() != "small-10m-more" || len(r.priceReqs) != 0 {
 		t.Errorf("router got %v, want one check for the handle and package", req)
+	}
+}
+
+func TestTokenWindowClaim(t *testing.T) {
+	pub, priv := newKey(t)
+	r := newQuoteRouter(&routerv1.PackageOption{PriceMicros: 1, Available: true})
+	settings := quoteSettings(t, r, catalogJSON)
+	vars := env(map[string]string{
+		"BUGNET_ORDER_PRIVATE_KEY": priv, "BUGNET_INTERNAL_TOKEN": strings.Repeat("t", 32),
+	})
+	for _, tc := range []struct {
+		args    []string
+		minutes int
+		amount  int64
+	}{
+		{[]string{"--minutes", "30"}, 30, 150000},
+		{[]string{"--minutes", "30", "--amount", "7"}, 30, 7},
+		{[]string{"--minutes", "10"}, 10, 50000},
+		{[]string{"--minutes", "0"}, 0, 50000},
+		{nil, 0, 50000},
+	} {
+		args := append([]string{"--config", settings, "token", "--package", "small-10m"},
+			tc.args...)
+		out, stderr, code := runCLI(t, vars, args...)
+		if code != 0 {
+			t.Fatalf("%q exited %d: %s", tc.args, code, stderr)
+		}
+		c, err := ordertoken.Verify(pub, strings.TrimSpace(out), time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.WindowMinutes(0); got != tc.minutes || c.AmountMicros != tc.amount {
+			t.Errorf("%q: minutes %d and amount %d, want %d and %d", tc.args, got,
+				c.AmountMicros, tc.minutes, tc.amount)
+		}
+		if raw := claimsOf(t, strings.TrimSpace(out)); tc.minutes == 0 && raw["minutes"] != nil {
+			t.Errorf("%q: the token claims minutes %v, want none", tc.args, raw["minutes"])
+		}
+	}
+	for minutes, want := range map[string]string{
+		"25":   "--minutes 25 is not a window of small-10m",
+		"5":    "--minutes 5 is not a window of small-10m",
+		"1500": "--minutes 1500 is not a window of small-10m",
+		"-10":  "--minutes must not be negative",
+	} {
+		out, stderr, code := runCLI(t, vars, "--config", settings, "token", "--package",
+			"small-10m", "--minutes", minutes)
+		if code != 2 || out != "" || !strings.Contains(stderr, want) {
+			t.Errorf("--minutes %s exited %d with %q and %q, want 2, no token and %q",
+				minutes, code, out, stderr, want)
+		}
+	}
+	if len(r.priceReqs) != 0 {
+		t.Error("a fixed package called the router")
+	}
+}
+
+// createRouter is a quoteRouter that answers CreatePlacement ready and records each token
+type createRouter struct {
+	*quoteRouter
+	tokens chan string
+}
+
+func (r *createRouter) CreatePlacement(
+	_ context.Context, req *connect.Request[routerv1.CreatePlacementRequest],
+) (*connect.Response[routerv1.CreatePlacementResponse], error) {
+	r.tokens <- req.Msg.GetOrderToken()
+	return connect.NewResponse(&routerv1.CreatePlacementResponse{
+		Handle: "sbx_1",
+		Placement: &routerv1.Placement{
+			PlacementId: "pl-1", State: routerv1.PlacementState_PLACEMENT_STATE_READY,
+		},
+	}), nil
+}
+
+func TestTokenWindowLivePrice(t *testing.T) {
+	pub, priv := newKey(t)
+	r := &createRouter{
+		quoteRouter: newQuoteRouter(&routerv1.PackageOption{
+			PackageId: "small-10m", Minutes: 30, PriceMicros: 19855, Available: true,
+			MaxWindowMinutes: 120,
+		}),
+		tokens: make(chan string, 1),
+	}
+	settings := quoteSettings(t, r, liveCatalogJSON)
+	vars := env(map[string]string{
+		"BUGNET_ORDER_PRIVATE_KEY": priv, "BUGNET_INTERNAL_TOKEN": strings.Repeat("t", 32),
+	})
+	out, stderr, code := runCLI(t, vars, "--config", settings, "token", "--package", "small-10m",
+		"--estimate-id", "est_1", "--minutes", "30")
+	if code != 0 {
+		t.Fatalf("token exited %d: %s", code, stderr)
+	}
+	c, err := ordertoken.Verify(pub, strings.TrimSpace(out), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.WindowMinutes(0) != 30 || c.AmountMicros != 19855 {
+		t.Errorf("claims %+v, want minutes 30 at the router's 19855", c)
+	}
+	req := recvCall(t, r.priceReqs)
+	if req.GetPackageId() != "small-10m" || req.GetEstimateId() != "est_1" ||
+		req.GetMinutes() != 30 {
+		t.Errorf("router got %v, want the package, the estimate id and minutes 30", req)
+	}
+
+	_, stderr, code = runCLI(t, vars, "--config", settings, "create", "--package", "small-10m",
+		"--estimate-id", "est_1", "--minutes", "30")
+	if code != 0 {
+		t.Fatalf("create exited %d: %s", code, stderr)
+	}
+	if req := recvCall(t, r.priceReqs); req.GetMinutes() != 30 {
+		t.Errorf("create priced %v, want minutes 30", req)
+	}
+	c, err = ordertoken.Verify(pub, <-r.tokens, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.WindowMinutes(0) != 30 || c.AmountMicros != 19855 {
+		t.Errorf("create signed %+v, want minutes 30 at 19855", c)
+	}
+}
+
+func TestMinutesRefusedOnExtend(t *testing.T) {
+	_, priv := newKey(t)
+	h, _ := handle.New()
+	vars := env(map[string]string{"BUGNET_ORDER_PRIVATE_KEY": priv})
+	out, stderr, code := runCLI(t, vars, "token", "--kind", "extend", "--package",
+		"small-10m-more", "--handle", h, "--amount", "1", "--minutes", "30")
+	if code != 2 || out != "" || !strings.Contains(stderr, "--minutes is only for start tokens") {
+		t.Errorf("an extend token with --minutes exited %d with %q and %q, want 2 and no token",
+			code, out, stderr)
+	}
+	_, stderr, code = runCLI(t, vars, "extend", "--handle", h, "--package", "small-10m-more",
+		"--minutes", "30")
+	if code != 2 || !strings.Contains(stderr, "flag provided but not defined: -minutes") {
+		t.Errorf("extend with --minutes exited %d with %q, want 2", code, stderr)
 	}
 }
 

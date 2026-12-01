@@ -63,11 +63,13 @@ const usage = `usage: bugnet-dev [--config FILE] <command> [flags]
   pubkey --event                         print the public half of BUGNET_EVENT_SIGNING_KEY
   token --package P [--kind start|extend] [--handle H] [--order O] [--amount N] [--ttl D]
         [--priv K] [--payer A] [--fee-payer A] [--tx S] [--allowance-micros N]
-        [--estimate-id ID] [--no-issued-at]
+        [--estimate-id ID] [--minutes N] [--no-issued-at]
                                          print a signed order token, with issued_at set to now
-                                         unless --no-issued-at
+                                         unless --no-issued-at, a start buying N paid minutes
+                                         when --minutes is above 0
   create --package P [--order O] [--token T] [--payer A] [--fee-payer A] [--tx S]
-         [--allowance-micros N] [--estimate-id ID] [--quote Q] [--no-issued-at]
+         [--allowance-micros N] [--estimate-id ID] [--minutes N] [--quote Q]
+         [--no-issued-at]
                                          create a placement and wait until it is ready, the
                                          token signed with issued_at unless --no-issued-at
   reserve --quote Q --package P [--ssh] [--preview] [--secrets] [--client-ip A]
@@ -469,10 +471,12 @@ type order struct {
 	handle string // extend tokens only
 	// estimate is the estimate id whose held price a start token pays
 	estimate string
-	amount   int64
-	priced   bool // amount was given, so the catalog is not read
-	ttl      time.Duration
-	priv     string // BUGNET_ORDER_PRIVATE_KEY when empty
+	// minutes is the start's paid window, 0 for its package's own minutes
+	minutes int
+	amount  int64
+	priced  bool // amount was given, so the catalog is not read
+	ttl     time.Duration
+	priv    string // BUGNET_ORDER_PRIVATE_KEY when empty
 	// payer, feePayer, tx and allowance are the payment claims, each left out when empty or 0
 	payer     string
 	feePayer  string
@@ -499,6 +503,7 @@ func (c *cli) token(args []string) error {
 	fs.StringVar(&o.handle, "handle", "", "handle the extend token is for")
 	fs.StringVar(&o.id, "order", "", "order id")
 	fs.StringVar(&o.estimate, "estimate-id", "", "estimate id whose held price a start token pays")
+	fs.IntVar(&o.minutes, "minutes", 0, "paid minutes of a start, 0 for its package's own")
 	fs.Int64Var(&o.amount, "amount", 0, "paid micro-USD")
 	fs.DurationVar(&o.ttl, "ttl", defaultTTL, "token lifetime")
 	fs.StringVar(&o.priv, "priv", "", "base64 Ed25519 private key")
@@ -532,6 +537,9 @@ func (c *cli) sign(o order) (string, error) {
 		OrderID: o.id, Kind: o.kind, PackageID: o.pkg, AmountMicros: o.amount,
 		ExpiresAt: time.Now().UTC().Add(o.ttl), Payer: o.payer, FeePayer: o.feePayer,
 		Tx: o.tx, AllowanceMicros: o.allowance,
+	}
+	if o.minutes > 0 {
+		claims.Minutes = &o.minutes
 	}
 	if claims.OrderID == "" {
 		claims.OrderID = "dev-" + strings.ToLower(rand.Text())
@@ -568,7 +576,7 @@ func (c *cli) sign(o order) (string, error) {
 	return ordertoken.Sign(key, claims)
 }
 
-// checkPayment refuses payment claims the router would refuse
+// checkPayment refuses payment and minutes claims the router would refuse
 func (o order) checkPayment() error {
 	for _, f := range [][2]string{{"payer", o.payer}, {"fee-payer", o.feePayer}} {
 		if _, err := wallet.ParseSolana(f[1]); f[1] != "" && err != nil {
@@ -579,6 +587,10 @@ func (o order) checkPayment() error {
 		return fmt.Errorf("%w: --tx must be base58 of a 64-byte signature", errUsage)
 	}
 	switch {
+	case o.minutes < 0:
+		return fmt.Errorf("%w: --minutes must not be negative", errUsage)
+	case o.minutes > 0 && o.kind != ordertoken.KindStart:
+		return fmt.Errorf("%w: --minutes is only for start tokens", errUsage)
 	case o.allowance < 0:
 		return fmt.Errorf("%w: --allowance-micros must not be negative", errUsage)
 	case o.allowance > 0 && o.kind != ordertoken.KindStart:
@@ -589,7 +601,7 @@ func (o order) checkPayment() error {
 	return nil
 }
 
-// price is the catalog price of a fixed package, otherwise the router's quote for it
+// price is the catalog price of a fixed package's window, otherwise the router's quote for it
 func (c *cli) price(o order) (int64, error) {
 	cfg, err := c.config()
 	if err != nil {
@@ -608,6 +620,14 @@ func (c *cli) price(o order) (int64, error) {
 	if !ok {
 		return 0, fmt.Errorf("package %q is not in %s", o.pkg, path)
 	}
+	if o.minutes > 0 {
+		w, ok := p.Window(o.minutes)
+		if !ok {
+			return 0, fmt.Errorf("%w: --minutes %d is not a window of %s", errUsage, o.minutes,
+				o.pkg)
+		}
+		p = w
+	}
 	if p.FixedPrice {
 		return p.PriceMicros, nil
 	}
@@ -624,7 +644,9 @@ func (c *cli) price(o order) (int64, error) {
 		return res.Msg.GetPackage().GetPriceMicros(), nil
 	}
 	res, err := api.PricePackage(c.ctx, connect.NewRequest(
-		&routerv1.PricePackageRequest{PackageId: o.pkg, EstimateId: o.estimate}))
+		&routerv1.PricePackageRequest{
+			PackageId: o.pkg, EstimateId: o.estimate, Minutes: uint32(o.minutes),
+		}))
 	if err != nil {
 		return 0, fmt.Errorf("price the package: %w", err)
 	}
@@ -675,6 +697,7 @@ func (c *cli) create(args []string) error {
 	fs.StringVar(&o.id, "order", "", "order id")
 	given := fs.String("token", "", "order token")
 	fs.StringVar(&o.estimate, "estimate-id", "", "estimate id from Estimate")
+	fs.IntVar(&o.minutes, "minutes", 0, "paid minutes of the start, 0 for its package's own")
 	quote := fs.String("quote", "", "quote id Reserve was called with")
 	paymentFlags(fs, &o)
 	if err := parse(fs, args, false); err != nil {
