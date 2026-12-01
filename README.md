@@ -332,6 +332,7 @@ Drive the router from another terminal in the repository root:
 ```sh
 set -a; . ./.env.keys; set +a
 bin/bugnet-dev create --package dev-small-10m
+bin/bugnet-dev create --package dev-small-10m --minutes 30
 bin/bugnet-dev exec --handle sbx_... -- sh -c 'echo hello; sleep 1; echo done'
 bin/bugnet-dev extensions --handle sbx_...
 bin/bugnet-dev check-extend --handle sbx_... --package dev-small-10m-more
@@ -391,7 +392,11 @@ use. `get` and `create` print the placement's `ssh_alias` once it has one. `toke
 `--amount` the allowance is added to the package's price, so the package stays paid. A live
 package's token is signed with the router's quote from `PricePackage`, which `--estimate-id`
 asks for that estimate's held price, and an extension's with the price `CheckExtendPlacement`
-answers. `--amount` overrides either. `config/dev.toml`
+answers. `--amount` overrides either. `token` and `create` take `--minutes N`, a start's paid
+window: the token claims `minutes` N, a fixed package is priced at its `price_micros` times N
+over its minutes and a live one asks `PricePackage` for N minutes. Without `--amount`, N must be
+a multiple of the package's minutes, from those minutes to 1440. `0` leaves the claim out, and an
+extend token refuses it. `config/dev.toml`
 turns the payer claim on with one test facilitator address, so `create --payer` takes the wallet
 path, and raises the anonymous cap, since most dev tokens carry no payer. `wallet block`, `unblock`,
 `show` and `list` call `OperatorService` with `BUGNET_OPERATOR_TOKEN`, the actor from `--actor` or
@@ -550,6 +555,13 @@ provider needs one that is unset or unreadable. `make build` in `bugnet-run` wri
 Byte sizes are a whole number of bytes, or one ending in `KiB`, `MiB` or `GiB`, from 1 byte to
 1 TiB. `valkey.addr` takes `host:port`, or `unix://` and an absolute socket path, as
 `unix:///run/valkey/valkey.sock` on the VPS.
+
+`pricing.max_window` (`"120m"`) and `pricing.max_gpu_window` (`"110m"`) are the longest paid
+window a start may buy, for CPU packages and for GPU packages (`resources.gpu_count` above 0), each
+whole minutes from 1m to 24h. A package's longest window is its setting rounded down to a multiple
+of the package's minutes and never under them, so `"10m"` turns windows off for 10-minute packages
+with a settings ship and no release, and those starts sell as before. [Start
+windows](#start-windows) has the rule.
 
 ### Data plane
 
@@ -809,6 +821,7 @@ text.
 | `no_candidate` | A configured provider has the capabilities needed, but none can take it now |
 | `feature_unavailable` | No configured provider offers the SSH, previews, secrets or GPU needed |
 | `internal` | Any other error, logged at error level with the detail |
+| `exceeds_lifetime` | `PricePackage` asked for `minutes` past the package's longest window, its class's setting or the longest a free server takes |
 
 A capable provider can still refuse a package for its health, its sizes, its price against the
 budget or its maximum lifetime, which gives `no_candidate`. The capability check ignores health, so
@@ -834,7 +847,8 @@ left at or under it, the create answers `capacity`, and the start fails over to 
 price fits what is left of the payment, or fails refundable in full. A held quote of such a server
 without its hour, a row from before the hour was kept, holds nothing, and the start is priced live.
 An order that pays less answers `FailedPrecondition` with reason `PRICE_CHANGED`, whose metadata
-holds `package_id`, `paid_micros` and `price_micros`, the live price. A start is recorded as a
+holds `package_id`, `paid_micros` and `price_micros`, the live price, and `minutes` for a start
+window. A start is recorded as a
 failed, refundable placement with reason `price_changed` and a `placement.failed` event, so Payments
 refunds it in full. A retry answers `PRICE_CHANGED` again with the price now, which can be at or
 below `paid_micros` if the price fell since. A live order that paid 0 runs only on a server priced
@@ -842,6 +856,58 @@ below `paid_micros` if the price fell since. A live order that paid 0 runs only 
 extension's price on the placement's own server. One that pays less answers `PRICE_CHANGED`, records
 nothing, and the gateway abandons it as it does every refused extension. A retry of an extension
 already applied answers as the first call did, whatever the price now.
+
+### Start windows
+
+A start order may buy W paid minutes of its package in one payment, a window: a multiple of the
+package's minutes, from those minutes up to its class's longest window, `pricing.max_window` (120)
+for a CPU package and `pricing.max_gpu_window` (110) for a GPU package, each rounded down to the
+package's steps. The start token's `minutes` claim names W ([Wallets](#wallets-1)), and a token
+without it, or with the package's own minutes, is the package's own start. A window runs as a copy
+of the package whose minutes are W, so its price, the servers that take it, the deadline (ready
+plus W minutes), the order's `seconds_bought` (W x 60), the budgets and the refunds all follow W.
+Extensions stay the package's own `-more` packages.
+
+A window is priced by the start rule over W minutes: the official cost of W minutes with the
+overhead and any start fee once, plus the markup. 60 minutes of Boat small bill 3,610 s at 18,000
+an hour, a cost of 18,050, priced at 19,855. A server that prices each node prices the whole
+window at the node's hour, and the held hour caps the rent for all of it. A fixed `price_micros`
+package, which only dev catalogs and tests set, sells W at `price_micros x k`, k being W over its
+minutes. A server takes a window only when its maximum lifetime reaches W plus 5 minutes, so a
+10-minute package's longest window is 50 on E2B's hour, 110 on Lium's 2 hours and 120 on Boat and
+boxd.
+
+Every start option of `Estimate` and `PricePackage` carries `max_window_minutes`, the longest
+window of the package a free server takes now, at most its class's, 0 when no server is free. An
+extension option carries 0. `PricePackage` with `minutes` W answers `minutes` W and the price of a
+W-minute start on the server it would pick, and with the `estimate_id` of an estimate the price
+that estimate held for W, under the same `pricing.quote_hold`. `minutes` 0 or the package's own is
+the package's own start. A W under the package's minutes or not a multiple of them answers
+`InvalidArgument` `WINDOW_INVALID`. A W past the class's longest window, or past
+`max_window_minutes` while that is above 0, answers `available` false with `unavailable_reason`
+`exceeds_lifetime` and `price_micros` 0, so a refused window never shows a price.
+
+`Estimate` sets `window_minutes` and `window_price_micros` on every start option. Without
+`expected_minutes` they are the package's own minutes and price. With it, the window is the fewest
+of the package's minutes covering the floor's minutes, at most `max_window_minutes`, or when no
+server is free the longest window its landings take, or its own minutes when nothing lands, at that
+window's price. Each available window longer than the package's minutes is held by estimate,
+package and W in `price_window_quotes`, beside the package's own hold in `price_quotes`. Only an
+order for that W claims a window's hold, and a W-minute order never claims the package's own.
+`PricePackage` writes nothing, so a W the estimate did not show is priced live.
+`pricing.quote_rise_micros` bounds a held window as it does a held start, the same 30000 for any W.
+
+`CreatePlacement` takes the window when the order's amount, less its allowance and fee, covers the
+W price, held or live, as for any start. A W the package never sells, under its minutes, not a
+multiple of them or on an extension package, is recorded as a failed, refundable placement with
+reason `window_invalid` and answers `InvalidArgument` `WINDOW_INVALID`. A W past the class's
+longest window, or one no free server's lifetime takes while one takes the package's own minutes,
+is recorded with reason `exceeds_lifetime` and answers `FailedPrecondition` `EXCEEDS_LIFETIME`.
+Both carry metadata `package_id`, `minutes` and `max_window_minutes` as decimal strings and send
+`placement.failed`, so Payments refunds the order in full, and a retry answers the same. A start
+no free server takes even for the package's own minutes fails `no_candidate` as before. A windowed
+order never binds a reservation ([Reserve and the bind](#reserve-and-the-bind)), and a stop
+refunds nothing, as for any start.
 
 ## Estimator
 
@@ -868,6 +934,13 @@ takes that id when the estimate was served within `estimator.max_estimate_age` a
 source onto the placement as `source_kind`, `source_canonical`, `source_ref`, `source_revision`
 and `source_read`. A GitHub or Hugging Face source that was read also sets `source_label`, as
 `github.com/<owner>/<repo>@<7 hex>` or the model id. An unknown, stale or malformed id is ignored.
+
+The extension counts, `fits`, `extensions_needed` and `total_price_micros`, count the start
+package's own minutes plus extensions against that package's own servers. The router hands the
+rules `run_caps`, for each start package the longest run in its minutes that a free server of the
+package takes, else one it lands on, else its own minutes, and never one cap over every provider.
+A floor past a package's run cap leaves it short on minutes. Each stored estimate keeps its
+`run_caps`, so a replay counts the same.
 
 `bugnet-dev estimate --replay ID` fetches the stored estimate through `OperatorService`'s
 `GetEstimate`, runs the rules locally on its inputs and catalog bytes, and compares the floor and
@@ -915,6 +988,11 @@ have and the package with its price, changing nothing. The gateway asks it befor
 `CheckExtendPlacement` would accept it, else `unavailable_reason` `not_ready` or `exceeds_lifetime`,
 the `ErrorInfo` reasons in lowercase. A placement that is not ready lists every package as
 `not_ready`, a handle the router never issued answers `NotFound`, and the listing changes nothing.
+
+Extensions stay the 10-minute packages whose `extension_of` names the start's, whatever window
+the start bought, each moving the deadline by its own minutes at its own price. `EXCEEDS_LIFETIME`
+counts from the sandbox's creation, so a window at a server's longest reach, 50 minutes on E2B or
+110 on Lium, leaves no room for an extension.
 
 `PermissionDenied`, `InvalidArgument`, `NotFound` and `FailedPrecondition` from `ExtendPlacement`
 mean that call recorded nothing. Any other error, or a reply that never arrives, may follow a
@@ -981,6 +1059,13 @@ token carrying either is refused. The underpaid check, `orders.amount_micros` an
 record's payment use `amount_micros` less the allowance and the fee; `orders.fee_micros` keeps the
 fee for refunds. Each order keeps its checked
 `tx` in `orders.tx`, which the public stats feed shows beside the start order's payer.
+
+A start token may also carry `minutes`, its paid window in minutes, a JSON integer from 1 to 1440.
+Absent, or `null`, it means the package's own minutes, so a token without it starts as before. An
+extend token carrying it, or a value under 1 or over 1440, is refused with `PermissionDenied`. A
+window its package does not sell is refused at `CreatePlacement` with `WINDOW_INVALID` or
+`EXCEEDS_LIFETIME` and recorded as a failed, refundable placement, as [Start
+windows](#start-windows) says.
 
 The router decides the payer an order counts under in this order: `wallets.use_payer` false, no
 payer, a payer equal to the token's `fee_payer`, a payer in `wallets.facilitator_addresses` or seen
@@ -1107,8 +1192,9 @@ holds a handle or a job ID.
 | `Unavailable` | `SSH_PREPARING` | `OpenSshUpstream` waited `ssh.prepare_timeout` for the sandbox's sshd, or `ssh-up` failed |
 | `InvalidArgument` | `PACKAGE_UNKNOWN` | `PricePackage` names a package the catalog lacks |
 | `InvalidArgument` | `NOT_START_PACKAGE` | `PricePackage` names a package with `extension_of` set |
+| `InvalidArgument` | `WINDOW_INVALID` | A start's paid `minutes`, or `PricePackage`'s, under the package's minutes or not a multiple of them, or a window claim on an extension package, with `package_id`, `minutes` and `max_window_minutes` in its metadata |
 | `FailedPrecondition` | `NOT_READY` | The placement is placing, ending or ended |
-| `FailedPrecondition` | `EXCEEDS_LIFETIME` | The extension would outlast the provider's limit or the sandbox's own end |
+| `FailedPrecondition` | `EXCEEDS_LIFETIME` | The extension would outlast the provider's limit or the sandbox's own end, or a start window is past its class's longest window or every free server's lifetime, then with `package_id`, `minutes` and `max_window_minutes` in its metadata |
 | `ResourceExhausted` | `RATE_LIMITED` | The placement's operation bucket is empty, or its link or put bucket, or one of `Estimate`'s three buckets |
 | `InvalidArgument` | `NAME_RESERVED` | A secret name that is malformed or that the sandbox's tools read, such as `PATH` or `LD_*` |
 | `InvalidArgument` | `HOST_REFUSED` | A secret host that is not one exact lowercase name, or is a public suffix, a shared-hosting name, a provider's or Bugnet's own, or repeats |
@@ -1129,7 +1215,7 @@ holds a handle or a job ID.
 | `PermissionDenied` | `WALLET_BLOCKED` | An order of a blocked payer |
 | `ResourceExhausted` | `WALLET_BUSY` | A start at the wallet's cap on live placements, or the anonymous cap |
 | `ResourceExhausted` | `WALLET_RATE_LIMITED` | A start while one of the payer's start buckets is empty, with `RetryInfo` |
-| `FailedPrecondition` | `PRICE_CHANGED` | An order that paid less than its package's price now, with `package_id`, `paid_micros` and `price_micros` in its metadata |
+| `FailedPrecondition` | `PRICE_CHANGED` | An order that paid less than its package's price now, with `package_id`, `paid_micros` and `price_micros` in its metadata, and `minutes` for a start window |
 | `FailedPrecondition` | `FACILITATOR_ADDRESS` | A block of a facilitator address |
 
 | `ResourceExhausted` | `TOO_MANY_SECRETS` | A 21st secret, a 33rd host in all, an 11th host or a 9th header name of one secret, or an x402 change past 32 hosts with the secret hosts |
@@ -1151,7 +1237,7 @@ on a placing placement whose order did not ask for secrets, or a ready one on a 
 `PREFIX_REFUSED`, `SERVICE_DUPLICATE`, `METHOD_REFUSED`, `PRICE_REFUSED`, `PAYTO_REFUSED` and
 `HOST_IN_USE`, carry ErrorInfo metadata `service_id` and `host` of the first failing `add` entry.
 `SERVICE_UNKNOWN` carries only `service_id`, the first unknown id. Every other refusal carries
-no metadata.
+only the metadata its row names.
 
 A provider failure carries the provider's code in lowercase instead, such as `rate_limited`. A
 call that its caller cancels or lets run out of time answers `Canceled` or `DeadlineExceeded`,
@@ -1181,16 +1267,18 @@ the gateway.
 ### Budgets
 
 Each placement has an edge budget, shared by its previews, transfers and SSH, and an egress
-budget for its secret tunnels. The transaction that makes it ready sets both from the start
-package, each extension's transaction adds its own package's, and a placement records the id of
-the `BUGNET_DATA_PLANE_KEYS` root it was created under in `key_id`.
+budget for its secret tunnels. The transaction that makes it ready sets both from the start's
+paid window, each extension's transaction adds its own package's, and a placement records the id
+of the `BUGNET_DATA_PLANE_KEYS` root it was created under in `key_id`.
 
 | Budget | Bytes | Pace each way |
 | --- | --- | --- |
 | Edge | The package's `edge.bytes`, or `edge_budget.bytes_per_10_minutes` times its minutes over 10 | `edge.bytes_per_second`, or `edge_budget.bytes_per_second` |
 | Egress | `edge.egress_bytes`, or `edge_budget.egress_bytes_per_10_minutes` scaled the same way | `edge.egress_bytes_per_second`, or `edge_budget.egress_bytes_per_second` |
 
-The pace is the start package's. The edges report the bytes they carry every few seconds, and
+A start window of W minutes takes the bytes of W minutes: the per-10-minutes figures scale with
+W, and a package's own `edge.bytes` and `edge.egress_bytes` by W over its minutes. The pace is the
+start package's, whatever its window. The edges report the bytes they carry every few seconds, and
 `router-api` adds them to `edge:used:<placement>` or `egress:used:<placement>` under
 `valkey.prefix`. Every report answers each named placement's bytes left, 0 once spent, and, for
 the edge budget, the pace to keep: the full figure while only the reporting process carried the
@@ -1579,7 +1667,8 @@ log line, since a key from the current root would change at the next root rotati
   generation and `seq`. A cursor without a valid seal starts over as a first connection, so a
   page cannot resume at an entry boundary inside a token.
 - **The snapshot** (`live_json`) serves the placement's deadline, and while it is placing the
-  earliest deadline its package's minutes allow, now plus those minutes.
+  earliest deadline its start order's paid minutes allow, now plus that window, or plus its
+  package's minutes for an order from before `orders.seconds_bought` was kept.
 - `AppendSessionEvents` takes at most 50 `mcp` events and leaves out each with a tool outside
   `sessions.mcp_tools` or a malformed outcome, until 10 minutes after the end. It stores a call's
   events in one transaction, so a retried call never stores one twice.
@@ -1878,7 +1967,7 @@ exact body) and deduplicated by `X-Bugnet-Event-Id`. The payload carries:
 | `deadline` | The paid deadline, null before ready |
 | `billed_seconds` | Seconds from ready to terminated |
 | `refundable` | Whether the order should be refunded |
-| `reason` | A stable code such as `stop`, `deadline`, `abuse`, `provider_failed`, `no_candidate`, `price_changed`, `wallet_busy`, `wallet_rate_limited`, `provider_capacity`, `boot_failed` or `placing_stalled` |
+| `reason` | A stable code such as `stop`, `deadline`, `abuse`, `provider_failed`, `no_candidate`, `price_changed`, `window_invalid`, `exceeds_lifetime`, `wallet_busy`, `wallet_rate_limited`, `provider_capacity`, `boot_failed` or `placing_stalled` |
 | `unused_seconds` | On `placement.terminated` only, `max(0, deadline - terminated_at)` in whole seconds when refundable, else 0 |
 | `refunds` | On `placement.terminated` only, `[{order_id, refund_micros}]` when refundable, else `[]` |
 
@@ -1886,7 +1975,9 @@ exact body) and deduplicated by `X-Bugnet-Event-Id`. The payload carries:
 refunds its share at its own price a second, `(amount_micros + fee_micros) / seconds_bought`
 rounded down to whole micros. `amount_micros` leaves out a start order's x402 allowance and fee,
 and adding `fee_micros` back refunds a pro-rata share of the fee (founder decision F9).
-An order from before `orders.seconds_bought` was kept stops the list there.
+An order from before `orders.seconds_bought` was kept stops the list there. A start order's
+`seconds_bought` is its paid window, W x 60 for a window of W minutes, so its price a second is
+`(amount_micros + fee_micros) / (W x 60)`. A stop refunds nothing, whatever the window.
 
 With `wallets.emit_events`, `wallet.blocked` carries `{payer, until, reason, placement_id}`, with
 `until` and `placement_id` null when there is none, and `wallet.unblocked` carries `{payer}`.
@@ -2019,7 +2110,9 @@ catalogs set, under `pricing.markup` on the dearest covering provider: a start p
 and `[pricing.overhead]` in the provider's billing increments plus its start fee, an extension's
 minutes alone. A provider that prices each node is read at its size's cap, never its live quote,
 since no node listing is read yet at start and no rent goes above the cap. The error names the
-lowest price that fits. HF reads its hardware list hourly, and a new price that leaves a package
+lowest price that fits. The check covers every window of a package too: a window of k times its
+minutes sells at k times its price, and costs at most k times one start, since the overhead and
+the start fee count once. HF reads its hardware list hourly, and a new price that leaves a package
 unpriced or a fixed price under the markup logs an error. Lium and HF bill their boot in their
 start fee, and `[pricing.overhead]` names neither.
 
@@ -2053,6 +2146,14 @@ Every provider table takes `creates_per_second`, 0 for no bucket (E2B's, Lium's 
 saga takes a token from `rl:create:<provider>` before each create and fails over when none comes
 within 1 s. A `rate_limited` answer with a Retry-After pauses the provider's creates for that long,
 at most 5 minutes. A rate limit or a quota refusal never counts against the provider's health.
+
+Lium's account check holds its balance to a headroom and blocks Lium as `unfunded` below it: each
+billed pod at its hourly price for its time to removal, at most the sold window and Lium's maximum
+lifetime and never under 15 minutes, or for the sold window when it has no removal time, plus each
+of `lium.max_concurrent` slots at the dearest size's cap for `limits_poll.account_every` and the
+sold window. The sold window is the longest a GPU start may run paid, `pricing.max_gpu_window` plus
+the 5-minute lifetime slack, at most `lium.max_lifetime` and never under 15 minutes, so a
+`max_gpu_window` of `"10m"` keeps the 15 minutes of each pod and slot.
 
 `/monitor` reports a blocked provider, limits not polled for `stale_after` intervals, and Boat's
 `RateLimit` header with under 20% of its window left. A working account whose last check left a
@@ -2485,7 +2586,9 @@ the placement id, so `ready_at` and the paid clock start at the bind. A `prepari
 `awaited` and the order waits for it for `reserve.await_max`, on the channel `reservation:<id>` and
 every 250 ms, then binds, or goes cold when the reservation failed, its heartbeat is 30 s stale or
 the wait ran out. An order refused by a wallet check keeps its own fresh id, so the reservation
-stays for the quote's next order. A retried order returns the placement its order row names. Every
+stays for the quote's next order. An order for a start window never binds, since a reservation is
+prepared for the package's own minutes; it starts cold and leaves the reservation to the quote's
+next order or its lapse. A retried order returns the placement its order row names. Every
 transaction that moves a placing placement out of `placing` other than the bind, a failure and
 `FailStuck` included, releases its awaited reservation and queues `pool_retire` for the member.
 
