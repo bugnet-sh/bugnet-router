@@ -73,6 +73,12 @@ func TestVMIDBindsIdentity(t *testing.T) {
 	if VMID("self-client", "mai", "n"+key) == prod || VMID("self-clien", "tmain", key) == prod {
 		t.Error("moving a byte between parts keeps the id")
 	}
+	for id, want := range map[string]bool{prod: true, dev: true, "vm-" + key[:19]: false,
+		"vm-../../etc/passwd": false, strings.ToUpper(prod): false, prod + "\n": false} {
+		if ValidID(id) != want {
+			t.Errorf("ValidID(%q) = %v", id, !want)
+		}
+	}
 }
 
 func TestPutIsAtomic(t *testing.T) {

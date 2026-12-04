@@ -186,3 +186,7 @@ templates_dir = "/var/lib/bugnet-host/templates"
 jail_uid_base = 200000
 helper_uid_base = 201000
 waiter_uid_base = 202000
+
+# The relay's public certificate and its key, which PutGateCertificate writes and the relay reads
+[relay]
+cert_dir = "/var/lib/bugnet-host/relay"

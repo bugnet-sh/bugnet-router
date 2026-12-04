@@ -84,6 +84,11 @@ func VMID(client, deployment, key string) string {
 
 var idRE = regexp.MustCompile(`^vm-[0-9a-f]{20}$`)
 
+// ValidID reports whether id has the shape VMID gives
+func ValidID(id string) bool {
+	return idRE.MatchString(id)
+}
+
 // Store is the vms folder of the state directory
 type Store struct {
 	vms, tmp string
