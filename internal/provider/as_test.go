@@ -16,6 +16,7 @@ var optional = map[string]bool{
 	"NativeSSHer": true, "HookVerifier": true, "LimitsReader": true, "AccountChecker": true,
 	"UsageReader": true, "ForeignLister": true, "Parker": true, "PoolClaimer": true,
 	"ImageDeleter": true, "ImageSaver": true, "ReadyReporter": true, "MaxUntiler": true,
+	"Admitter": true, "MinPricer": true, "HostReporter": true, "GateCertPusher": true,
 }
 
 // TestNoDirectOptionalAssertions walks the module for a type assertion or a type switch case that
@@ -74,7 +75,7 @@ func TestNoDirectOptionalAssertions(t *testing.T) {
 // TestAdaptersImportNoTracing pins that no adapter can add a trace header to a provider call,
 // since none imports OpenTelemetry (DP 20.1)
 func TestAdaptersImportNoTracing(t *testing.T) {
-	for _, name := range []string{"boat", "boxd", "e2b", "koyeb", "local"} {
+	for _, name := range []string{"boat", "boxd", "e2b", "koyeb", "local", "self"} {
 		files, err := filepath.Glob(filepath.Join(name, "*.go"))
 		if err != nil || len(files) == 0 {
 			t.Fatalf("no files for %s: %v", name, err)
