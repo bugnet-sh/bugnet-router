@@ -1,41 +1,69 @@
 # The self provider's guest kernel
 
 Every `self` microVM boots this kernel (spec 4.1). It is Firecracker's 6.1 microVM config, as
-pinned in `pins.conf`, built on the kernel.org 6.1 long-term source, with the nftables options
-`bugnet-run harden` needs. A kernel change means new templates.
+pinned in `pins.conf`, built on the kernel.org 6.1 long-term source with the patches in
+`patches/`, plus the nftables options `bugnet-run harden` needs. A kernel change means new
+templates.
 
 | File | What it holds |
 |---|---|
-| `pins.conf` | Source URL and hash, config hash, Firecracker's base config, container, snapshot |
+| `pins.conf` | Source URL and hash, config and patch hashes, base config, container, snapshot |
 | `config-6.1-bugnet` | The full resolved config the build uses |
+| `patches/` | Kernel patches, applied in name order |
 | `build.sh` | `--check`, `--make-config` and the build |
 | `builds/<tag>.json` | One record per `kernel-*` tag, committed |
-| `kernel_test.go` | Tests of `--check`, the pins, the records and the CI job |
+| `kernel_test.go` | Tests of `--check`, the build's record, the pins, the records and the CI jobs |
 
 ## Commands
 
 ```sh
-deploy/kernel/build.sh --check          # the options below and the config's pin, no Docker
+deploy/kernel/build.sh --check          # the options, the config's pin, the patches' pins
 deploy/kernel/build.sh --make-config    # rewrites config-6.1-bugnet from Firecracker's config
 deploy/kernel/build.sh                  # builds dist/out/vmlinux-6.1-bugnet
-deploy/kernel/build.sh --tag kernel-6.1.193-1   # also writes builds/kernel-6.1.193-1.json
+deploy/kernel/build.sh --tag kernel-6.1.193-2   # also writes builds/kernel-6.1.193-2.json
 ```
 
-`--check` prints `ok` or `fail` per item and exits 1 on any `fail`. It passes only when the config
-has `CONFIG_NF_TABLES`, `NF_TABLES_INET`, `NFT_CT`, `NFT_REJECT`, `NFT_REJECT_INET`, `TUN`,
-`FUSE_FS`, `VMGENID`, `VIRTIO_BALLOON`, `IP_PNP` and `VIRTIO_VSOCKETS` set to `y`, has neither
-`CONFIG_VSOCKETS_LOOPBACK` nor `CONFIG_MODULES` set, and its SHA-256 equals `CONFIG_SHA256`. With
-no module support every feature is built in and no module can load. With no vsock loopback no
-process in the guest can reach the agent on port 52.
+`--check` needs no Docker or network. It prints `ok` or `fail` per item and exits 1 on any
+`fail`. It passes only when the config has `CONFIG_NF_TABLES`, `NF_TABLES_INET`, `NFT_CT`,
+`NFT_REJECT`, `NFT_REJECT_INET`, `TUN`, `FUSE_FS`, `VMGENID`, `VIRTIO_BALLOON`, `IP_PNP`,
+`VIRTIO_VSOCKETS` and `HW_RANDOM_VIRTIO` set to `y`, has neither `CONFIG_VSOCKETS_LOOPBACK` nor
+`CONFIG_MODULES` set, its SHA-256 equals `CONFIG_SHA256`, and each file of `patches/` matches its
+pin. With no module support every feature is built in and no module can load. With no vsock
+loopback no process in the guest can reach the agent on port 52. `HW_RANDOM_VIRTIO` drives
+Firecracker's entropy device, which every template attaches so the guest's random pool is ready
+before the snapshot.
+
+## Patches
+
+`0001-power-off-and-halt-reset.patch` changes `arch/x86/kernel/reboot.c`. Firecracker ends a
+microVM with exit code 0 when the guest resets through the keyboard controller, which a reboot
+does under `reboot=k`. Upstream, power-off and halt stop the vCPUs instead and leave the VMM
+running with a silent guest, which the daemon would read as `degraded`. With the patch
+`native_machine_power_off` and `native_machine_halt` call `native_machine_restart`, so
+`poweroff -f`, `halt -f` and `echo o > /proc/sysrq-trigger` end the VMM with exit code 0, as
+`reboot -f` does.
+
+Every file in `patches/` is named `NNNN-<name>.patch`. `PATCHES_SHA256` in `pins.conf` holds one
+SHA-256 per file, in name order, separated by spaces. The build applies the patches in that order
+with `patch -p1 --forward --fuzz=0` and stops if one does not apply. To add one, make it against
+the pinned source with `a/` and `b/` paths, add its hash to `PATCHES_SHA256`, and keep its blank
+context lines, each a single space, when an editor would strip them.
+
+## The build
 
 The build and `--make-config` run in `BUILD_IMAGE`, Ubuntu 24.04 pinned by digest, with every
 package from the Ubuntu snapshot `APT_SNAPSHOT`, so the compiler is the same on every run. They
 check the source tarball against `SOURCE_SHA256` and Firecracker's config against
-`BASE_CONFIG_SHA256` before use, and keep both downloads in `dist/`. Docker runs the container on
-its own architecture: amd64 builds natively, arm64 (a Mac) builds with Ubuntu's x86_64 cross
-compiler and its libc, so the toolchain probes behind `CC_CAN_LINK` read the same.
-`BUGNET_KERNEL_PLATFORM=linux/amd64` forces amd64. Under emulation on an arm64 Mac, `cc1`
-segfaulted on 2026-12-04, so use the cross compiler there.
+`BASE_CONFIG_SHA256` before use, and keep both downloads in `dist/`. Both first copy the config
+and `patches/` into `dist/in`, check those copies and mount them, so what the check reads, what
+the container builds and what the record hashes are the same bytes. In the container the patches
+apply before `olddefconfig`.
+
+Docker runs the container on its own architecture: amd64 builds natively, arm64 (a Mac) builds
+with Ubuntu's x86_64 cross compiler and its libc, so the toolchain probes behind `CC_CAN_LINK`
+read the same. `BUGNET_KERNEL_PLATFORM=linux/amd64` forces amd64. Under emulation on an arm64
+Mac, `cc1` segfaulted on 2026-12-04, so use the cross compiler there. Docker Desktop mounts only
+the folders it shares, so keep the checkout under one of them, such as your home folder.
 
 The build first runs `olddefconfig` and fails unless the config resolves to itself, the compiler's
 `CONFIG_CC_VERSION_TEXT` line aside. On 2026-12-04 the config resolved to the same bytes natively
@@ -56,8 +84,9 @@ change `KERNEL_VERSION`, `SOURCE_URL`, `SOURCE_SHA256` and `SOURCE_DATE` togethe
 
 The base is `microvm-kernel-ci-x86_64-6.1.config` from Firecracker v1.18.0 (commit `eaf83bb`),
 the release the server runs. It already holds `NF_TABLES`, `NFT_CT`, `TUN`, `FUSE_FS`, `VMGENID`,
-`VIRTIO_BALLOON`, `IP_PNP` and `VIRTIO_VSOCKETS`. `--make-config` appends the options above, runs
-`olddefconfig`, writes the result and prints its hash for `CONFIG_SHA256`. Against the base the
+`VIRTIO_BALLOON`, `IP_PNP`, `VIRTIO_VSOCKETS` and `HW_RANDOM_VIRTIO`. `--make-config` appends the
+options above, applies the patches, runs `olddefconfig`, writes the result and prints its hash
+for `CONFIG_SHA256`. Against the base the
 result turns on `NF_TABLES_INET`, which brings `NF_TABLES_IPV6`, and `NFT_REJECT`, which brings
 `NFT_REJECT_INET`, `NFT_REJECT_IPV4` and `NFT_REJECT_IPV6`. Firecracker builds its CI kernels from
 Amazon Linux's tree, so six symbols of its config do not exist upstream and drop out: `SYSGENID`,
@@ -67,24 +96,39 @@ guest learns of its restore through VMGenID alone. The rest of the config is Fir
 
 ## A kernel of record
 
-CI builds the kernel of record. The `kernel` job of `.github/workflows/image.yml` runs on a
-`kernel-<version>-<n>` tag, runs `--check` and `--tag`, and keeps `vmlinux-6.1-bugnet`, the
-resolved config and the record as one artifact named after the tag for 90 days.
+CI builds the kernel of record. On a `kernel-<version>-<n>` tag the `kernel` job of
+`.github/workflows/image.yml` runs `--check` and `--tag` with a read-only token, and keeps
+`vmlinux-6.1-bugnet`, the resolved config and the record as one artifact named after the tag for
+90 days. The `kernel-release` job then checks the vmlinux against the record and publishes both
+as release assets of the tag, which is the kernel's durable home. It alone holds a token that
+writes, and it builds nothing. A rerun of it fails once the release exists; delete the release
+first.
 
 ```sh
-git tag kernel-6.1.193-1 && git push origin kernel-6.1.193-1
-gh run download <run id> -R bugnet-sh/bugnet-router -n kernel-6.1.193-1 -D /tmp/kernel-6.1.193-1
+git tag kernel-6.1.193-2 && git push origin kernel-6.1.193-2
+gh release download kernel-6.1.193-2 -R bugnet-sh/bugnet-router -D /tmp/kernel-6.1.193-2
+cd /tmp/kernel-6.1.193-2 && jq -r '.vmlinux_sha256 + "  vmlinux-6.1-bugnet"' \
+    kernel-6.1.193-2.json | sha256sum -c -
 ```
 
-Commit the record from the artifact as `builds/<tag>.json`. It holds four fields:
+Every consumer, a template build, the live tests and the host's release files, fetches the
+vmlinux this way and checks it against the committed `builds/<tag>.json`. Commit the record from
+the release as `builds/<tag>.json`. It holds five fields:
 
 ```json
-{"source_sha256": "...", "config_sha256": "...", "vmlinux_sha256": "...", "built_at": "..."}
+{"source_sha256": "...", "config_sha256": "...", "patches_sha256": ["..."],
+ "vmlinux_sha256": "...", "built_at": "..."}
 ```
 
-`vmlinux_sha256` is the kernel SHA-256 each template record and the image build record carry
-(spec 4.3). Keep the vmlinux beside the host's release files, since the artifact expires, and check
-it against the record wherever it is copied.
+Each hash is of a file the build read or wrote: the tarball, the mounted config, each mounted
+patch in the order it applied, and the vmlinux. `kernel-6.1.193-1` came before patches and has no
+`patches_sha256`. `vmlinux_sha256` is the kernel SHA-256 each template record and the image build
+record carry (spec 4.3).
+
+`kernel_test.go` fails without a record, and fails when the newest record's source, config or
+patches differ from `pins.conf` and the files beside it. A change to those is done only once its
+kernel of record is committed, so that test fails on the tagged commit until the record commit
+that follows it.
 
 Kernels of record:
 

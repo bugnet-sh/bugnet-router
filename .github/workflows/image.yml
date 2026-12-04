@@ -2,7 +2,7 @@ name: image
 
 # Builds the Bugnet base image for one channel, pushes it to ghcr.io/bugnet-sh/bugnet-base with
 # this repository's own token, and pushes the build record to an image-records/ branch
-# A kernel-* tag builds the self provider's guest kernel instead and keeps it as an artifact
+# A kernel-* tag builds the self provider's guest kernel instead and publishes it on the tag
 on:
   workflow_dispatch:
     inputs:
@@ -185,3 +185,39 @@ jobs:
             router/deploy/kernel/builds/${{ github.ref_name }}.json
           if-no-files-found: error
           retention-days: 90
+
+  # Publishes vmlinux and its record as release assets of the tag, the kernel's durable home
+  kernel-release:
+    needs: kernel
+    if: startsWith(github.ref, 'refs/tags/kernel-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ github.ref_name }}
+          path: kernel
+
+      - name: Publish the release
+        working-directory: kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          want=$(jq -r .vmlinux_sha256 "builds/$TAG.json")
+          got=$(sha256sum dist/out/vmlinux-6.1-bugnet | cut -d' ' -f1)
+          if [ "$got" != "$want" ]; then
+            echo "vmlinux-6.1-bugnet is $got, builds/$TAG.json has $want" >&2
+            exit 1
+          fi
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+            --title "$TAG" \
+            --notes "Guest kernel $TAG for the self provider, vmlinux-6.1-bugnet SHA-256 $got" \
+            dist/out/vmlinux-6.1-bugnet "builds/$TAG.json"
