@@ -1,0 +1,188 @@
+# Settings of the self host daemon bugnet-host on 62.210.129.131 (spec 3.12 and 8.1)
+# ship-host.sh installs this file as /etc/bugnet-host/host.toml, never a hand edit on the server
+# Values are the spec's STARTING VALUES with Task 3a's lab results (rulings R5, R9 and R13)
+# Task 3b's measures reach this file through a commit and a ship-host.sh run
+
+# HostService over mutual TLS and the gate relay, each bound to the server's address alone
+api_addr = "62.210.129.131:7443"
+relay_addr = "62.210.129.131:443"
+# A gone record stays this long as a tombstone
+tombstone = "24h"
+# HTTP/2 streams per connection on the API
+max_streams = 1000
+
+# The sizes sold on self (spec 2.6), vCPUs, guest memory and disk
+[[sizes]]
+name = "canary"
+vcpu = 1
+memory_mib = 512
+disk_gib = 4
+
+[[sizes]]
+name = "2x2"
+vcpu = 2
+memory_mib = 2048
+disk_gib = 10
+
+[[sizes]]
+name = "2x4"
+vcpu = 2
+memory_mib = 4096
+disk_gib = 40
+
+[[sizes]]
+name = "4x8"
+vcpu = 4
+memory_mib = 8192
+disk_gib = 10
+
+[[sizes]]
+name = "4x12"
+vcpu = 4
+memory_mib = 12288
+disk_gib = 100
+
+# Who may call, bound to one deployment and one source each (spec 3.2 and 7.4)
+# from is an IPv4 address, dev_sources (a live bugnet-hostctl allow entry) or local (root socket)
+# cert_sha256 pins each client certificate and stays empty until Task 32 issues them (S13)
+# The API serves TCP only once every identity outside the root socket is pinned
+[[identities]]
+name = "self-client"
+deployment = "main"
+from = "62.72.21.74"
+max_vms = 512
+cert_sha256 = ""
+
+[[identities]]
+name = "dev-client"
+deployment = "dev"
+from = "dev_sources"
+max_vms = 2
+cert_sha256 = ""
+
+[[identities]]
+name = "lab"
+deployment = "lab"
+from = "local"
+max_vms = 2
+cert_sha256 = ""
+
+# Admission on real memory use and CPU pressure (spec 3.10, decision 12.2 c)
+[admission]
+# Memory counted as sandboxes use it, "reserved" is 12.2 a and is not built
+memory = "touched"
+# Clones share the template's pages copy on write (12.2 c), false keeps decision B (12.2 b)
+share_template = true
+# New starts stop once real use plus the new VM's charge passes this share of the budget
+start_line_percent = 85
+# A new VM's charge until its first reading, plus its template copy under 12.2 b
+start_charge_mib = 64
+# MemAvailable under this ends VMs as memory_reclaim until it is back at host_floor_mib
+reclaim_below_mib = 1024
+# CPU pressure (some avg10) over busy for cpu_hold holds new starts, under clear they resume
+cpu_busy_percent = 40
+cpu_clear_percent = 25
+cpu_hold = "30s"
+# A VM with no call, request or packet and guest CPU under 2% of a vCPU pauses after this
+idle_after = "60s"
+# A paused VM runs for idle_tick_run every idle_tick without deflating its balloon
+idle_tick = "30s"
+idle_tick_run = "2s"
+# How long the balloon may take to fill before a pause (R9)
+balloon_wait = "3s"
+# The count cap for slots, uids and source port blocks
+max_vms = 512
+# Kept back from the sandbox budget for the host (spec 3.10)
+host_floor_mib = 2048
+# Kept back for the templates' real bytes, the cache cgroup's memory.min (R5)
+template_budget_mib = 1280
+# The cache cgroup's memory.low for the pre-read base images, which yields under pressure (R13)
+origin_cache_mib = 2048
+# A VM's memory.max is its guest memory plus overhead_base_mib plus guest over divisor (R9)
+overhead_base_mib = 40
+overhead_divisor = 256
+
+# Each VM's network slot and the host's forward path (spec 3.7)
+[network]
+interface = "eno1"
+host_addr = "62.210.129.131"
+# One /31 per slot, H(N) the even address and G(N) the odd one
+slot_prefix = "10.12.0.0/16"
+resolvers = ["51.159.69.156", "51.159.69.162"]
+# The egress proxy on the VPS, reached on TCP 443
+egress_ips = ["62.72.21.74"]
+deny_ranges = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "62.210.129.131/32",
+]
+# Dropped on the host's forward path as well, the ranges the abuse rows aim at
+doc_ranges = ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"]
+mail_ports = [25, 465, 587]
+# The plain list of mining pool ranges each slot drops (S4)
+mining_pools = "/etc/bugnet-host/mining-pools.txt"
+# New connections a second, their burst, and tracked connections per VM
+new_conn_rate = 50
+new_conn_burst = 100
+max_conns = 1000
+# Firecracker's limiter on each VM's network device, each way
+vm_mbit = 100
+vm_pps = 20000
+# All VMs together out of the interface
+all_mbit = 300
+all_pps = 60000
+
+# Each VM's share of the thin pool's disk (spec 3.6), 50 MB/s and 200 IOPS each way
+[io]
+device = "sdb"
+read_bps = 50000000
+write_bps = 50000000
+read_iops = 200
+write_iops = 200
+weight = 100
+
+# The network abuse detector (spec 3.13), each fires when its count passes the value
+[detector]
+tick = "10s"
+scan_distinct = 300
+scan_distinct_window = "5m"
+scan_unanswered = 200
+scan_unanswered_window = "1m"
+scan_drops = 50
+scan_drops_window = "10m"
+# At a packet or bandwidth cap this long toward fewer than flood_addresses addresses
+flood_for = "5m"
+flood_addresses = 4
+mining_drops = 20
+mining_window = "10m"
+spoof_drops = 10
+spoof_window = "1m"
+
+# The weekly patch window in UTC, used only with a fix pending (spec 8.5)
+[window]
+day = "tuesday"
+at = "04:00"
+# The longest wait for production VMs to end before the reboot
+max_wait = "10m"
+
+# Lab VMs under the lab identity, counted by admission (spec 3.12)
+[lab]
+max_memory_mib = 4096
+
+# Ready slots kept per size (spec 3.1)
+[pool]
+slots_per_size = 1
+
+# The shipped Firecracker, jailer and guest kernel, the jails and the templates (spec 3.1, R5)
+[firecracker]
+dir = "/opt/bugnet/host/current"
+jail_dir = "/run/bugnet-host/jail"
+# On the root disk, never a tmpfs (R5)
+templates_dir = "/var/lib/bugnet-host/templates"
+# Slot N's VM runs as jail_uid_base + N, its helpers and its waiter as their own base + N
+jail_uid_base = 200000
+helper_uid_base = 201000
+waiter_uid_base = 202000
