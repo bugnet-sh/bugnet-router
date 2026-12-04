@@ -3,6 +3,7 @@
 package jail
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
@@ -18,4 +19,9 @@ func OpenBeneath(_ *os.File, _ string, _ int) (*os.File, error) {
 // PeerPID fails off Linux, which alone has SO_PEERCRED
 func PeerPID(_ *net.UnixConn) (int, error) {
 	return 0, errLinux
+}
+
+// Connect fails off Linux, which alone has openat2 and SO_PEERCRED
+func Connect(_ context.Context, _ *os.File, _ string, _ int) (*net.UnixConn, error) {
+	return nil, errLinux
 }

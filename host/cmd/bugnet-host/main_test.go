@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/disk"
+	"github.com/bugnet-sh/bugnet-router/host/internal/memory"
 )
 
 func TestRunDispatchesByKind(t *testing.T) {
@@ -42,5 +43,12 @@ func TestPreReadKind(t *testing.T) {
 	if kinds[disk.PreReadKind] == nil {
 		t.Fatalf("bugnet-host has no %s kind, so the cache cgroup cannot pre-read a base",
 			disk.PreReadKind)
+	}
+}
+
+func TestMemCopyKind(t *testing.T) {
+	if kinds[memory.CopyKind] == nil {
+		t.Fatalf("bugnet-host has no %s kind, so way C cannot copy in the VM's cgroup",
+			memory.CopyKind)
 	}
 }

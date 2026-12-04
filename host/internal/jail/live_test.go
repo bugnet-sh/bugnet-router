@@ -4,6 +4,7 @@ package jail
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -180,5 +181,83 @@ func TestPeerPIDMismatch(t *testing.T) {
 			t.Errorf("CheckPeer(%d) of a socket held by pid %d: %v, want ErrPeerMismatch",
 				want, cmd.Process.Pid, err)
 		}
+	}
+}
+
+// startListener runs this binary as a listener on path until the test ends, and gives its pid
+func startListener(t *testing.T, path string) int {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "listen", path)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// A listener nobody reached still blocks in Accept, so it is killed, never asked to end
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("listener said %q, %v", line, err)
+	}
+	return cmd.Process.Pid
+}
+
+func TestConnectChecksPathAndPeer(t *testing.T) {
+	live(t)
+	base, err := os.MkdirTemp("/var/tmp", "bugnet-jail-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	if err := os.Chmod(base, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "root")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(dir, testUID, testUID); err != nil {
+		t.Fatal(err)
+	}
+	inside := startListener(t, filepath.Join(dir, APISocket))
+	outside := startListener(t, filepath.Join(base, "outside.sock"))
+	asJailUID(t, "/usr/bin/ln", "-s", filepath.Join(base, "outside.sock"),
+		filepath.Join(dir, "evil.sock"))
+	asJailUID(t, "/usr/bin/touch", filepath.Join(dir, "plain"))
+	root, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	ctx := context.Background()
+
+	c, err := Connect(ctx, root, APISocket, inside)
+	if err != nil {
+		t.Fatalf("Connect to the listener's own socket: %v", err)
+	}
+	_ = c.Close()
+	if _, err := Connect(ctx, root, APISocket, os.Getpid()); !errors.Is(err, ErrPeerMismatch) {
+		t.Errorf("Connect with another pid: %v, want ErrPeerMismatch", err)
+	}
+	if _, err := Connect(ctx, root, APISocket, 0); err == nil || errors.Is(err, ErrPeerMismatch) {
+		t.Errorf("Connect with no pid: %v, want a plain error", err)
+	}
+	if _, err := Connect(ctx, root, "evil.sock", outside); !errors.Is(err, unix.ELOOP) {
+		t.Errorf("Connect through a symlink: %v, want ELOOP", err)
+	}
+	if _, err := Connect(ctx, root, "../outside.sock", outside); !errors.Is(err, unix.EXDEV) {
+		t.Errorf("Connect out of the jail: %v, want EXDEV", err)
+	}
+	if _, err := Connect(ctx, root, "plain", inside); err == nil {
+		t.Error("Connect to a plain file passed")
 	}
 }
