@@ -31,7 +31,7 @@ type Inputs struct {
 	Facts store.CanaryFacts
 	// Costly says the provider charges per start, so it uses BoatEvery
 	Costly bool
-	// StartFree says the next start of the canary's size costs nothing
+	// StartFree says the next start of the canary's size costs nothing and fits now
 	StartFree bool
 }
 

@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -327,5 +329,435 @@ func TestLoopbackCheckReadsUserNamesAndUids(t *testing.T) {
 					tc.pass)
 			}
 		}
+	}
+}
+
+// bash4 is a bash of version 4 or later, which deploy.sh's associative arrays need
+func bash4(t *testing.T) string {
+	t.Helper()
+	for _, name := range []string{"bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash"} {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		out, err := exec.Command(path, "-c", "echo ${BASH_VERSINFO[0]}").Output()
+		if n, _ := strconv.Atoi(strings.TrimSpace(string(out))); err == nil && n >= 4 {
+			return path
+		}
+	}
+	t.Skip("deploy.sh needs bash 4 or later")
+	return ""
+}
+
+// logCall is the first line of a stub, which logs its name and arguments to STUB_LOG
+const logCall = `printf '%s %s\n' "$(basename "$0")" "$*" >>"$STUB_LOG"` + "\n"
+
+// deployScript sources deploy.sh with the stubs first on PATH and runs body after it, with T a
+// scratch directory and STUB_LOG the file the stubs log to, and returns its output and the log
+func deployScript(
+	t *testing.T, stubs, vars map[string]string, body string,
+) (string, string, error) {
+	t.Helper()
+	bash := bash4(t)
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "stubs")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, src := range stubs {
+		err := os.WriteFile(filepath.Join(bin, name), []byte("#!/usr/bin/env bash\n"+src), 0o755)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	script, err := filepath.Abs("deploy.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(tmp, "stub.log")
+	cmd := exec.Command(bash, "-c", `source "$DEPLOY_SH"`+"\n"+body)
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "STUB_LOG="+logFile,
+		"T="+tmp, "DEPLOY_SH="+script)
+	for k, v := range vars {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	out, err := cmd.CombinedOutput()
+	log, _ := os.ReadFile(logFile)
+	return string(out), string(log), err
+}
+
+// guardStubs answer the live count with STUB_LIVE, fail psql with STUB_PSQL_EXIT and log every
+// call, so a test sees what the provider guard ran
+var guardStubs = map[string]string{
+	"runuser": logCall + `while [[ $# -gt 0 && $1 != -- ]]; do shift; done
+shift
+exec "$@"
+`,
+	"psql": logCall + `sed 's/^/sql /' >>"$STUB_LOG"
+if [[ ${STUB_PSQL_EXIT:-0} != 0 ]]; then
+	echo "psql: could not connect to server" >&2
+	exit "$STUB_PSQL_EXIT"
+fi
+echo "${STUB_LIVE:-0}"
+`,
+	"bugnet-dev": logCall,
+	"curl":       logCall + "exit 7\n",
+}
+
+// guardRun runs cmd_deploy with the installed and the new router.toml providers given, the
+// installed file left out when installed is empty, and stops it where preflight would start
+func guardRun(t *testing.T, installed, next string, vars map[string]string) (string, string,
+	error) {
+	t.Helper()
+	body := `
+etc=$T/etc keys=$T/etc/keys here=$T/bundle opt=$T/opt
+mkdir -p "$etc" "$here/config" "$T/bin" "$opt/router/current"
+printf '%s\n' "$NEXT" >"$here/config/router.toml"
+[[ -z $INSTALLED ]] || printf '%s\n' "$INSTALLED" >"$etc/router.toml"
+cp "$(command -v bugnet-dev)" "$T/bin/bugnet-dev"
+cp "$(command -v bugnet-dev)" "$opt/router/current/bugnet-dev"
+check_bin_dir() { :; }
+check_bundle() { :; }
+preflight() { say "preflight reached"; exit 0; }
+cmd_deploy v2 "$T/bin"
+`
+	all := map[string]string{"INSTALLED": installed, "NEXT": next}
+	for k, v := range vars {
+		all[k] = v
+	}
+	return deployScript(t, guardStubs, all, body)
+}
+
+func TestDeployRefusesDroppingALiveProvider(t *testing.T) {
+	installed := "# the live settings\nproviders = [\"boat\", \"self\"]   # a comment\n" +
+		"\n[previews]\nproviders = [\"boat\", \"self\"]\n"
+	next := "providers = [\"boat\"]\n\n[previews]\nproviders = [\"boat\"]\n"
+
+	out, log, err := guardRun(t, installed, next, map[string]string{"STUB_LIVE": "1"})
+	if err == nil || !strings.Contains(out, "self, which still has live placements: 1.") ||
+		strings.Contains(out, "preflight reached") {
+		t.Fatalf("one live self placement: err %v, want a refusal naming self:\n%s", err, out)
+	}
+	for _, want := range []string{"runuser -u postgres -- psql ", " -d bugnet ", " p=self\n",
+		"sql select count(*) from placements", "state <> 'terminated'", ":'p'"} {
+		if !strings.Contains(log, want) {
+			t.Errorf("the count lacks %q:\n%s", want, log)
+		}
+	}
+	for _, never := range []string{"bugnet-dev ", "curl ", "p=boat"} {
+		if strings.Contains(log, never) {
+			t.Errorf("the guard ran %q:\n%s", never, log)
+		}
+	}
+
+	out, _, err = guardRun(t, installed, next, map[string]string{"STUB_LIVE": "0"})
+	if err != nil || !strings.Contains(out, "preflight reached") {
+		t.Fatalf("no live self placement: err %v, want the deploy to go on:\n%s", err, out)
+	}
+
+	// a count that fails refuses, since nothing proves the provider is drained
+	out, _, err = guardRun(t, installed, next, map[string]string{"STUB_PSQL_EXIT": "2"})
+	if err == nil || !strings.Contains(out, "self") || strings.Contains(out, "preflight reached") {
+		t.Fatalf("a failed count: err %v, want a refusal naming self:\n%s", err, out)
+	}
+
+	// each dropped provider is counted, a kept one never
+	out, log, err = guardRun(t, "providers = [\"boat\", \"self\", \"boxd\"]\n", next,
+		map[string]string{"STUB_LIVE": "0"})
+	if err != nil || !strings.Contains(log, " p=self\n") || !strings.Contains(log, " p=boxd\n") ||
+		strings.Contains(log, " p=boat\n") {
+		t.Fatalf("two dropped: err %v:\n%s\n%s", err, out, log)
+	}
+
+	// literal strings name the same providers
+	out, log, err = guardRun(t, "providers = ['boat', 'self']\n", next, map[string]string{
+		"STUB_LIVE": "2"})
+	if err == nil || !strings.Contains(log, " p=self\n") ||
+		!strings.Contains(out, "live placements: 2.") {
+		t.Fatalf("literal strings: err %v, want self counted and refused:\n%s\n%s", err, out, log)
+	}
+
+	// a providers list the guard cannot read refuses
+	out, _, err = guardRun(t, "providers = [\n  \"boat\",\n]\n", next, nil)
+	if err == nil || !strings.Contains(out, "providers") ||
+		strings.Contains(out, "preflight reached") {
+		t.Fatalf("an unreadable list: err %v, want a refusal:\n%s", err, out)
+	}
+}
+
+func TestDeployGuardSkipsQueryWhenNothingDrops(t *testing.T) {
+	for name, tc := range map[string]struct{ installed, next string }{
+		"same providers": {"providers = [\"boat\", \"self\"]\n",
+			"providers = [\"self\", \"boat\"]   # reordered\n"},
+		"one added": {"providers = [\"boat\"]\n", "providers = [\"boat\", \"self\"]\n"},
+		"spaces": {"providers = [ \"boat\",\t\"self\" ]  \n",
+			"providers = ['boat', 'self']\t\n"},
+		"first deploy": {"", "providers = [\"self\"]\n"},
+	} {
+		// a psql that fails and a router-api that is down change nothing here
+		out, log, err := guardRun(t, tc.installed, tc.next,
+			map[string]string{"STUB_PSQL_EXIT": "2"})
+		if err != nil || !strings.Contains(out, "preflight reached") {
+			t.Errorf("%s: err %v, want the deploy to go on:\n%s", name, err, out)
+		}
+		if log != "" {
+			t.Errorf("%s: the guard ran\n%s", name, log)
+		}
+	}
+}
+
+// installStubs log install, chown and systemctl and run install without its owner flags, so a
+// test needs no root
+var installStubs = map[string]string{
+	"install": logCall + `args=()
+while (($#)); do
+	case $1 in
+	-o | -g) shift 2 ;;
+	*) args+=("$1"); shift ;;
+	esac
+done
+exec "$REAL_INSTALL" "${args[@]}"
+`,
+	"chown":     logCall,
+	"systemctl": logCall,
+}
+
+func realInstall(t *testing.T) string {
+	t.Helper()
+	path, err := exec.LookPath("install")
+	if err != nil {
+		t.Skip("install is not installed")
+	}
+	return path
+}
+
+func TestMtlsHostInstall(t *testing.T) {
+	body := `
+etc=$T/etc keys=$T/etc/keys
+need_root() { :; }
+src=$T/vps
+mkdir -p "$src"
+for f in $FILES; do printf 'not a real %s\n' "$f" >"$src/$f"; done
+main mtls-host "$src"
+`
+	all := "host-ca.pem self-client.pem self-client-key.pem"
+	vars := map[string]string{"REAL_INSTALL": realInstall(t), "FILES": all}
+	out, log, err := deployScript(t, installStubs, vars, body+`
+for f in self-ca.pem self-client.pem keys/self-client-key.pem; do
+	printf 'file %s %s %s\n' "$f" "$(stat -c %a "$etc/$f" 2>/dev/null ||
+		stat -f %Lp "$etc/$f")" "$(cat "$etc/$f")"
+done
+echo left:
+ls "$src"
+`)
+	if err != nil {
+		t.Fatalf("mtls-host: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"file self-ca.pem 644 not a real host-ca.pem\n",
+		"file self-client.pem 644 not a real self-client.pem\n",
+		"file keys/self-client-key.pem 600 not a real self-client-key.pem\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("mtls-host output lacks %q:\n%s", want, out)
+		}
+	}
+	if !strings.HasSuffix(out, "\nleft:\nhost-ca.pem\nself-client.pem\n") {
+		t.Errorf("the copy of the key was kept, or a certificate removed:\n%s", out)
+	}
+	for _, re := range []string{
+		`(?m)^install -o root -g root -m 0644 \S+/vps/host-ca.pem \S+/etc/self-ca.pem$`,
+		`(?m)^install -o root -g root -m 0644 \S+/vps/self-client.pem \S+/etc/self-client.pem$`,
+		`(?m)^install -o root -g root -m 0600 \S+/vps/self-client-key.pem ` +
+			`\S+/etc/keys/self-client-key.pem$`,
+		`(?m)^install -d -o root -g root -m 0700 \S+/etc/keys$`,
+	} {
+		if !regexp.MustCompile(re).MatchString(log) {
+			t.Errorf("no install line matches %s:\n%s", re, log)
+		}
+	}
+
+	// a missing file is named and nothing is installed
+	vars["FILES"] = "host-ca.pem self-client-key.pem"
+	out, log, err = deployScript(t, installStubs, vars, body)
+	if err == nil || !strings.Contains(out, "/vps/self-client.pem is missing") || log != "" {
+		t.Fatalf("a missing certificate: err %v, want it named and nothing done:\n%s\n%s", err,
+			out, log)
+	}
+	out, _, err = deployScript(t, installStubs, vars, `need_root() { :; }
+main mtls-host "$T/nowhere"`)
+	if err == nil || !strings.Contains(out, "mtls-host") {
+		t.Fatalf("no directory: err %v, want the usage:\n%s", err, out)
+	}
+}
+
+// preflightBody makes every input preflight asks of any deploy, then the case's own, then runs it
+const preflightBody = `
+etc=$T/etc keys=$T/etc/keys here=$T/bundle
+admin_port=2222 gateway_port=2222
+mkdir -p "$keys" "$here/config" "$here/maps"
+for f in ssh_host_ed25519_key egress-ca.key egress_box_k1 egress-x402-client.key; do
+	: >"$keys/$f"
+done
+for f in egress-ca.pem internal-ca.pem egress-x402-client.pem; do : >"$etc/$f"; done
+for f in "${!env_names[@]}"; do
+	for n in ${env_names[$f]}; do echo "$n=x" >>"$etc/$f.env"; done
+done
+echo BOAT_API_KEY=x >>"$etc/router.env"
+echo 'dns_env = ["CF_DNS_API_TOKEN"]' >"$here/maps/certs.toml"
+echo CF_DNS_API_TOKEN=x >"$etc/certs.env"
+printf 'providers = [%s]\norder_token_public_key = "k"\n' "$PROVIDERS" >"$here/config/router.toml"
+for f in $SELF_FILES; do : >"$etc/$f"; done
+[[ -z $HEARTBEAT ]] || echo "SELF_HEARTBEAT_URL=$HEARTBEAT" >>"$etc/router.env"
+preflight
+say "preflight passed"
+`
+
+func TestPreflightSelf(t *testing.T) {
+	stubs := map[string]string{"ss": logCall + "echo 'LISTEN 0 4096 0.0.0.0:2222 0.0.0.0:*'\n"}
+	files := "self-ca.pem self-client.pem keys/self-client-key.pem"
+	asked := []string{"/etc/self-ca.pem", "/etc/self-client.pem", "/etc/keys/self-client-key.pem",
+		"SELF_HEARTBEAT_URL in "}
+	for _, tc := range []struct {
+		name, providers, files, heartbeat string
+		want                              []string
+	}{
+		{"nothing", `"boat", "self"`, "", "", asked},
+		{"no heartbeat", `"boat", "self"`, files, "", asked[3:]},
+		{"no files", `"boat", "self"`, "", "https://hc.example.test/ping/x", asked[:3]},
+		{"one file", `"self"`, "self-ca.pem self-client.pem", "https://hc.example.test/x",
+			asked[2:3]},
+		{"all", `"boat", "self"`, files, "https://hc.example.test/ping/x", nil},
+		{"no self", `"boat"`, "", "", nil},
+	} {
+		out, _, err := deployScript(t, stubs, map[string]string{"PROVIDERS": tc.providers,
+			"SELF_FILES": tc.files, "HEARTBEAT": tc.heartbeat}, preflightBody)
+		if (err == nil) != (tc.want == nil) || (err == nil) !=
+			strings.Contains(out, "preflight passed") {
+			t.Errorf("%s: err %v, want a stop %v:\n%s", tc.name, err, tc.want != nil, out)
+			continue
+		}
+		for _, w := range asked {
+			if strings.Contains(out, w) != slices.Contains(tc.want, w) {
+				t.Errorf("%s: names %q %v, want %v:\n%s", tc.name, w, strings.Contains(out, w),
+					slices.Contains(tc.want, w), out)
+			}
+		}
+		if tc.want == nil && strings.Contains(out, "self") {
+			t.Errorf("%s: asked for self:\n%s", tc.name, out)
+		}
+	}
+}
+
+func TestKeysSummaryListsSelfHeartbeat(t *testing.T) {
+	body := `
+etc=$T/etc keys=$T/etc/keys
+mkdir -p "$keys" "$T/bin"
+for f in ssh_host_ed25519_key egress-ca.key egress-ca.pem egress_box_k1; do : >"$keys/$f"; done
+echo 'ssh-ed25519 AAAAC3Nz bugnet-ssh' >"$keys/ssh_host_ed25519_key.pub"
+echo 'public' >"$keys/egress_box_k1.pub"
+# router.env as deploy.sh keys leaves it, every caller's token in it
+for f in "${!env_names[@]}"; do
+	for n in ${env_names[$f]}; do echo "$n=x" >>"$etc/router.env"; done
+done
+printf '%s' "$EXTRA" >>"$etc/router.env"
+printf '#!/usr/bin/env bash\necho event-public-key\n' >"$T/bin/bugnet-dev"
+chmod 0755 "$T/bin/bugnet-dev"
+check_bin_dir() { :; }
+cmd_keys "$T/bin"
+`
+	vars := map[string]string{"REAL_INSTALL": realInstall(t), "EXTRA": ""}
+	out, _, err := deployScript(t, installStubs, vars, body)
+	if err != nil || !regexp.MustCompile(`(?m)^  SELF_HEARTBEAT_URL in \S+/etc/router.env$`).
+		MatchString(out) {
+		t.Fatalf("keys: err %v, want SELF_HEARTBEAT_URL listed to add:\n%s", err, out)
+	}
+	vars["EXTRA"] = "SELF_HEARTBEAT_URL=https://hc.example.test/ping/x\n"
+	out, _, err = deployScript(t, installStubs, vars, body)
+	if err != nil || strings.Contains(out, "SELF_HEARTBEAT_URL") {
+		t.Fatalf("keys with the line: err %v, want it not listed:\n%s", err, out)
+	}
+}
+
+func TestInstallCertsMakesRemoteDir(t *testing.T) {
+	body := `
+etc=$T/etc here=$T/bundle opt=$T/opt certs_root=$T/certs version=v2
+mkdir -p "$etc" "$here/maps" "$opt/certs/v2" "$certs_root/preview"
+: >"$certs_root/preview/fullchain.pem"
+: >"$here/maps/certs.toml"
+: >"$here/maps/certs-staging.toml"
+printf '%s\n' "PRODUCTION_CERT_DIRS=$certs_root/preview" \
+	"REMOTE_CERT_DIRS=$certs_root/self-h1" "DEV_CERT_DIRS=" "STAGING_CERT_DIRS=" \
+	>"$here/maps/deploy.env"
+install_certs
+stat -c 'mode %a' "$certs_root/self-h1"
+`
+	out, log, err := deployScript(t, installStubs,
+		map[string]string{"REAL_INSTALL": realInstall(t)}, body)
+	if err != nil || !strings.Contains(out, "mode 2750\n") {
+		t.Fatalf("install_certs: err %v, want the remote directory setgid 2750:\n%s", err, out)
+	}
+	for _, re := range []string{
+		`(?m)^install -d -o bugnet-certs -g bugnet-certs -m 2750 \S+/certs/self-h1$`,
+		`(?m)^chown bugnet-certs:bugnet-certs \S+/certs/self-h1$`,
+	} {
+		if !regexp.MustCompile(re).MatchString(log) {
+			t.Errorf("no line matches %s:\n%s", re, log)
+		}
+	}
+	if regexp.MustCompile(`bugnet-edge \S+/self-h1`).MatchString(log) {
+		t.Errorf("the remote directory took the edge's group:\n%s", log)
+	}
+}
+
+// TestRouterWorkerReadsRemoteCerts checks router-worker alone reads the relay's pair (S33)
+func TestRouterWorkerReadsRemoteCerts(t *testing.T) {
+	groups := func(unit string) []string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join("systemd", unit))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for l := range strings.SplitSeq(string(b), "\n") {
+			if v, ok := strings.CutPrefix(l, "SupplementaryGroups="); ok {
+				out = append(out, strings.Fields(v)...)
+			}
+		}
+		return out
+	}
+	if g := groups("router-worker.service"); !slices.Contains(g, "bugnet-certs") ||
+		!slices.Contains(g, "valkey") {
+		t.Errorf("router-worker's groups are %v, want valkey and bugnet-certs", g)
+	}
+	if g := groups("router-api@.service"); slices.Contains(g, "bugnet-certs") {
+		t.Errorf("router-api's groups are %v, so it could read the relay's key", g)
+	}
+	b, err := os.ReadFile("deploy.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(b)
+	if regexp.MustCompile(`usermod[^\n]*bugnet-certs`).MatchString(script) {
+		t.Error("deploy.sh adds a user to the certs group, which every unit of that user shares")
+	}
+	if !regexp.MustCompile(`service_users=\([^)]*\bbugnet-certs\b`).MatchString(script) {
+		t.Error("deploy.sh no longer makes the bugnet-certs user and group")
+	}
+	_, body, ok := strings.Cut(script, "\ncmd_deploy() {")
+	if !ok {
+		t.Fatal("deploy.sh has no cmd_deploy")
+	}
+	// Only cmd_deploy's own body counts, so a step moved out of it fails the check
+	if body, _, ok = strings.Cut(body, "\n}\n"); !ok {
+		t.Fatal("deploy.sh's cmd_deploy has no end")
+	}
+	at := func(step string) int { return strings.Index(body, "\t"+step+"\n") }
+	users, units := at("install_users"), at("install_units")
+	certs, worker := at("install_certs"), at("restart_worker")
+	if users < 0 || units < 0 || certs < 0 || worker < 0 || users > units || certs > worker {
+		t.Errorf("cmd_deploy must make the users before the units and the certificate directory "+
+			"before router-worker restarts: users %d, units %d, certs %d, worker %d",
+			users, units, certs, worker)
 	}
 }

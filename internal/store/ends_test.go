@@ -163,7 +163,68 @@ func TestMarginCountsUnderAndLoss(t *testing.T) {
 	ended("under", 3050, 3354)
 	ended("loss", 3050, 3000)
 	under, loss, err := s.MarginCounts(ctx, time.Now().Add(-time.Hour),
-		pricing.Rule{MarkupBP: 1000})
+		pricing.Rule{MarkupBP: 1000}, func(string) bool { return false })
 	eq(t, err, nil)
 	eq(t, []int{under, loss}, []int{2, 1})
+}
+
+// A provider whose cost is a notional rate counts toward the losses alone
+func TestMarginCountsSkipTheMarkupOfANotionalCost(t *testing.T) {
+	s, pool := newStoreWithPool(t)
+	ctx := t.Context()
+	ended := func(id, prov string, cost, paid int64) {
+		t.Helper()
+		p, _, err := s.CreatePlacement(ctx, store.NewPlacement{
+			HandleSHA256: []byte(id), OrderID: id, PackageID: "p", AmountMicros: paid,
+		})
+		eq(t, err, nil)
+		_, err = pool.Exec(ctx, `update placements set state = 'terminated', cost_micros = $2,
+			provider = $3, terminated_at = now() where id = $1`, p.ID, cost, prov)
+		eq(t, err, nil)
+	}
+	// A micro a second, 610 s metered against 600 s paid at the 10% markup, then past 110%
+	ended("self-under", "self", 610, 660)
+	ended("self-loss", "self", 670, 660)
+	ended("boat-under", "boat", 610, 660)
+	notional := func(prov string) bool { return prov == "self" }
+	under, loss, err := s.MarginCounts(ctx, time.Now().Add(-time.Hour),
+		pricing.Rule{MarkupBP: 1000}, notional)
+	eq(t, err, nil)
+	eq(t, []int{under, loss}, []int{2, 1})
+}
+
+// An end records when an outage's sandbox died and whether every order goes back in full
+func TestEndingKeepsTheTimeOfDeath(t *testing.T) {
+	s := newStore(t)
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	died := at.Add(-3 * time.Minute)
+	end := func(order string, e store.Ending) store.Placement {
+		t.Helper()
+		p, _, err := s.CreatePlacement(ctx, store.NewPlacement{
+			HandleSHA256: []byte(order), OrderID: order, PackageID: "p",
+		})
+		eq(t, err, nil)
+		ready(t, s, p)
+		eq(t, s.MarkPlacementEnding(ctx, p.ID, e), nil)
+		got, err := s.PlacementByID(ctx, p.ID)
+		eq(t, err, nil)
+		return got
+	}
+	got := end("full", store.Ending{
+		Reason: "provider_failed", Refundable: true, At: at, DiedAt: died, FullRefund: true,
+	})
+	eq(t, []any{got.DiedAt != nil && got.DiedAt.Equal(died), got.FullRefund}, []any{true, true})
+	got = end("plain", store.Ending{Reason: "provider_failed", Refundable: true, At: at})
+	eq(t, []any{got.DiedAt, got.FullRefund}, []any{(*time.Time)(nil), false})
+
+	// An end that replaces one in flight replaces its time of death too
+	replaced := end("replaced", store.Ending{
+		Reason: "provider_failed", Refundable: true, At: at, DiedAt: died, FullRefund: true,
+	})
+	eq(t, s.MarkPlacementEnding(ctx, replaced.ID, store.Ending{Reason: "abuse", At: at}), nil)
+	got, err := s.PlacementByID(ctx, replaced.ID)
+	eq(t, err, nil)
+	eq(t, []any{got.DiedAt, got.FullRefund, got.Refundable},
+		[]any{(*time.Time)(nil), false, false})
 }

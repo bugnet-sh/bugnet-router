@@ -69,3 +69,14 @@ func TestSpansCostPricesEachAttemptAtItsOwnProvider(t *testing.T) {
 	// The second attempt lives to the end given, 30 minutes, and bills a whole hour
 	eq(t, spend.SpansCost(spans, t0.Add(30*time.Minute), incr), int64(60_000+60_000+5))
 }
+
+// TestNotionalCost names self alone, whose cost is a rate with no bill behind it
+func TestNotionalCost(t *testing.T) {
+	for prov, want := range map[string]bool{
+		"self": true, "boat": false, "e2b": false, "boxd": false, "lium": false, "": false,
+	} {
+		if got := spend.NotionalCost(prov); got != want {
+			t.Errorf("NotionalCost(%q) = %v, want %v", prov, got, want)
+		}
+	}
+}

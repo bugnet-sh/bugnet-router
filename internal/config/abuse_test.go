@@ -39,6 +39,57 @@ func TestAbuseLiumDisputeBlock(t *testing.T) {
 	}
 }
 
+func TestAbuseSelfDefaults(t *testing.T) {
+	c, err := LoadFile(writeFile(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, a := range map[string]Abuse{
+		"empty file": c.Abuse, "DefaultAbuse": DefaultAbuse(), "OrDefaults": Abuse{}.OrDefaults(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			eq(t, a.SelfDegraded, "provider_failed")
+			eq(t, a.SelfAbuse, "control_lost")
+			eq(t, a.SelfCrashOutage, false)
+		})
+	}
+}
+
+func TestAbuseSelfSettings(t *testing.T) {
+	for _, class := range []string{"abuse", "control_lost", "provider_failed", "sandbox_exited"} {
+		c, err := LoadFile(writeFile(t, "[abuse]\nself_degraded = \""+class+"\"\n"))
+		if err != nil {
+			t.Fatalf("self_degraded %s: %v", class, err)
+		}
+		eq(t, c.Abuse.SelfDegraded, class)
+	}
+	for _, class := range []string{"abuse", "control_lost"} {
+		c, err := LoadFile(writeFile(t, "[abuse]\nself_abuse = \""+class+"\"\n"))
+		if err != nil {
+			t.Fatalf("self_abuse %s: %v", class, err)
+		}
+		eq(t, c.Abuse.SelfAbuse, class)
+	}
+	c, err := LoadFile(writeFile(t, "[abuse]\nself_crash_outage = true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, c.Abuse.SelfCrashOutage, true)
+	eq(t, c.Abuse.OrDefaults().SelfCrashOutage, true)
+
+	for _, bad := range []struct{ body, want string }{
+		{"self_degraded = \"none\"", "abuse.self_degraded must be one of abuse, control_lost, " +
+			"provider_failed, sandbox_exited"},
+		{"self_abuse = \"provider_failed\"", "abuse.self_abuse must be one of abuse, control_lost"},
+		{"self_abuse = \"sandbox_exited\"", "abuse.self_abuse must be one of abuse, control_lost"},
+	} {
+		msg := problem(t, "[abuse]\n"+bad.body+"\n")
+		if !strings.Contains(msg, bad.want) {
+			t.Errorf("%s gave %q, want %q", bad.body, msg, bad.want)
+		}
+	}
+}
+
 func TestAbuseHFPlatformWords(t *testing.T) {
 	c, err := LoadFile(writeFile(t,
 		"[abuse]\nhf_platform_words = [\"Node Failure\", \" evicted \"]\n"))

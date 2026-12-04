@@ -7,6 +7,9 @@
 # under /var/lib/bugnet-certs. Each map lists the production set first, then the dev set.
 # backend is one of edge, secrets, sessions, egress, mcp, website, edge_dev, secrets_dev,
 # sessions_dev and egress_dev.
+#
+# kind "remote" is a name another server answers on 443, production only. bugnet-certs keeps its
+# pair by DNS-01 in cert's directory, for that server, and no map lists it, so it has no backend.
 
 production = [
   { name = "preview.bugnet.sh",  kind = "exact",  backend = "edge" },
@@ -22,6 +25,7 @@ production = [
   { name = "www.bugnet.org",     kind = "exact",  backend = "website" },
   { name = "egress.bugnet.sh",   kind = "exact",  backend = "egress" },
   { name = "preview.bugnet.sh",  kind = "suffix", backend = "edge", cert = "preview" },
+  { name = "h1.hosts.bugnet.sh", kind = "remote", cert = "self-h1" },
 ]
 
 dev = [

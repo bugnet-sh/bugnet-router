@@ -94,3 +94,6 @@ func SetCreateWait(t testing.TB, d time.Duration) {
 func AttemptQuote(prov provider.Provider, size provider.Size) (int64, int64) {
 	return quote(prov, size)
 }
+
+// JudgeMargin logs what the saga judges of an ended placement's cost against what it paid
+func JudgeMargin(s *Saga, p store.Placement) { s.judgeMargin(p) }

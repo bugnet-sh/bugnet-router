@@ -5,12 +5,16 @@
 #
 #   sudo ./deploy.sh keys <binaries dir>          the keys made once (DP 15.5), then the env files
 #   sudo ./deploy.sh mtls <mtls init dir>         egress's and Payments' x402 mTLS files (XS 6.17)
+#   sudo ./deploy.sh mtls-host <vps dir>          the router's pair for the self daemon (spec 7.4),
+#                                                 from the vps folder of mtls init --host
 #   sudo ./deploy.sh <version> <binaries dir>     a deploy: start new, wait /readyz, stop old, check
 #   sudo ./deploy.sh x402-index <index.json>      the reviewed index to Payments, then SIGHUP
 #   sudo ./deploy.sh x402-index --router <index.json>
 #                                                 allowed_shared_hosts from it, then roll router-api
 #
-# Every step is idempotent. It never prints a secret. RUNBOOK.md is the order of operations.
+# Every step is idempotent. It never prints a secret. RUNBOOK.md is the order of operations. A
+# deploy, a rollback included, stops before any change when its config/router.toml drops a
+# provider that still has live placements (spec 8.2). A test sources this file for its functions.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -20,7 +24,7 @@ opt=/opt/bugnet
 certs_root=/var/lib/bugnet-certs
 deployed=$etc/deployed
 usage="usage: deploy.sh <version> <binaries dir> | keys <binaries dir> | mtls <dir> |
-       x402-index [--router] <index.json>"
+       mtls-host <vps dir> | x402-index [--router] <index.json>"
 
 # Each templated unit, the /opt/bugnet directory its binary sits in, and its /readyz port
 units=(router-api bugnet-edge bugnet-secrets bugnet-sessions bugnet-ssh bugnet-egress)
@@ -53,9 +57,11 @@ declare -A env_names=(
 	[egress]="BUGNET_EGRESS_TOKEN BUGNET_EGRESS_FETCH_TOKEN"
 )
 declare -A provider_env=([boat]=BOAT_API_KEY [e2b]=E2B_API_KEY [boxd]=BOXD_API_KEY
-	[koyeb]=KOYEB_API_TOKEN [lium]=LIUM_API_KEY)
+	[koyeb]=KOYEB_API_TOKEN [lium]=LIUM_API_KEY [self]=SELF_HEARTBEAT_URL)
 # The 32-byte seed each listed provider derives its sandboxes' keys from
 declare -A provider_seed=([lium]=LIUM_SSH_SEED)
+# The files under /etc/bugnet each listed provider needs, made by deploy.sh mtls-host for self
+declare -A provider_files=([self]="self-ca.pem self-client.pem keys/self-client-key.pem")
 database_url='postgres://bugnet_router@/bugnet?host=/var/run/postgresql&pool_max_conns=48'
 
 die() {
@@ -90,6 +96,15 @@ toml_get() {
 			v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]+#.*$/, "", v)
 			gsub(/^"|"[[:space:]]*$/, "", v); print v; exit
 		}' "$1"
+}
+
+# providers_of prints the providers a router.toml lists, one a line, and fails on a list that is
+# not on one line, so a guard never reads a list it cannot see whole
+providers_of() {
+	local v
+	v=$(toml_get "$1" "" providers | sed 's/[[:space:]]*$//')
+	[[ -z $v || $v =~ ^\[[^]]*\]$ ]] || return 1
+	tr -d "[]\"'," <<<"$v" | tr -s '[:space:]' '\n' | sed '/^$/d'
 }
 
 #### Inputs
@@ -130,6 +145,47 @@ check_bundle() {
 		die "maps/deploy.env lacks ADMIN_SSH_PORT or SSH_GATEWAY_PORT"
 }
 
+# live_placements prints how many placements on provider $1 are not terminated, those still
+# placing on it included. It asks the local Postgres as postgres, never router-api, so it answers
+# during a router-api outage
+live_placements() {
+	local n
+	n=$(runuser -u postgres -- psql -XAtq -w -h /var/run/postgresql -d bugnet \
+		-v ON_ERROR_STOP=1 -v p="$1" <<'SQL'
+select count(*) from placements
+where state <> 'terminated'
+	and (provider = :'p' or (state = 'placing' and capacity_provider = :'p'))
+SQL
+	) || return 1
+	[[ $n =~ ^[0-9]+$ ]] || return 1
+	printf '%s\n' "$n"
+}
+
+# guard_providers refuses a bundle whose providers drop one that still has live placements,
+# since without it the router can neither reach nor end them (spec 8.2). It compares the lists
+# first and counts only for a dropped provider, so a rollback that drops none needs no database
+guard_providers() {
+	local old new p n dropped=()
+	[[ -f $etc/router.toml ]] || return 0
+	old=$(providers_of "$etc/router.toml") ||
+		die "cannot read providers in $etc/router.toml on one line, so nothing was changed"
+	new=$(providers_of "$here/config/router.toml") ||
+		die "cannot read providers in config/router.toml on one line, so nothing was changed"
+	for p in $old; do
+		grep -qxF "$p" <<<"$new" || dropped+=("$p")
+	done
+	((${#dropped[@]} > 0)) || return 0
+	for p in "${dropped[@]}"; do
+		n=$(live_placements "$p") ||
+			die "config/router.toml drops provider $p and its live placements cannot be" \
+				"counted, so nothing was changed"
+		((n == 0)) ||
+			die "config/router.toml drops provider $p, which still has live placements: $n." \
+				"Nothing was changed. Drain $p first or fix forward (RUNBOOK 10.1)"
+		say "config/router.toml drops provider $p, which has no live placement"
+	done
+}
+
 # preflight lists everything the services need that a person makes, then stops on any missing
 preflight() {
 	local missing=() f n p providers
@@ -144,12 +200,16 @@ preflight() {
 			has_name "$etc/$f.env" "$n" || missing+=("$n in $etc/$f.env")
 		done
 	done
-	providers=$(toml_get "$here/config/router.toml" "" providers | tr -d '[]",')
+	providers=$(providers_of "$here/config/router.toml") ||
+		die "cannot read providers in config/router.toml on one line"
 	for p in $providers; do
 		n=${provider_env[$p]:-}
 		[[ -z $n ]] || has_name "$etc/router.env" "$n" || missing+=("$n in $etc/router.env")
 		n=${provider_seed[$p]:-}
 		[[ -z $n ]] || has_name "$etc/router.env" "$n" || missing+=("$n in $etc/router.env")
+		for f in ${provider_files[$p]:-}; do
+			[[ -f $etc/$f ]] || missing+=("$etc/$f (deploy.sh mtls-host)")
+		done
 	done
 	for n in $(toml_get "$here/maps/certs.toml" "" dns_env | tr -d '[]",'); do
 		has_name "$etc/certs.env" "$n" || missing+=("$n in $etc/certs.env (DP 15.8 step 3)")
@@ -445,6 +505,12 @@ install_certs() {
 		chown bugnet-certs:bugnet-edge "$d"
 		chmod 2750 "$d"
 	done
+	for d in $(env_value "$here/maps/deploy.env" REMOTE_CERT_DIRS); do
+		# A pair another server answers with, setgid for the certs group router-worker's unit adds
+		install -d -o bugnet-certs -g bugnet-certs -m 2750 "$d"
+		chown bugnet-certs:bugnet-certs "$d"
+		chmod 2750 "$d"
+	done
 	for d in $(env_value "$here/maps/deploy.env" DEV_CERT_DIRS); do
 		# front.sh gives the dev pair its reader's group; a host without the front keeps it closed
 		[[ -d $d ]] || install -d -o bugnet-certs -g bugnet-certs -m 0750 "$d"
@@ -621,6 +687,7 @@ cmd_deploy() {
 	# psql and runuser start in the working directory, which a service user may not enter
 	cd /
 	check_bundle
+	guard_providers
 	preflight
 	install_packages
 	install_backup
@@ -713,7 +780,8 @@ Public values for the hand-offs (DP 15.5, Task 39 step 7):
 
 Still to add by hand, with sudoedit (names only, README.md "Secrets"):
 EOF
-	for n in E2B_API_KEY BOAT_API_KEY BOXD_API_KEY LIUM_API_KEY BUGNET_GITHUB_TOKEN; do
+	for n in E2B_API_KEY BOAT_API_KEY BOXD_API_KEY LIUM_API_KEY BUGNET_GITHUB_TOKEN \
+		SELF_HEARTBEAT_URL; do
 		has_name "$etc/router.env" "$n" || printf '  %s in %s/router.env\n' "$n" "$etc"
 	done
 	has_name "$etc/certs.env" CF_DNS_API_TOKEN ||
@@ -754,6 +822,24 @@ cmd_mtls() {
 		systemctl reload 'bugnet-egress@*'
 	fi
 	systemctl kill -s HUP --kill-whom=main 'bugnet-payments@*' 2>/dev/null || true
+}
+
+# cmd_mtls_host installs the router's client pair for the self daemon from the vps folder that
+# `bugnet-dev mtls init --host` wrote, then deletes that copy of the key (spec 7.4)
+cmd_mtls_host() {
+	local src=$1 f
+	for f in host-ca.pem self-client.pem self-client-key.pem; do
+		[[ -f $src/$f ]] || die "$src/$f is missing; copy the whole vps folder of mtls init --host"
+	done
+	install -d -o root -g root -m 0755 "$etc"
+	install -d -o root -g root -m 0700 "$keys"
+	install -o root -g root -m 0644 "$src/host-ca.pem" "$etc/self-ca.pem"
+	install -o root -g root -m 0644 "$src/self-client.pem" "$etc/self-client.pem"
+	install -o root -g root -m 0600 "$src/self-client-key.pem" "$keys/self-client-key.pem"
+	rm -f "$src/self-client-key.pem"
+	say "installed the self daemon's CA and the router's client pair, and deleted this copy of" \
+		"the key. router-api and router-worker read them as they start, so a new pair takes a" \
+		"deploy of the current version"
 }
 
 cmd_x402_index() {
@@ -807,6 +893,10 @@ main() {
 		[[ $# -eq 2 && -d $2 ]] || die "$usage"
 		cmd_mtls "$2"
 		;;
+	mtls-host)
+		[[ $# -eq 2 && -d $2 ]] || die "$usage"
+		cmd_mtls_host "$2"
+		;;
 	x402-index)
 		shift
 		cmd_x402_index "$@"
@@ -818,4 +908,6 @@ main() {
 	esac
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+	main "$@"
+fi

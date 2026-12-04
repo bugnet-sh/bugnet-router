@@ -9,7 +9,7 @@ import (
 
 var readyDefaults = map[string]time.Duration{
 	"local": time.Minute, "boxd": time.Minute, "e2b": time.Minute, "koyeb": time.Minute,
-	"boat": time.Minute, "lium": 6 * time.Minute, "hf": 5 * time.Minute,
+	"boat": time.Minute, "lium": 6 * time.Minute, "hf": 5 * time.Minute, "self": time.Minute,
 }
 
 func TestPlacingDefaults(t *testing.T) {
@@ -51,7 +51,7 @@ onto_gpu = true
 	eq(t, c.ReadyTimeouts, map[string]time.Duration{
 		"local": 61 * time.Second, "boxd": 2 * time.Minute, "e2b": 90 * time.Second,
 		"koyeb": 15 * time.Minute, "boat": time.Minute, "lium": 6 * time.Minute,
-		"hf": 5 * time.Minute,
+		"hf": 5 * time.Minute, "self": time.Minute,
 	})
 	eq(t, c.GPUOrder, []string{"hf", "koyeb", "lium"})
 	eq(t, c.GPUPlacingBudget, 20*time.Minute)
@@ -108,7 +108,7 @@ func TestPlacingRefusals(t *testing.T) {
 		"order twice": {"gpu_order = [\"lium\", \"hf\", \"lium\"]\n",
 			`gpu_order lists "lium" more than once`},
 		"order unknown": {"gpu_order = [\"lium\", \"runpod\"]\n",
-			"gpu_order entry 2 is not one of boat, boxd, e2b, hf, koyeb, lium, local"},
+			"gpu_order entry 2 is not one of boat, boxd, e2b, hf, koyeb, lium, local, self"},
 		"order empty": {"gpu_order = [\"\"]\n", "gpu_order has an empty entry"},
 		"order kind":  {"gpu_order = \"lium\"\n", "gpu_order"},
 		"hedge kind":  {"[hedge]\nonto_gpu = \"yes\"\n", "hedge.onto_gpu"},

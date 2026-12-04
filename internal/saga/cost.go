@@ -108,7 +108,8 @@ func (s *Saga) judgeMargin(p store.Placement) {
 			"provider", p.Provider, "cost_micros", p.CostMicros, "paid_micros", p.PaidMicros)
 		return
 	}
-	if v.UnderMarkup {
+	// A notional cost has no bill behind it, so a cost over its markup loses nothing
+	if v.UnderMarkup && !spend.NotionalCost(p.Provider) {
 		s.d.Log.Warn("placement cost is over its markup", "placement", p.ID,
 			"provider", p.Provider, "cost_micros", p.CostMicros, "paid_micros", p.PaidMicros)
 	}

@@ -25,6 +25,12 @@ type Abuse struct {
 	LiumDisputeBlock string
 	// HFPlatformWords are matched in an HF Job's status message, naming HF's own failure
 	HFPlatformWords []string
+	// SelfDegraded is the class of a self VM degraded past the grace
+	SelfDegraded string
+	// SelfAbuse is the class of a self VM the daemon's detector ended, abuse or control_lost
+	SelfAbuse string
+	// SelfCrashOutage makes a self VM's vmm_crash or oom end an outage
+	SelfCrashOutage bool
 	// LostAlertPerHour is the provider_failed ends on one provider before /monitor alerts
 	LostAlertPerHour int
 	// CorrelatedMax is how many ends of one provider inside CorrelatedWindow count as one incident
@@ -44,6 +50,9 @@ type abuseFile struct {
 	KoyebExitWords     []string `toml:"koyeb_exit_words"`
 	LiumDisputeBlock   string   `toml:"lium_dispute_block"`
 	HFPlatformWords    []string `toml:"hf_platform_words"`
+	SelfDegraded       string   `toml:"self_degraded"`
+	SelfAbuse          string   `toml:"self_abuse"`
+	SelfCrashOutage    bool     `toml:"self_crash_outage"`
 	LostAlertPerHour   int64    `toml:"lost_alert_per_hour"`
 	CorrelatedMax      int64    `toml:"correlated_max"`
 	CorrelatedWindow   string   `toml:"correlated_window"`
@@ -59,7 +68,8 @@ func defaultAbuse() abuseFile {
 			"platform", "host", "maintenance", "capacity", "node", "evict",
 		},
 		KoyebExitWords:   []string{"exit", "exited", "code", "oom", "killed", "crash"},
-		LiumDisputeBlock: "provider_failed",
+		LiumDisputeBlock: "provider_failed", SelfDegraded: "provider_failed",
+		SelfAbuse:        "control_lost",
 		LostAlertPerHour: 3, CorrelatedMax: 3, CorrelatedWindow: "10m", LateWindow: "24h",
 	}
 }
@@ -92,6 +102,8 @@ func (a Abuse) OrDefaults() Abuse {
 	if a.HFPlatformWords == nil {
 		a.HFPlatformWords = d.HFPlatformWords
 	}
+	a.SelfDegraded = cmp.Or(a.SelfDegraded, d.SelfDegraded)
+	a.SelfAbuse = cmp.Or(a.SelfAbuse, d.SelfAbuse)
 	a.LostAlertPerHour = cmp.Or(a.LostAlertPerHour, d.LostAlertPerHour)
 	a.CorrelatedMax = cmp.Or(a.CorrelatedMax, d.CorrelatedMax)
 	a.CorrelatedWindow = cmp.Or(a.CorrelatedWindow, d.CorrelatedWindow)
@@ -101,7 +113,7 @@ func (a Abuse) OrDefaults() Abuse {
 
 // read checks the abuse table against its bounds, d holding the defaults
 func (f abuseFile) read(d abuseFile) (Abuse, error) {
-	var a Abuse
+	a := Abuse{SelfCrashOutage: f.SelfCrashOutage}
 	for _, c := range []struct {
 		key, raw, def string
 		allowed       []string
@@ -113,6 +125,11 @@ func (f abuseFile) read(d abuseFile) (Abuse, error) {
 			[]string{"abuse", "control_lost", "provider_failed"}, &a.BoatDegraded},
 		{"lium_dispute_block", f.LiumDisputeBlock, d.LiumDisputeBlock,
 			[]string{"abuse", "control_lost", "provider_failed"}, &a.LiumDisputeBlock},
+		{"self_degraded", f.SelfDegraded, d.SelfDegraded,
+			[]string{"abuse", "control_lost", "provider_failed", "sandbox_exited"},
+			&a.SelfDegraded},
+		{"self_abuse", f.SelfAbuse, d.SelfAbuse, []string{"abuse", "control_lost"},
+			&a.SelfAbuse},
 	} {
 		v := cmp.Or(c.raw, c.def)
 		if !slices.Contains(c.allowed, v) {

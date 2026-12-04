@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"math"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/valkey-io/valkey-go"
@@ -25,6 +27,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/provider/koyeb"
 	"github.com/bugnet-sh/bugnet-router/internal/provider/lium"
 	"github.com/bugnet-sh/bugnet-router/internal/provider/local"
+	"github.com/bugnet-sh/bugnet-router/internal/provider/self"
 	"github.com/bugnet-sh/bugnet-router/internal/provider/traced"
 	"github.com/bugnet-sh/bugnet-router/internal/telemetry"
 )
@@ -116,6 +119,12 @@ func Build(cfg config.Config, vk valkey.Client, tel *telemetry.Telemetry, opts .
 			ps = append(ps, p)
 		case "hf":
 			p, err := buildHF(cfg, vk, o.packages)
+			if err != nil {
+				return nil, fmt.Errorf("providers: %w", err)
+			}
+			ps = append(ps, p)
+		case "self":
+			p, err := buildSelf(cfg, os.LookupEnv)
 			if err != nil {
 				return nil, fmt.Errorf("providers: %w", err)
 			}
@@ -363,4 +372,69 @@ func hfOptions(cfg config.Config, token string, seed []byte) hf.Options {
 		PollEvery: h.PollEvery, SBXServerSHA256: h.SBXServerSHA256,
 		SBXServerBaked: h.SBXServer == "baked",
 	}
+}
+
+// buildSelf builds the self adapter, its client key read from the credential the settings name
+func buildSelf(cfg config.Config, getenv func(string) (string, bool)) (*self.Provider, error) {
+	s, err := selfSettings(cfg, getenv)
+	if err != nil {
+		return nil, err
+	}
+	return self.New(s)
+}
+
+// selfSettings maps the [self] table, the markup and [images.self] to the adapter's settings
+func selfSettings(
+	cfg config.Config, getenv func(string) (string, bool),
+) (self.Settings, error) {
+	key, err := selfKeyFile(cfg.Self.KeyCredential, getenv)
+	if err != nil {
+		return self.Settings{}, err
+	}
+	c := cfg.Self
+	sizes := make([]provider.Size, 0, len(c.Sizes))
+	for _, z := range c.Sizes {
+		sizes = append(sizes, provider.Size{Name: z.Name, Resources: provider.Resources{
+			VCPU: z.VCPU, MemoryMiB: z.MemoryMiB, DiskGiB: z.DiskGiB,
+		}})
+	}
+	return self.Settings{
+		Addr: c.Addr, ServerName: c.ServerName, GateHost: c.GateHost, CAFile: c.CAFile,
+		CertFile: c.CertFile, KeyFile: key, ImageVersion: cfg.Images.Self.Version,
+		VCPUHourPriceMicros: c.VCPUHourPriceMicros, GiBHourPriceMicros: c.GiBHourPriceMicros,
+		MinOrderMicros: c.MinOrderMicros, MarkupBP: cfg.Pricing.Rule.MarkupBP,
+		MaxLifetime: c.MaxLifetime, ReadyTimeout: cfg.ReadyTimeouts["self"], Sizes: sizes,
+	}, nil
+}
+
+// selfKeyFile is the client key's path under $CREDENTIALS_DIRECTORY, refused unless it opens
+func selfKeyFile(name string, getenv func(string) (string, bool)) (string, error) {
+	const setting = "self.key_credential"
+	dir, _ := getenv("CREDENTIALS_DIRECTORY")
+	if dir == "" {
+		return "", fmt.Errorf("%s needs $CREDENTIALS_DIRECTORY, which is not set", setting)
+	}
+	path := filepath.Join(dir, name)
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("%s names a file under $CREDENTIALS_DIRECTORY that %s", setting,
+			problem(err))
+	}
+	defer func() { _ = f.Close() }()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s names a file under $CREDENTIALS_DIRECTORY that is not a "+
+			"regular file", setting)
+	}
+	return path, nil
+}
+
+// problem says why a file could not be opened, quoting no path or content
+func problem(err error) string {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "is missing"
+	case errors.Is(err, fs.ErrPermission):
+		return "the router may not read"
+	}
+	return "cannot be read"
 }

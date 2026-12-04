@@ -248,6 +248,46 @@ type StartCoster interface {
 	StartCostMicros(size Size) (int64, bool)
 }
 
+// Admitter is a provider that knows whether a start of size fits now and may live for life
+type Admitter interface {
+	Admits(size Size, life time.Duration) bool
+}
+
+// MinPricer is a provider whose every start, window and extension costs at least a floor
+type MinPricer interface {
+	MinPriceMicros() int64
+}
+
+// HostReport is one reading of the server a provider runs on, as its daemon reported it
+type HostReport struct {
+	// At is when the router took the reading, on the router's clock
+	At time.Time
+	// Problems are the daemon's lines for the router's monitor
+	Problems     []string
+	Cordoned     bool
+	CordonReason string
+	// DrainBy is the time no sandbox may live past, zero for none
+	DrainBy time.Time
+	// Skew is how far the server's clock stood from the router's, either way
+	Skew time.Duration
+	// Slack is how far off Skew may be, half the round trip of the reading
+	Slack time.Duration
+	// MaxSkew is the most Skew plus Slack the provider starts sandboxes under
+	MaxSkew time.Duration
+}
+
+// HostReporter is a provider that reads its own server's health
+type HostReporter interface {
+	// HostReport is the newest reading, false while the last read did not reach the server
+	HostReport() (HostReport, bool)
+}
+
+// GateCertPusher is a provider whose gate relay takes its TLS certificate from the router
+type GateCertPusher interface {
+	// PushGateCertificate hands the relay a certificate chain and its private key, both in PEM
+	PushGateCertificate(ctx context.Context, certPEM, keyPEM []byte) error
+}
+
 // NodePricer is a provider whose nodes each cost a price of their own under a cap per size, so
 // HourlyCostMicros is a live quote and a create rents no node above the order's cap
 type NodePricer interface {

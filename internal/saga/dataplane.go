@@ -81,7 +81,7 @@ type profile struct {
 	noGate bool
 }
 
-// profiles holds DP 6.3's deny list, CP 6.9's table and the GPU providers, others are local
+// profiles holds DP 6.3's deny list, CP 6.9's table, the GPU providers and self, others are local
 var profiles = map[string]profile{
 	"e2b":   {denyPorts: []int{49983}, ca: true, rangesOutside: true},
 	"boxd":  {ca: true},
@@ -89,6 +89,8 @@ var profiles = map[string]profile{
 	"boat":  {denyPorts: boatPorts(), ca: true},
 	"lium":  {ca: true, noGate: true},
 	"hf":    {denyPorts: []int{49983}, ca: true},
+	// self's agent listens on vsock, and the VM blocks the IPv4 ranges behind the host's rules
+	"self": {ca: true},
 }
 
 // boatPorts are Boat's sshd, VNC, agent and streaming ports

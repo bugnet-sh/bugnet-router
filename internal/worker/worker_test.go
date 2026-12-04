@@ -226,6 +226,8 @@ type options struct {
 	tel *telemetry.Telemetry
 	// imageAccept is the saga's images.accept, any image when nil
 	imageAccept []string
+	// selfCertDir and heartbeatURL set Deps.SelfCertDir and Deps.SelfHeartbeatURL
+	selfCertDir, heartbeatURL string
 }
 
 type env struct {
@@ -331,6 +333,7 @@ func newEnv(t *testing.T, o options) *env {
 		Egress: o.egress, DefaultWorkers: o.defaultWorkers, Stats: o.stats,
 		Sessions: o.sessions, LimitsPoll: o.limitsPoll, MaxConcurrent: o.maxConcurrent,
 		Abuse: o.abuse, Reconcile: o.reconcile,
+		SelfCertDir: o.selfCertDir, SelfHeartbeatURL: o.heartbeatURL,
 	}
 	if o.pools != nil {
 		wd.Pools = *o.pools

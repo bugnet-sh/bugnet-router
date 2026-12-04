@@ -95,6 +95,7 @@ func (f file) hardening(c *Config) error {
 		{"boat", f.Boat.HardenRequired, false, f.Boat.HardenAllow},
 		{"lium", f.Lium.HardenRequired, f.Lium.HardenNoGateway, f.Lium.HardenAllow},
 		{"hf", f.HF.HardenRequired, false, f.HF.HardenAllow},
+		{"self", f.Self.HardenRequired, f.Self.HardenNoGateway, f.Self.HardenAllow},
 	} {
 		allow, err := prefixes(r.name+".harden_allow", r.allow)
 		if err != nil {

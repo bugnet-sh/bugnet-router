@@ -58,7 +58,7 @@ func TestExampleTomlHoldsEstimatorDefaults(t *testing.T) {
 	slices.Sort(keys)
 	slices.Sort(images)
 	eq(t, written, keys)
-	eq(t, images, []string{"boat", "boxd", "e2b", "hf", "koyeb", "lium"})
+	eq(t, images, []string{"boat", "boxd", "e2b", "hf", "koyeb", "lium", "self"})
 }
 
 func TestEstimatorSettings(t *testing.T) {

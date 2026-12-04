@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bugnet-sh/bugnet-router/internal/pricing"
+	"github.com/bugnet-sh/bugnet-router/internal/spend"
 	"github.com/bugnet-sh/bugnet-router/internal/store"
 )
 
@@ -41,7 +42,7 @@ func checkSpend(ctx context.Context, log *slog.Logger, st *store.Store, c spendC
 	h := spendHealth{fraction: c.costAlertFraction}
 	now := time.Now()
 	var err error
-	h.under, h.loss, err = st.MarginCounts(ctx, now.Add(-spendWindow), c.rule)
+	h.under, h.loss, err = st.MarginCounts(ctx, now.Add(-spendWindow), c.rule, spend.NotionalCost)
 	if err != nil {
 		log.Warn("monitor cannot read the margins", "err", err)
 	}
