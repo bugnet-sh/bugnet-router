@@ -60,7 +60,7 @@ const (
 	actionHeld     = "held"
 )
 
-var signalSources = []string{"hook", "sweep", "poll", "account_check", sourceOperator}
+var signalSources = []string{"hook", "sweep", "poll", "account_check", "deadline", sourceOperator}
 
 // End is why the router ends a live placement other than by stop or deadline
 type End struct {
@@ -79,6 +79,12 @@ type End struct {
 	// the guard's lock is released with it and never waits on the destroy. A held end other than
 	// an abuse flag ends as provider_failed and keeps its reason as held_class in the evidence.
 	Guard func(ctx context.Context, tx pgx.Tx) (bool, error)
+	// Outage marks a provider_failed end as Bugnet's own server failing (decision 12.14 a)
+	Outage bool
+	// FullRefund asks an outage to refund every order of the placement in full, used or not
+	FullRefund bool
+	// DiedAt is when an outage's sandbox died by its provider's reading, zero when unknown
+	DiedAt time.Time
 	// blocked collects the payers an abuse end blocked
 	blocked []string
 }
@@ -282,8 +288,7 @@ func (s *Saga) markEnd(ctx context.Context, id uuid.UUID, ep *End) (bool, bool, 
 		switch cur.State {
 		case store.PlacementReady:
 		case store.PlacementTerminating:
-			// Abuse replaces a stop in flight, so its wallet action still happens
-			if e.Reason != ReasonAbuse || cur.TerminationReason == ReasonAbuse {
+			if !Replaces(e, cur) {
 				taken = e.Reason != ReasonAbuse && cur.TerminationReason != e.Reason
 				return nil
 			}
@@ -313,10 +318,15 @@ func (s *Saga) markEnd(ctx context.Context, id uuid.UUID, ep *End) (bool, bool, 
 				return err
 			}
 		}
-		err = ts.MarkPlacementEnding(ctx, id, store.Ending{
+		ending := store.Ending{
 			Reason: e.Reason, Refundable: refundable, Evidence: evidence, Actor: e.Actor,
 			At: s.now(),
-		})
+		}
+		if e.Reason == ReasonProviderFailed && e.Outage {
+			ending.DiedAt = e.DiedAt
+			ending.FullRefund = refundable && e.FullRefund
+		}
+		err = ts.MarkPlacementEnding(ctx, id, ending)
 		if err != nil {
 			return err
 		}
@@ -332,6 +342,18 @@ func (s *Saga) markEnd(ctx context.Context, id uuid.UUID, ep *End) (bool, bool, 
 		*ep = decided
 	}
 	return moved, ended, taken, err
+}
+
+// Replaces reports whether e takes over the end in flight on cur (decision 12.14 a)
+func Replaces(e End, cur store.Placement) bool {
+	// Abuse replaces any other end, so its wallet action still happens
+	if e.Reason == ReasonAbuse {
+		return cur.TerminationReason != ReasonAbuse
+	}
+	// An outage whose sandbox died before the deadline replaces the deadline's end
+	return e.Reason == ReasonProviderFailed && e.Outage && !e.DiedAt.IsZero() &&
+		cur.TerminationReason == ReasonDeadline && cur.Deadline != nil &&
+		e.DiedAt.Before(*cur.Deadline)
 }
 
 // endActions decides the end's refund and runs the wallet actions of its reason (CP 6.4),
@@ -368,6 +390,9 @@ func (s *Saga) endActions(
 		n, err := s.strike(ctx, tx, p, payers, *e)
 		return false, cond(n > 0, actionStruck, actionEnded), err
 	}
+	if e.Outage {
+		return s.ownOutage(p, e)
+	}
 	// With no whole second left there is nothing to refund, so no daily refund is used up
 	if p.Deadline == nil || p.Deadline.Sub(s.now()) < time.Second {
 		return false, actionEnded, nil
@@ -400,6 +425,25 @@ func (s *Saga) endActions(
 	}
 	struck, err := s.strike(ctx, tx, p, payers, *e)
 	return false, cond(struck > 0, actionStruck, actionEnded), err
+}
+
+// ownOutage decides an end Bugnet's own server caused, outside the daily cap and with no strike
+func (s *Saga) ownOutage(p store.Placement, e *End) (bool, string, error) {
+	died := s.now()
+	if !e.DiedAt.IsZero() {
+		died = e.DiedAt
+	}
+	// No whole second left at the death refunds nothing, unless every order goes back in full
+	if !e.FullRefund && (p.Deadline == nil || p.Deadline.Sub(died) < time.Second) {
+		return false, actionEnded, nil
+	}
+	// The daily refund count leaves out evidence marked correlated
+	ev, err := correlated(e.Evidence)
+	if err != nil {
+		return false, "", err
+	}
+	e.Evidence = ev
+	return true, actionEnded, nil
 }
 
 // outage reports whether this provider_failed end is one more than abuse.correlated_max of the
@@ -639,8 +683,7 @@ type Refund struct {
 	RefundMicros int64  `json:"refund_micros"`
 }
 
-// refunds prices unused seconds from the newest order back to the start, each order's seconds
-// at its own price per second, (amount_micros + fee_micros) / seconds_bought rounded down (CP 3.3)
+// refunds prices unused seconds newest order first, (amount + fee) x take / seconds_bought each
 func refunds(newestFirst []store.Order, unused int64) []Refund {
 	out := []Refund{}
 	for _, o := range newestFirst {
@@ -649,9 +692,18 @@ func refunds(newestFirst []store.Order, unused int64) []Refund {
 			break
 		}
 		take := min(unused, o.SecondsBought)
-		price := (o.AmountMicros + o.FeeMicros) / o.SecondsBought
-		out = append(out, Refund{OrderID: o.ID, RefundMicros: price * take})
+		paid := o.AmountMicros + o.FeeMicros
+		out = append(out, Refund{OrderID: o.ID, RefundMicros: paid * take / o.SecondsBought})
 		unused -= take
+	}
+	return out
+}
+
+// fullRefunds gives every order back in full, its fee share included, newest first
+func fullRefunds(newestFirst []store.Order) []Refund {
+	out := []Refund{}
+	for _, o := range newestFirst {
+		out = append(out, Refund{OrderID: o.ID, RefundMicros: o.AmountMicros + o.FeeMicros})
 	}
 	return out
 }
@@ -667,12 +719,23 @@ func (s *Saga) terminatedEvent(
 	// Counted from when the end began, so a slow or failing destroy never shrinks the refund
 	if began := cmp.Or(p.TerminatingAt, p.TerminatedAt); p.Refundable && p.Deadline != nil &&
 		began != nil {
-		unused = max(int64(p.Deadline.Sub(*began)/time.Second), 0)
+		from := *began
+		// An outage counts from its sandbox's death, never before the paid time began
+		if p.DiedAt != nil {
+			from = *p.DiedAt
+			if p.ReadyAt != nil && p.ReadyAt.After(from) {
+				from = *p.ReadyAt
+			}
+		}
+		unused = max(int64(p.Deadline.Sub(from)/time.Second), 0)
 		orders, err := ts.OrdersNewestFirst(ctx, p.ID)
 		if err != nil {
 			return Event{}, err
 		}
 		ev.Refunds = refunds(orders, unused)
+		if p.FullRefund {
+			ev.Refunds = fullRefunds(orders)
+		}
 	}
 	ev.UnusedSeconds = &unused
 	ev.CostMicros, ev.EdgeBytes, ev.EgressBytes = &p.CostMicros, &p.EdgeBytes, &p.EgressBytes

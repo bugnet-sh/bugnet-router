@@ -72,6 +72,8 @@ func TestClassifySelf(t *testing.T) {
 		{"lifetime before the deadline", gone("lifetime"), ready(), def, outage},
 		{"lifetime seen late, ended before the deadline",
 			goneSince("lifetime", now.Add(-2*time.Minute)), late, def, outage},
+		{"lifetime early by a fast server clock", goneSince("lifetime", now.Add(6*time.Minute)),
+			ready(), def, outage},
 		{"lifetime with no deadline", gone("lifetime"), Live{State: store.PlacementReady},
 			def, exited},
 

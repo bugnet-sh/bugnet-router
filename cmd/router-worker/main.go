@@ -34,6 +34,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/provider"
 	"github.com/bugnet-sh/bugnet-router/internal/provider/boat"
 	"github.com/bugnet-sh/bugnet-router/internal/providers"
+	"github.com/bugnet-sh/bugnet-router/internal/reconcile"
 	"github.com/bugnet-sh/bugnet-router/internal/saga"
 	"github.com/bugnet-sh/bugnet-router/internal/secrets"
 	"github.com/bugnet-sh/bugnet-router/internal/sessions"
@@ -191,7 +192,7 @@ func serve(
 		warm = warmth
 	}
 	shared := sharedhealth.NewShared(st, tracker, log)
-	w, err := worker.New(pool, saga.Deps{
+	sd, err := withDeadlineCheck(saga.Deps{
 		Telemetry:     tel,
 		Store:         st,
 		Engine:        placement.New(reg, shared, warm).WithGPUOrder(cfg.GPUOrder),
@@ -235,7 +236,11 @@ func serve(
 		}),
 		ReadyTimeouts:    cfg.ReadyTimeouts,
 		GPUPlacingBudget: cfg.GPUPlacingBudget,
-	}, worker.Deps{
+	}, cfg)
+	if err != nil {
+		return err
+	}
+	w, err := worker.New(pool, sd, worker.Deps{
 		EventsURL: cfg.EventsURL, SigningKey: cfg.EventSigningKey,
 		DataplaneWorkers: cfg.DataplaneWorkers, DefaultWorkers: cfg.DefaultWorkers,
 		Egress: worker.Egress{
@@ -392,4 +397,10 @@ func canariesOf(cfg config.Config, reg *provider.Registry, w *worker.Worker) can
 		}
 	}
 	return c
+}
+
+// withDeadlineCheck gives the saga the deadline check, refusing deps that still lack one for self
+func withDeadlineCheck(d saga.Deps, cfg config.Config) (saga.Deps, error) {
+	d.DeadlineCheck = reconcile.DeadlineCheckFor(d.Registry, cfg.Abuse)
+	return d, saga.RequireDeadlineCheck(d, cfg.Providers)
 }

@@ -18,7 +18,6 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/provider"
 	"github.com/bugnet-sh/bugnet-router/internal/saga"
 	"github.com/bugnet-sh/bugnet-router/internal/store"
-	"github.com/bugnet-sh/bugnet-router/internal/wallets"
 )
 
 const (
@@ -133,12 +132,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, p store.Placement, o *Observ
 	if v.Class == ClassNone {
 		return nil
 	}
-	// A stop in flight yields only to abuse, and an ended placement takes only an abuse flag
-	if v.Class != ClassAbuse && p.State != store.PlacementReady {
+	e := endOf(p, o, v, now)
+	// An end in flight yields to abuse, a deadline's to an earlier outage, an ended one to abuse
+	replaces := p.State == store.PlacementTerminating && saga.Replaces(e, p)
+	if v.Class != ClassAbuse && p.State != store.PlacementReady && !replaces {
 		return r.keepAlert(ctx, p, o, v)
 	}
 	r.alert(p, v)
-	return r.act(ctx, p, o, v)
+	return r.act(ctx, p, e, v)
 }
 
 // alert logs a verdict's alert, nothing for a verdict without one
@@ -170,7 +171,7 @@ func (r *Reconciler) keepAlert(
 		kept = true
 		return ts.InsertSignal(ctx, store.Signal{
 			Class: string(v.Class), Provider: p.Provider, PlacementID: p.ID, Source: o.Source,
-			Observed: r.evidence(p, o, v), Action: store.SignalAlerted, CreatedAt: r.now(),
+			Observed: evidence(p, o, v), Action: store.SignalAlerted, CreatedAt: r.now(),
 		})
 	})
 	if err != nil || !kept {
@@ -193,16 +194,10 @@ func (r *Reconciler) recheck(ctx context.Context, p store.Placement, after time.
 	return nil
 }
 
-// act ends the placement for the verdict, the end holding its wallet actions when the guard says
-// one provider incident is behind it
-func (r *Reconciler) act(
-	ctx context.Context, p store.Placement, o *Observation, v Verdict,
-) error {
+// act ends the placement with e for the verdict, the end holding its wallet actions when the guard
+// says one provider incident is behind it
+func (r *Reconciler) act(ctx context.Context, p store.Placement, e saga.End, v Verdict) error {
 	ended := p.State == store.PlacementTerminated || p.State == store.PlacementFailed
-	e := saga.End{
-		Reason: string(v.Class), Actor: wallets.ActorRouter,
-		Evidence: r.evidence(p, o, v),
-	}
 	end := func(e saga.End) error {
 		var err error
 		if ended {
@@ -230,7 +225,7 @@ func guards(c Class) bool {
 }
 
 // evidence is the signal as JSON, the provider's words cut and never a secret
-func (r *Reconciler) evidence(p store.Placement, o *Observation, v Verdict) []byte {
+func evidence(p store.Placement, o *Observation, v Verdict) []byte {
 	reason := o.Status.Reason
 	if len(reason) > maxReason {
 		reason = reason[:maxReason]

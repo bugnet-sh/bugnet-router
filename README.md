@@ -1134,7 +1134,7 @@ abuse on one that already ended. Reconciliation and the operator's end calls use
 | --- | --- | --- | --- |
 | `abuse` | `ABUSE` | No | Blocks every payer, start and extension, for `abuse_block_for` |
 | `control_lost` | `CONTROL_LOST` | No | One strike on every payer |
-| `provider_failed` | `PROVIDER_FAILED` | Under the daily cap | A strike on every payer past the cap |
+| `provider_failed` | `PROVIDER_FAILED` | Under the daily cap, an outage outside it | A strike on every payer past the cap, none for an outage |
 | `sandbox_exited` | `SANDBOX_EXITED` | No | None |
 | `wallet_blocked` | `ABUSE` | `refund_stopped_live` | None |
 | `operator` | `OPERATOR` | The operator's choice | None |
@@ -1142,12 +1142,33 @@ abuse on one that already ended. Reconciliation and the operator's end calls use
 An end takes the wallet lock of every payer of the placement, then the placement's row, the order
 `ExtendPlacement` takes them in. A payer that extends the placement before the row is locked
 starts the end again, so its block is never missed. A terminating placement keeps its reason,
-except that `abuse` replaces a stop in flight. A held end (the correlation guard) takes no wallet
+except that `abuse` replaces a stop in flight and an outage whose sandbox died before the
+deadline replaces a `deadline` end in flight. A held end (the correlation guard) takes no wallet
 action, records `correlated: true` in its evidence and never counts against the daily cap.
 Every end for `abuse`, `control_lost`, `provider_failed` or `sandbox_exited` writes one
-`provider_signals` row, its `source` taken from the evidence's `source` field and its
-`held_class` from `held_class`. With `stop_live_on_abuse`, each payer an abuse end blocks gets a
-`wallet_stop_live` job in the same transaction.
+`provider_signals` row, its `source` taken from the evidence's `source` field (`hook`, `sweep`,
+`poll`, `account_check`, `deadline` or `operator`) and its `held_class` from `held_class`. With
+`stop_live_on_abuse`, each payer an abuse end blocks gets a `wallet_stop_live` job in the same
+transaction.
+
+An outage is a `provider_failed` end with `End.Outage` set, which only the `self` rows of
+Reconciliation set: Bugnet's own server failed, by its daemon's own evidence (decision 12.14 a).
+It refunds outside the daily cap, strikes no one and records `correlated: true`, so
+`failed_refunds_per_day` never counts it. `End.DiedAt`, the daemon's `ended_at` and never later
+than the router's reading, goes to `placements.died_at`, and the unused time counts from the later
+of `ready_at` and `died_at`, not from when the router noticed. An outage refunds while a whole
+second was left at `died_at`, or at the reading when the daemon gave no time, so one noticed after
+the deadline still refunds. `End.FullRefund` (the `memory_reclaim` and `host_oom` rows) sets
+`placements.full_refund`, and every order of the placement goes back in full, used or not,
+whatever time was left.
+
+`Saga.Terminate` asks `saga.Deps.DeadlineCheck` once before it ends a placement for its deadline,
+when the placement is due or already ending for `deadline`. Both mains set it to
+`reconcile.DeadlineCheckFor`, which reads a `self` VM once through `Inspect` (10 s) and answers an
+outage only when the VM died before the deadline. The placement then ends as that outage, with
+`source` `deadline`. Any other provider, reading or a failed read ends it as `deadline`, which
+pays nothing. `router-api` and `router-worker` refuse to start with `self` in `providers` and no
+check (`saga.RequireDeadlineCheck`).
 
 `FlagEnded` takes `abuse` only and a terminated or failed placement. It changes neither the
 reason nor the money, blocks every payer not already blocked for abuse, writes a `note` event for
@@ -1988,16 +2009,19 @@ exact body) and deduplicated by `X-Bugnet-Event-Id`. The payload carries:
 | `billed_seconds` | Seconds from ready to terminated |
 | `refundable` | Whether the order should be refunded |
 | `reason` | A stable code such as `stop`, `deadline`, `abuse`, `provider_failed`, `no_candidate`, `price_changed`, `window_invalid`, `exceeds_lifetime`, `wallet_busy`, `wallet_rate_limited`, `provider_capacity`, `boot_failed` or `placing_stalled` |
-| `unused_seconds` | On `placement.terminated` only, `max(0, deadline - terminated_at)` in whole seconds when refundable, else 0 |
+| `unused_seconds` | On `placement.terminated` only, `max(0, deadline - from)` in whole seconds when refundable, else 0, `from` being when the end began, or for an outage the later of `ready_at` and `died_at` |
 | `refunds` | On `placement.terminated` only, `[{order_id, refund_micros}]` when refundable, else `[]` |
 
 `refunds` takes the unused seconds from the newest order back to the start order. Each order
-refunds its share at its own price a second, `(amount_micros + fee_micros) / seconds_bought`
-rounded down to whole micros. `amount_micros` leaves out a start order's x402 allowance and fee,
-and adding `fee_micros` back refunds a pro-rata share of the fee (founder decision F9).
-An order from before `orders.seconds_bought` was kept stops the list there. A start order's
-`seconds_bought` is its paid window, W x 60 for a window of W minutes, so its price a second is
-`(amount_micros + fee_micros) / (W x 60)`. A stop refunds nothing, whatever the window.
+refunds `(amount_micros + fee_micros) x take / seconds_bought` for the `take` seconds it covers,
+rounded down once to whole micros, so it never refunds more than the order paid (spec 6.7: half
+of a 534-micro 10-minute order is 267, where a price a second rounded first gave 0).
+`amount_micros` leaves out a start order's x402 allowance and fee, and adding `fee_micros` back
+refunds a pro-rata share of the fee (founder decision F9). An order from before
+`orders.seconds_bought` was kept stops the list there. A start order's `seconds_bought` is its paid
+window, W x 60 for a window of W minutes. A stop refunds nothing, whatever the window. A full
+refund (`placements.full_refund`) lists every order at `amount_micros + fee_micros`, whatever
+`unused_seconds` says.
 
 With `wallets.emit_events`, `wallet.blocked` carries `{payer, until, reason, placement_id}`, with
 `until` and `placement_id` null when there is none, and `wallet.unblocked` carries `{payer}`.
@@ -2491,10 +2515,11 @@ window failed. A held end becomes a refundable `provider_failed` with `correlate
 evidence, and its wallet actions are recorded in `provider_signals` as `held`. `Reconcile` inspects
 a placement's sandbox, classifies the reading and ends the placement through `Saga.End`, or flags
 an ended one through `Saga.FlagEnded`. Only an `abuse` verdict acts on a placement that is
-terminating or ended. Another verdict there that carries an alert logs it and writes its evidence
-to `provider_signals` with action `alerted`, so `/monitor` counts it. A placement already holding a
-signal with that alert gets neither again, so a repeated reading is one alert. The correlation guard
-and the outage count leave an `alerted` signal out, since it ended nothing.
+terminating or ended, and a `self` outage on one ending for its deadline. Another verdict there
+that carries an alert logs it and writes its evidence to `provider_signals` with action `alerted`,
+so `/monitor` counts it. A placement already holding a signal with that alert gets neither again,
+so a repeated reading is one alert. The correlation guard and the outage count leave an `alerted`
+signal out, since it ended nothing.
 
 - A degraded sandbox sets `placements.degraded_since`. Past `degraded_grace` the setting's class
   applies, and before it a scheduled `reconcile` job looks again. A healthy reading clears it.
@@ -2528,7 +2553,9 @@ and the outage count leave an `alerted` signal out, since it ended nothing.
   `control_lost`), and a VM degraded past `degraded_grace` takes `abuse.self_degraded` (default
   `provider_failed`). A reason the router does not know is `provider_failed`. `Outage` marks
   Bugnet's own server as the cause and `FullRefund` asks for every order back. Only `self` rows set
-  them.
+  them, and `Reconcile` passes both, with the reading's `Since` as `DiedAt`, into `saga.End` (see
+  Ending a placement for a reason). An outage verdict also acts on a placement ending for its
+  deadline when the VM died before it.
 - A verdict with `CheckAccount` (a Lium stop, `insufficient_balance` or `dispute_block`, HF's four
   account cancel reasons), like any `abuse` verdict, inserts `account_check{provider}` at once,
   also when the placement is already terminating. The account checker then records the block.
@@ -2586,7 +2613,10 @@ metered at the cap. At termination `placements.cost_micros` sums `spend.AttemptC
 attempts, `edge_bytes` and `egress_bytes` come from the budget counters, and `placement.terminated`
 carries all three. A cost more than what the orders paid is a loss, which logs at error level, and
 a cost over the paid price less its markup that is not a loss is a warning. `/monitor` counts such placements of the
-last 24 hours, and the losses as a problem. `reconcile.cost_alert_fraction` is 0.03 in
+last 24 hours, and the losses as a problem. A provider whose cost is a notional rate with no bill
+(`spend.NotionalCost`, `self` alone) gets no warning and no count for its markup, since a
+placement metered from its create to its destroy runs a few seconds past what it paid. Its loss,
+a cost over what it paid, still logs and counts. `reconcile.cost_alert_fraction` is 0.03 in
 production.
 
 `cost_daily_tick` runs at `cost_daily_at` and queues `cost_daily{provider, day}` for the day before

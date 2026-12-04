@@ -251,6 +251,20 @@ type Deps struct {
 	GPUPlacingBudget time.Duration
 	// Telemetry makes the saga's spans, telemetry.Off when nil
 	Telemetry *telemetry.Telemetry
+	// DeadlineCheck reads a placement its deadline ends once, answering the outage it calls for
+	DeadlineCheck func(ctx context.Context, p store.Placement) (End, bool, error)
+}
+
+// ErrNoDeadlineCheck is RequireDeadlineCheck's refusal
+var ErrNoDeadlineCheck = errors.New("saga: self is in providers without a deadline check")
+
+// RequireDeadlineCheck refuses deps without a deadline check while self is in providers
+func RequireDeadlineCheck(d Deps, providers []string) error {
+	// Without it a self VM lost before its deadline ends as the deadline and refunds nothing
+	if d.DeadlineCheck == nil && slices.Contains(providers, "self") {
+		return ErrNoDeadlineCheck
+	}
+	return nil
 }
 
 // Saga runs placements from order to teardown
@@ -1903,11 +1917,43 @@ func (s *Saga) Terminate(ctx context.Context, placementID uuid.UUID, due time.Ti
 	}
 	ctx, span := s.orderSpan(ctx, p, "saga.terminate", attr.Reason(ReasonDeadline))
 	defer span.End()
+	if done, err := s.endAsOutage(ctx, p, due); done || err != nil {
+		return err
+	}
 	reason := func() string { return ReasonDeadline }
 	_, err = s.terminate(ctx, p, reason, func(ctx context.Context) (bool, error) {
 		return s.d.Store.MarkPlacementDue(ctx, p.ID, ReasonDeadline, due, s.now())
 	})
 	return err
+}
+
+// endAsOutage asks the deadline check once about a placement its deadline ends and ends it as the
+// outage the check reads, reporting whether it did
+func (s *Saga) endAsOutage(ctx context.Context, p store.Placement, due time.Time) (bool, error) {
+	if s.d.DeadlineCheck == nil || p.Deadline == nil {
+		return false, nil
+	}
+	ready := p.State == store.PlacementReady && !p.Deadline.After(due)
+	ending := p.State == store.PlacementTerminating && p.TerminationReason == ReasonDeadline
+	if !ready && !ending {
+		return false, nil
+	}
+	e, ok, err := s.d.DeadlineCheck(ctx, p)
+	if err != nil {
+		// An unclear reading pays nothing, so the deadline ends the placement
+		s.d.Log.Warn("deadline check failed", "placement", p.ID, "provider", p.Provider,
+			"err", err)
+		return false, nil
+	}
+	if !ok {
+		return false, nil
+	}
+	_, err = s.End(ctx, p.ID, e)
+	if errors.Is(err, ErrAlreadyEnded) {
+		// Another end holds the placement, which the deadline's own path finishes
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // endReasons maps a termination reason to the EndReason the edges get (CP 3.3)

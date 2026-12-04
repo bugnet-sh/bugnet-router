@@ -18,6 +18,10 @@ type Ending struct {
 	Evidence json.RawMessage
 	Actor    string
 	At       time.Time
+	// DiedAt is when an outage's sandbox died, null when zero
+	DiedAt time.Time
+	// FullRefund refunds every order of the placement in full
+	FullRefund bool
 }
 
 // MarkPlacementEnding moves a ready placement to terminating for e, or records e on a terminating
@@ -27,12 +31,18 @@ func (s *Store) MarkPlacementEnding(ctx context.Context, id uuid.UUID, e Ending)
 	if len(e.Evidence) > 0 {
 		evidence = e.Evidence
 	}
+	var died *time.Time
+	if !e.DiedAt.IsZero() {
+		at := utc(e.DiedAt)
+		died = &at
+	}
 	return s.transition(ctx, id, "mark ending", `
 		update placements set state = $2, termination_reason = $3, refundable = $4,
-			end_evidence = $5, end_actor = $6, terminating_at = coalesce(terminating_at, $7)
+			end_evidence = $5, end_actor = $6, terminating_at = coalesce(terminating_at, $7),
+			died_at = $9, full_refund = $10
 		where id = $1 and state in ($2, $8)`,
 		PlacementTerminating, e.Reason, e.Refundable, evidence, nullIfEmpty(e.Actor), utc(e.At),
-		PlacementReady)
+		PlacementReady, died, e.FullRefund)
 }
 
 // OrdersNewestFirst returns a placement's orders, its extensions newest first and its start last
