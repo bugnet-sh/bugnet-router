@@ -1,5 +1,5 @@
 // Command bugnet-host is the self host daemon, one binary run as one of its process kinds
-// The first argument names the kind, core, relay, helper, logs or waiter (spec 3.1)
+// The first argument names the kind, core, relay, helper, logs, waiter or preread (spec 3.1)
 package main
 
 import (

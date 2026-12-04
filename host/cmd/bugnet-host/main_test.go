@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/bugnet-sh/bugnet-router/host/internal/disk"
 )
 
 func TestRunDispatchesByKind(t *testing.T) {
@@ -33,5 +35,12 @@ func TestRunDispatchesByKind(t *testing.T) {
 func TestWaiterKind(t *testing.T) {
 	if kinds["waiter"] == nil {
 		t.Fatal("bugnet-host has no waiter kind")
+	}
+}
+
+func TestPreReadKind(t *testing.T) {
+	if kinds[disk.PreReadKind] == nil {
+		t.Fatalf("bugnet-host has no %s kind, so the cache cgroup cannot pre-read a base",
+			disk.PreReadKind)
 	}
 }
