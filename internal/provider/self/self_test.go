@@ -994,7 +994,7 @@ func TestHostReport(t *testing.T) {
 	read(t, p)
 	want := provider.HostReport{
 		At: c.now(), Problems: []string{"relay certificate expires in 12 days"}, Cordoned: true,
-		CordonReason: "window", DrainBy: drain,
+		CordonReason: "window", DrainBy: drain, MaxSkew: 2 * time.Second,
 	}
 	got, ok := p.HostReport()
 	if !ok || !reflect.DeepEqual(got, want) {

@@ -461,7 +461,7 @@ var secretNames = slices.Concat([]string{
 	"BUGNET_HOOK_PATH_SECRET", "E2B_WEBHOOK_SECRET", "E2B_WEBHOOK_SECRET_PREVIOUS",
 	"BOAT_WEBHOOK_SECRET", "BOAT_WEBHOOK_SECRET_PREVIOUS", dataPlaneKeysEnv,
 	"LIUM_API_KEY", "LIUM_SSH_SEED", "LIUM_WEBHOOK_SECRET", "LIUM_WEBHOOK_SECRET_PREVIOUS",
-	"LIUM_BUDGET_TEST_KEY", "HF_JOBS_TOKEN", "HF_SANDBOX_SEED",
+	"LIUM_BUDGET_TEST_KEY", "HF_JOBS_TOKEN", "HF_SANDBOX_SEED", selfHeartbeatEnv,
 }, callerTokens)
 
 // describe names the line and key go-toml puts a decode error at, quoting no go-toml text or value

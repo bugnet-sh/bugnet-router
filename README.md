@@ -480,6 +480,7 @@ does not know.
 | `BOXD_API_KEY`, `E2B_API_KEY`, `KOYEB_API_TOKEN`, `BOAT_API_KEY`, `LIUM_API_KEY`, `HF_JOBS_TOKEN` | the binaries for each provider in `providers`, and the live tests |
 | `LIUM_SSH_SEED`, `HF_SANDBOX_SEED` | `router-api` and `router-worker`, each required while `providers` lists its provider, base64 of 32 bytes that derives each Lium pod's SSH key or each HF sandbox's token |
 | `LIUM_BUDGET_TEST_KEY` | the LIUM17 live test alone, a Lium key with a $1 daily budget |
+| `SELF_HEARTBEAT_URL` | `router-worker`, the outside heartbeat check it sends a GET after a good reading of the self daemon (decision 12.12 a), an https URL or empty for none, never logged |
 | `BUGNET_ORDER_PRIVATE_KEY` | `bugnet-dev` only, base64 Ed25519 seed it signs order tokens with |
 | `BUGNET_EDGE_TOKEN`, `BUGNET_SECRETS_TOKEN`, `BUGNET_SSH_TOKEN`, `BUGNET_EGRESS_TOKEN` | `router-api` and `router-worker`, one bearer token per edge process, each empty or 32 characters or more |
 | `BUGNET_EGRESS_FETCH_TOKEN` | `router-api` and `router-worker`, the `bnf_` token the router's private fetch opens egress tunnels with, empty or 32 characters or more |
@@ -2238,6 +2239,7 @@ One connection carries every call, with a ping after 30 s idle.
 | `max_concurrent`, `creates_per_second`, `ops_per_second` | 512, 2, 20 | The count cap, the create bucket and the user operation bucket; the daemon's memory admission is the real gate |
 | `ready_timeout` | `60s` | As every provider's |
 | `harden_required`, `harden_no_gateway`, `harden_allow` | true, true, none | The VM's gateway is the host, so harden blocks it too |
+| `cert_dir` | `/var/lib/bugnet-certs/self-h1` | The gate relay's pair `bugnet-certs` keeps, `fullchain.pem` and `key.pem`, which `router-worker` sends the daemon |
 
 `[images.self] version` is the image whose templates the daemon restores. It takes no `ref` or
 `refs`, since the daemon keeps its templates by version, and every create and every `Host`
@@ -2292,6 +2294,26 @@ daemon refuses before it writes the VM's record or after it tears the VM down.
 `Inspect` reads `creating` as starting, `running` (an idle VM the daemon paused too) as running,
 `degraded` as degraded, and `gone` as gone with the daemon's end reason and its `ended_at` as the
 time of the end. An unknown state is an error.
+
+`router-worker` runs two jobs for `self`. `self_cert_push` reads `fullchain.pem` and `key.pem`
+from `self.cert_dir` at start and every 24 hours and hands them to the relay with
+`PushGateCertificate` (spec 5.2). A missing file, or a pair that does not load together, is logged
+by path and tried again the next day; a push the daemon refuses is retried for about 80 minutes.
+On the VPS only the worker's unit reads that directory, through the `bugnet-certs` group, so
+`router-api` never can.
+
+`self_window` runs every minute on the adapter's newest `Host` reading. A reading is good when it
+reached the daemon in the last 30 s, the two clocks differ by at most 2 s, and the daemon is not
+cordoned or is cordoned only for its patch window. After a good reading the worker sends a GET to
+`SELF_HEARTBEAT_URL`, at most once in 50 s, so the outside check pages once the daemon is down,
+cordoned for a problem or out of step with the router's clock. While the daemon is cordoned with
+reason `window` (spec 8.5), the job ends each ready `self` placement as an `operator` end that
+refunds its unused time, actor `router`, evidence source `self_window`, 8 at a time; what one run
+cannot end, the next ends.
+
+`/monitor` on `router-worker` shows each of the daemon's problem lines as `self <line>`, `self
+clock skew <d>` while the skew passes 2 s, which is the router's line since the server's clock may
+be the right one, and `self host not reached for <n> s` once a minute passes with no reading.
 
 ### Limits and account standing
 

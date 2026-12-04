@@ -159,5 +159,6 @@ func (p *Provider) HostReport() (provider.HostReport, bool) {
 	return provider.HostReport{
 		At: p.last.at, Problems: slices.Clone(h.GetProblems()), Cordoned: h.GetCordoned(),
 		CordonReason: h.GetCordonReason(), DrainBy: timeOf(h.GetDrainBy()), Skew: p.last.skew,
+		MaxSkew: p.s.MaxSkew,
 	}, p.reached
 }

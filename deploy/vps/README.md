@@ -90,7 +90,9 @@ deploy so they are issued before `bugnet-certs` checks them.
 `bugnet-certs` also keeps the pair of `h1.hosts.bugnet.sh`, a `remote` name in `names.toml` that
 the self daemon's relay answers on the server, never this VPS. DNS-01 needs no A record for it.
 `deploy.sh` makes its directory `/var/lib/bugnet-certs/self-h1` (`REMOTE_CERT_DIRS`), setgid
-`bugnet-certs`. The pair is for the server (spec 5.2), never served here.
+`bugnet-certs`. The pair is for the server (spec 5.2), never served here: `router-worker`, whose
+unit alone adds the `bugnet-certs` group, reads it from `[self] cert_dir` and sends it to the
+daemon at start and daily.
 
 ## 5. Keys made once (DP 15.5)
 

@@ -506,7 +506,7 @@ install_certs() {
 		chmod 2750 "$d"
 	done
 	for d in $(env_value "$here/maps/deploy.env" REMOTE_CERT_DIRS); do
-		# A pair another server answers with, setgid so each new pair takes the certs group
+		# A pair another server answers with, setgid for the certs group router-worker's unit adds
 		install -d -o bugnet-certs -g bugnet-certs -m 2750 "$d"
 		chown bugnet-certs:bugnet-certs "$d"
 		chmod 2750 "$d"

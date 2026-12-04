@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -116,6 +117,7 @@ func TestSelfTableLoads(t *testing.T) {
 		CertFile: "/etc/bugnet/self-client.pem", KeyCredential: "self_client_key",
 		VCPUHourPriceMicros: 900, GiBHourPriceMicros: 700, MinOrderMicros: 1000,
 		MaxLifetime: 24*time.Hour + 7*time.Minute, Sizes: wantSelfSizes,
+		CertDir: "/var/lib/bugnet-certs/self-h1",
 	})
 	eq(t, c.MaxConcurrent["self"], 512)
 	eq(t, c.CreatesPerSecond["self"], 2)
@@ -138,6 +140,7 @@ func TestSelfDefaults(t *testing.T) {
 	eq(t, c.Self, Self{
 		KeyCredential: "self_client_key", VCPUHourPriceMicros: 900, GiBHourPriceMicros: 700,
 		MinOrderMicros: 1000, MaxLifetime: 24*time.Hour + 7*time.Minute,
+		CertDir: "/var/lib/bugnet-certs/self-h1",
 	})
 	eq(t, c.MaxConcurrent["self"], 512)
 	eq(t, c.CreatesPerSecond["self"], 2)
@@ -145,7 +148,7 @@ func TestSelfDefaults(t *testing.T) {
 	eq(t, c.ReadyTimeouts["self"], time.Minute)
 	eq(t, slices.Contains(c.Providers, "self"), false)
 	empty, err := LoadFile(writeFile(t, "[self]\nkey_credential = \"\"\nmax_lifetime = \"\"\n"+
-		"ready_timeout = \"\"\n"))
+		"ready_timeout = \"\"\ncert_dir = \"\"\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +340,8 @@ func TestSelfRequiredWhileListed(t *testing.T) {
 		t.Errorf("no sizes gave %q, want %q", msg, want)
 	}
 	// Unlisted, the table may stay as empty as the defaults leave it
-	if _, err := LoadFile(writeFile(t, "providers = [\"e2b\"]\n[self]\naddr = \"\"\n")); err != nil {
+	unlisted := "providers = [\"e2b\"]\n[self]\naddr = \"\"\n"
+	if _, err := LoadFile(writeFile(t, unlisted)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -364,6 +368,56 @@ func TestSelfPathsResolve(t *testing.T) {
 		}
 	}
 	eq(t, strings.HasSuffix(c.Self.CAFile, "/self-ca.pem"), true)
+	c, err = LoadFile(writeFile(t, "[self]\ncert_dir = \"certs/self-h1\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(c.Self.CertDir) || !strings.HasSuffix(c.Self.CertDir, "/certs/self-h1") {
+		t.Errorf("cert_dir %s, want an absolute path", c.Self.CertDir)
+	}
+	c, err = LoadFile(writeFile(t, "[self]\ncert_dir = \"/srv/certs/h1\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, c.Self.CertDir, "/srv/certs/h1")
+}
+
+func TestSelfHeartbeatURL(t *testing.T) {
+	path := writeFile(t, serving(t))
+	c, err := Load(path, env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, c.SelfHeartbeatURL, "")
+	const ping = "https://hc-ping.example/7f0c1e2a-secret-uuid"
+	c, err = Load(path, env(map[string]string{"SELF_HEARTBEAT_URL": ping}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, c.SelfHeartbeatURL, ping)
+	for name, v := range map[string]string{
+		"plain http":   "http://hc-ping.example/7f0c1e2a-secret-uuid",
+		"no scheme":    "hc-ping.example/7f0c1e2a-secret-uuid",
+		"no host":      "https:///7f0c1e2a-secret-uuid",
+		"a user":       "https://u:7f0c1e2a-secret-uuid@hc-ping.example/x",
+		"a bad escape": "https://hc-ping.example/%zz-7f0c1e2a-secret-uuid",
+	} {
+		over := map[string]string{"SELF_HEARTBEAT_URL": v}
+		_, err := Load(path, env(over))
+		if err == nil || !strings.Contains(err.Error(), "SELF_HEARTBEAT_URL must be an https URL") {
+			t.Errorf("%s: %v, want an error naming SELF_HEARTBEAT_URL", name, err)
+			continue
+		}
+		if strings.Contains(err.Error(), "secret-uuid") {
+			t.Errorf("%s: the error quotes the address: %v", name, err)
+		}
+	}
+	// The address is a secret, so the file may not hold it
+	msg := problem(t, "[self]\nheartbeat_url = \""+ping+"\"\n")
+	want := "self.heartbeat_url is a secret, set SELF_HEARTBEAT_URL in the environment instead"
+	if !strings.Contains(msg, want) || strings.Contains(msg, "secret-uuid") {
+		t.Errorf("heartbeat_url in the file gave %q, want %q", msg, want)
+	}
 }
 
 func TestExampleTomlWritesEverySelfKey(t *testing.T) {

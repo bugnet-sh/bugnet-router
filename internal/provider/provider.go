@@ -270,6 +270,8 @@ type HostReport struct {
 	DrainBy time.Time
 	// Skew is how far the server's clock stood from the router's, either way
 	Skew time.Duration
+	// MaxSkew is the most Skew the provider starts sandboxes under
+	MaxSkew time.Duration
 }
 
 // HostReporter is a provider that reads its own server's health

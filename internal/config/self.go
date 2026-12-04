@@ -29,6 +29,8 @@ type Self struct {
 	MaxLifetime time.Duration
 	// Sizes are the sizes sold, each one template on the daemon, none until the file names them
 	Sizes []SelfSize
+	// CertDir holds the gate relay's pair bugnet-certs keeps, fullchain.pem and key.pem
+	CertDir string
 }
 
 // SelfSize is one size the server sells
@@ -58,6 +60,7 @@ type selfFile struct {
 	HardenNoGateway     bool       `toml:"harden_no_gateway"`
 	HardenAllow         []string   `toml:"harden_allow"`
 	Sizes               []SelfSize `toml:"sizes"`
+	CertDir             string     `toml:"cert_dir"`
 }
 
 // Bounds of the [self] numbers, which keep HourlyCostMicros inside 64 bits at any markup
@@ -71,12 +74,13 @@ const (
 // credentialName is a file name systemd's LoadCredential takes, no path and no leading dot
 var credentialName = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]{0,254}$`)
 
-// defaultSelf holds decision 12.1 b's prices and 12.5 c's lifetime, no daemon and no size
+// defaultSelf holds 12.1 b's prices, 12.5 c's lifetime and the pair's directory, no daemon or size
 func defaultSelf() selfFile {
 	return selfFile{
 		KeyCredential: "self_client_key", VCPUHourPriceMicros: 900, GiBHourPriceMicros: 700,
 		MinOrderMicros: 1000, MaxLifetime: "24h7m", MaxConcurrent: 512, CreatesPerSec: 2,
 		OpsPerSecond: 20, ReadyTimeout: "60s", HardenRequired: true, HardenNoGateway: true,
+		CertDir: "/var/lib/bugnet-certs/self-h1",
 	}
 }
 
@@ -86,7 +90,7 @@ func (f selfFile) read(d selfFile) (Self, error) {
 		Addr: f.Addr, ServerName: f.ServerName, GateHost: f.GateHost, CAFile: f.CAFile,
 		CertFile: f.CertFile, KeyCredential: cmp.Or(f.KeyCredential, d.KeyCredential),
 		VCPUHourPriceMicros: f.VCPUHourPriceMicros, GiBHourPriceMicros: f.GiBHourPriceMicros,
-		MinOrderMicros: f.MinOrderMicros,
+		MinOrderMicros: f.MinOrderMicros, CertDir: cmp.Or(f.CertDir, d.CertDir),
 	}
 	if s.Addr != "" && !isHostPort(s.Addr) {
 		return Self{}, errors.New("self.addr must be host:port with a port from 1 to 65535, " +

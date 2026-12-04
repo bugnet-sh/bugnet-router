@@ -7,7 +7,8 @@ Wants=network-online.target
 [Service]
 User=bugnet-router
 Group=bugnet-router
-SupplementaryGroups=valkey
+# bugnet-certs lets router-worker alone read the self relay's pair, /var/lib/bugnet-certs/self-h1
+SupplementaryGroups=valkey bugnet-certs
 ExecStart=/opt/bugnet/router/current/router-worker -config /etc/bugnet/router.toml
 EnvironmentFile=/etc/bugnet/router.env
 CapabilityBoundingSet=

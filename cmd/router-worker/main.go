@@ -252,9 +252,13 @@ func serve(
 		EstimatesKeep: cfg.Estimator.EstimatesKeep, SourceFactsKeep: cfg.Estimator.SourceFactsKeep,
 		ObservationsKeep: cfg.Estimator.ObservationsKeep,
 		Abuse:            cfg.Abuse, Reconcile: cfg.Reconcile, Pools: cfg.Pools,
+		SelfCertDir: cfg.Self.CertDir, SelfHeartbeatURL: cfg.SelfHeartbeatURL,
 	})
 	if err != nil {
 		return err
+	}
+	if _, ok := reg.Get("self"); ok && cfg.SelfHeartbeatURL == "" {
+		log.Warn("SELF_HEARTBEAT_URL is empty, so no outside check hears that self reads well")
 	}
 	checkPool(log, pool.Config().MaxConns, w.Workers())
 	// Start gets its own context because cancelling it would skip the soft stop
@@ -279,7 +283,8 @@ func serve(
 		poolLines(log, st, w.Pools()),
 		reserveLines(log, st, vk, cfg.ValkeyPrefix, cfg.Targets),
 		hedgeLines(log, st),
-		imageLines(log, st, reg, cfg.Images.Accept)))
+		imageLines(log, st, reg, cfg.Images.Accept),
+		hostLines(reg, time.Now(), time.Now)))
 	hs := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
 	failed := make(chan error, 1)
 	go func() { failed <- hs.Serve(ln) }()

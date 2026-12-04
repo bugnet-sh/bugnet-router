@@ -709,3 +709,51 @@ stat -c 'mode %a' "$certs_root/self-h1"
 		t.Errorf("the remote directory took the edge's group:\n%s", log)
 	}
 }
+
+// TestRouterWorkerReadsRemoteCerts checks router-worker alone reads the relay's pair (S33)
+func TestRouterWorkerReadsRemoteCerts(t *testing.T) {
+	groups := func(unit string) []string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join("systemd", unit))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for l := range strings.SplitSeq(string(b), "\n") {
+			if v, ok := strings.CutPrefix(l, "SupplementaryGroups="); ok {
+				out = append(out, strings.Fields(v)...)
+			}
+		}
+		return out
+	}
+	if g := groups("router-worker.service"); !slices.Contains(g, "bugnet-certs") ||
+		!slices.Contains(g, "valkey") {
+		t.Errorf("router-worker's groups are %v, want valkey and bugnet-certs", g)
+	}
+	if g := groups("router-api@.service"); slices.Contains(g, "bugnet-certs") {
+		t.Errorf("router-api's groups are %v, so it could read the relay's key", g)
+	}
+	b, err := os.ReadFile("deploy.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(b)
+	if regexp.MustCompile(`usermod[^\n]*bugnet-certs`).MatchString(script) {
+		t.Error("deploy.sh adds a user to the certs group, which every unit of that user shares")
+	}
+	if !regexp.MustCompile(`service_users=\([^)]*\bbugnet-certs\b`).MatchString(script) {
+		t.Error("deploy.sh no longer makes the bugnet-certs user and group")
+	}
+	_, body, ok := strings.Cut(script, "\ncmd_deploy() {")
+	if !ok {
+		t.Fatal("deploy.sh has no cmd_deploy")
+	}
+	at := func(step string) int { return strings.Index(body, "\t"+step+"\n") }
+	users, units := at("install_users"), at("install_units")
+	certs, worker := at("install_certs"), at("restart_worker")
+	if users < 0 || units < 0 || certs < 0 || worker < 0 || users > units || certs > worker {
+		t.Errorf("cmd_deploy must make the users before the units and the certificate directory "+
+			"before router-worker restarts: users %d, units %d, certs %d, worker %d",
+			users, units, certs, worker)
+	}
+}

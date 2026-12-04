@@ -17,6 +17,7 @@ import (
 	"io"
 	"maps"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -87,6 +88,8 @@ type Config struct {
 	HF      HF
 	// Self holds the self adapter's settings, the daemon on Bugnet's own server
 	Self Self
+	// SelfHeartbeatURL is the secret address router-worker beats after a good self reading
+	SelfHeartbeatURL string
 	// DataplaneWorkers is how many River workers run the dataplane queue
 	DataplaneWorkers int
 	// DefaultWorkers is how many River workers run the default queue
@@ -1103,7 +1106,7 @@ func (f file) config() (Config, error) {
 	for _, p := range []*string{
 		&c.PackagesFile, &c.RunnerLinuxAMD64, &c.RunnerLinuxARM64, &c.LocalRoot,
 		&c.LocalRunnerPath, &c.LocalSSHDPath, &c.Secrets.CACertFile, &c.Hardening.PoolList,
-		&c.Fetch.EgressRootsFile, &c.Self.CAFile, &c.Self.CertFile,
+		&c.Fetch.EgressRootsFile, &c.Self.CAFile, &c.Self.CertFile, &c.Self.CertDir,
 	} {
 		if *p == "" {
 			continue
@@ -1152,6 +1155,7 @@ const (
 	minHandleKeyBytes = 32
 	databaseURLEnv    = "BUGNET_DATABASE_URL"
 	dataPlaneKeysEnv  = "BUGNET_DATA_PLANE_KEYS"
+	selfHeartbeatEnv  = "SELF_HEARTBEAT_URL"
 )
 
 var providerKeyVars = []struct{ name, env string }{
@@ -1262,6 +1266,10 @@ func (c *Config) readSecrets(getenv func(string) (string, bool)) error {
 	if err := c.readSeeds(get); err != nil {
 		return err
 	}
+	if c.SelfHeartbeatURL = get(selfHeartbeatEnv); !heartbeatURL(c.SelfHeartbeatURL) {
+		return errors.New(selfHeartbeatEnv + " must be an https URL with a host and no user, " +
+			"or empty for no heartbeat")
+	}
 	c.HookSecrets = map[string]HookSecret{}
 	for _, hk := range hookSecretVars {
 		if v := get(hk.env); v != "" {
@@ -1271,6 +1279,15 @@ func (c *Config) readSecrets(getenv func(string) (string, bool)) error {
 		}
 	}
 	return nil
+}
+
+// heartbeatURL reports whether v is empty or an https URL with a host and no user
+func heartbeatURL(v string) bool {
+	if v == "" {
+		return true
+	}
+	u, err := url.Parse(v)
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil
 }
 
 // hookSecretVars name the environment variable of each provider's webhook secret
