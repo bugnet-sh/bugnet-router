@@ -85,6 +85,8 @@ type Config struct {
 	Boat    Boat
 	Lium    Lium
 	HF      HF
+	// Self holds the self adapter's settings, the daemon on Bugnet's own server
+	Self Self
 	// DataplaneWorkers is how many River workers run the dataplane queue
 	DataplaneWorkers int
 	// DefaultWorkers is how many River workers run the default queue
@@ -479,6 +481,7 @@ type file struct {
 	Boat                boatFile       `toml:"boat"`
 	Lium                liumFile       `toml:"lium"`
 	HF                  hfFile         `toml:"hf"`
+	Self                selfFile       `toml:"self"`
 	Names               Names          `toml:"names"`
 	EdgeBudget          budgetFile     `toml:"edge_budget"`
 	Previews            Previews       `toml:"previews"`
@@ -756,6 +759,7 @@ func defaults() file {
 		},
 		Lium:  defaultLium(),
 		HF:    defaultHF(),
+		Self:  defaultSelf(),
 		Names: Names{SSHPort: 22},
 		EdgeBudget: budgetFile{
 			BytesPer10Minutes: "2GiB", BytesPerSecond: "5MiB", RequestsPerSecond: 100,
@@ -815,6 +819,7 @@ var defaultProviders = []string{"koyeb", "boat", "e2b", "boxd"}
 
 var knownProviders = map[string]bool{
 	"koyeb": true, "boat": true, "e2b": true, "boxd": true, "local": true, "lium": true, "hf": true,
+	"self": true,
 }
 
 var deploymentID = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
@@ -1000,6 +1005,9 @@ func (f file) config() (Config, error) {
 	if c.HF, err = f.HF.read(d.HF); err != nil {
 		return Config{}, err
 	}
+	if c.Self, err = f.Self.read(d.Self); err != nil {
+		return Config{}, err
+	}
 	if c.X402, err = f.X402.read(d.X402); err != nil {
 		return Config{}, err
 	}
@@ -1041,6 +1049,7 @@ func (f file) config() (Config, error) {
 		pace *int
 	}{{"e2b", f.E2B.OpsPerSecond, nil}, {"boxd", f.Boxd.OpsPerSecond, nil},
 		{"koyeb", f.Koyeb.OpsPerSecond, nil}, {"boat", f.Boat.OpsPerSecond, nil},
+		{"self", f.Self.OpsPerSecond, nil},
 		{"lium", f.Lium.OpsPerSecond, &c.Lium.OpsPerSecond},
 		{"hf", f.HF.OpsPerSecond, &c.HF.OpsPerSecond}} {
 		if o.rate < 0 || o.rate > maxWalletLimit {
@@ -1088,10 +1097,13 @@ func (f file) config() (Config, error) {
 	if err := c.checkGPU(); err != nil {
 		return Config{}, err
 	}
+	if err := c.checkSelf(); err != nil {
+		return Config{}, err
+	}
 	for _, p := range []*string{
 		&c.PackagesFile, &c.RunnerLinuxAMD64, &c.RunnerLinuxARM64, &c.LocalRoot,
 		&c.LocalRunnerPath, &c.LocalSSHDPath, &c.Secrets.CACertFile, &c.Hardening.PoolList,
-		&c.Fetch.EgressRootsFile,
+		&c.Fetch.EgressRootsFile, &c.Self.CAFile, &c.Self.CertFile,
 	} {
 		if *p == "" {
 			continue
@@ -1378,6 +1390,7 @@ func (f file) providerCounts(c *Config) error {
 		{"boat", f.Boat.MaxConcurrent, f.Boat.CreatesPerSec},
 		{"lium", f.Lium.MaxConcurrent, f.Lium.CreatesPerSec},
 		{"hf", f.HF.MaxConcurrent, f.HF.CreatesPerSec},
+		{"self", f.Self.MaxConcurrent, f.Self.CreatesPerSec},
 	} {
 		for _, n := range []struct {
 			key  string

@@ -1,6 +1,7 @@
 package catalog_test
 
 import (
+	"io"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/placement"
 	"github.com/bugnet-sh/bugnet-router/internal/provider"
 	"github.com/bugnet-sh/bugnet-router/internal/providers"
+	"github.com/bugnet-sh/bugnet-router/internal/testenv"
 )
 
 // upHealth reports every provider healthy
@@ -36,10 +38,22 @@ func productionRegistry(t *testing.T) (*provider.Registry, config.Config) {
 		cfg.ProviderKeys[name] = "stand-in-key"
 	}
 	cfg.ProviderSeeds = map[string][]byte{"lium": make([]byte, 32)}
+	// self reads stand-in TLS files and its key credential, and never dials the real daemon
+	files := testenv.SelfTLS(t, cfg.Self.KeyCredential)
+	cfg.Self.CAFile, cfg.Self.CertFile = files.CAFile, files.CertFile
+	cfg.Self.Addr = testenv.ClosedAddr(t)
+	t.Setenv("CREDENTIALS_DIRECTORY", files.CredentialsDir)
 	reg, err := providers.Build(cfg, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		for _, p := range reg.Ordered() {
+			if c, ok := provider.As[io.Closer](p); ok {
+				_ = c.Close()
+			}
+		}
+	})
 	if len(reg.Ordered()) == 0 {
 		t.Fatal("production runs no provider")
 	}

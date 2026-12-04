@@ -48,6 +48,7 @@ func (f file) placing(c *Config) error {
 		{"boat", f.Boat.ReadyTimeout, d.Boat.ReadyTimeout},
 		{"lium", f.Lium.ReadyTimeout, d.Lium.ReadyTimeout},
 		{"hf", f.HF.ReadyTimeout, d.HF.ReadyTimeout},
+		{"self", f.Self.ReadyTimeout, d.Self.ReadyTimeout},
 	} {
 		got, err := time.ParseDuration(cmp.Or(r.raw, r.def))
 		if err != nil || got < minReadyTimeout || got > maxReadyTimeout {

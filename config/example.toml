@@ -1,5 +1,6 @@
 # Every setting of router-api and router-worker, each at its default except [names],
-# e2b.templates and lium.sizes, which are empty by default. [names] shows the production names.
+# e2b.templates, lium.sizes and self.sizes, which are empty by default. [names] shows the
+# production names.
 # Secrets never go in a settings file, they come only from the environment. Relative paths resolve
 # against the working directory.
 
@@ -257,6 +258,11 @@ tools = { git = "", tar = "", python3 = "", node = "", docker = "" }
 [images.hf]
 version = ""
 ref = ""                               # OCI reference by digest, HF has no image of its own
+os = ""
+tools = { git = "", tar = "", python3 = "", node = "", docker = "" }
+
+[images.self]
+version = ""                           # the templates the daemon restores, by version, no ref
 os = ""
 tools = { git = "", tar = "", python3 = "", node = "", docker = "" }
 
@@ -588,6 +594,58 @@ token_plan = "free"           # the token user's Hub plan, "free" or "pro"
 ops_per_second = 3            # Jobs API calls, at most 3 on "free", 8 on "pro", no user bucket
 max_concurrent = 10           # HF documents no cap
 creates_per_second = 1
+
+[self]                        # Bugnet's own server, placed only while providers lists self
+addr = ""                     # the daemon's API as host:port, port 7443, required with self
+server_name = ""              # the name in the daemon's certificate, required with self
+gate_host = ""                # the gate relay's name, a gate route is https://<gate_host>
+ca_file = ""                  # the daemon's CA in PEM, required with self
+cert_file = ""                # the router's client certificate in PEM, required with self
+key_credential = "self_client_key"   # the client key's file under $CREDENTIALS_DIRECTORY,
+                                     # loaded by systemd's LoadCredential, never a path
+vcpu_hour_price_micros = 900  # the user's price per vCPU-hour, the markup divided out, 1 to 1e8
+gib_hour_price_micros = 700   # per memory GiB-hour, disk is not charged
+min_order_micros = 1000       # least price of a start, a window or an extension, 0 for none
+max_lifetime = "24h7m"        # longest a placement may run with its extensions
+max_concurrent = 512          # count cap, the daemon's memory admission is the real gate
+creates_per_second = 2
+ops_per_second = 20
+ready_timeout = "60s"
+harden_required = true
+harden_no_gateway = true      # the VM's gateway is the host
+harden_allow = []
+
+# No sizes by default. These are the five templates the daemon builds, vCPU x GiB of memory, and
+# a canary for probes alone, which no package lands on.
+[[self.sizes]]
+name = "canary"
+vcpu = 1
+memory_mib = 512
+disk_gib = 4
+
+[[self.sizes]]
+name = "2x2"
+vcpu = 2
+memory_mib = 2048
+disk_gib = 10
+
+[[self.sizes]]
+name = "2x4"
+vcpu = 2
+memory_mib = 4096
+disk_gib = 40
+
+[[self.sizes]]
+name = "4x8"
+vcpu = 4
+memory_mib = 8192
+disk_gib = 10
+
+[[self.sizes]]
+name = "4x12"
+vcpu = 4
+memory_mib = 12288
+disk_gib = 100
 
 [boxd]
 region = "fra"                # served at <region>.boxd.sh:9443 outside fra

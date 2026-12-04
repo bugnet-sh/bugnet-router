@@ -509,14 +509,20 @@ grants and SSH grant ids made under any listed root still verify. Restart `route
 check what the other made under it. Remove an old root only 48 hours after the last placement that
 recorded it ended, since its session page link derives from that root until the record expires.
 
-The store seals the provider credentials in `provider_ref` (E2B's `envd_token` and
-`traffic_token`, Koyeb's `secret`, Boat's `_token`) with AES-256-GCM under a key derived from the
-newest root, as `v1.<root id>.<base64url>`, so a copy of the database without these keys reveals
-none of them. Every other field, `id` included, stays plaintext. A field written before sealing
-reads as plaintext. A sealed field no listed root opens reads as absent, and the store logs a
-warning that names the placement and the field. A destroy needs only the sandbox id, so a stop or
-a deadline still ends the placement and frees its slot. Only a call that uses the credential
-fails.
+The `self` provider's client key is no environment variable. It is a key file,
+`/etc/bugnet/keys/self-client-key.pem` on the VPS, which `router-api` and `router-worker` load as
+the systemd credential `self.key_credential` names (`LoadCredential`, as egress loads its keys),
+and read as `$CREDENTIALS_DIRECTORY/<key_credential>`. Both refuse to start while `providers`
+lists `self` and `$CREDENTIALS_DIRECTORY` is unset or holds no regular file of that name, and the
+error names `self.key_credential`, never the key.
+
+The store seals the provider credentials in `provider_ref` (E2B's `envd_token` and `traffic_token`,
+Koyeb's `secret`, Boat's and self's `_token`) with AES-256-GCM under a key derived from the newest
+root, as `v1.<root id>.<base64url>`, so a copy of the database without these keys reveals none of
+them. Every other field, `id` included, stays plaintext. A field written before sealing reads as
+plaintext. A sealed field no listed root opens reads as absent, and the store logs a warning that
+names the placement and the field. A destroy needs only the sandbox id, so a stop or a deadline
+still ends the placement and frees its slot. Only a call that uses the credential fails.
 
 `router-api migrate` and `router-worker outbox-redrive` read only `BUGNET_DATABASE_URL` and need
 no settings file. `migrate` drops `pool_max_conns` and the other pool settings from the URL, so
@@ -533,15 +539,15 @@ or the number of CPUs, whichever is larger. At start `router-worker` logs a warn
 
 `router-api -config FILE` and `router-worker -config FILE` read every other setting from a TOML
 file. [`config/example.toml`](config/example.toml) lists each key with what it means, each at
-its default except `[names]` and the two `[[e2b.templates]]` tables, since there are no names and
-E2B has no templates by default.
+its default except `[names]`, the two `[[e2b.templates]]` tables, the `[[lium.sizes]]` tables and
+the five `[[self.sizes]]` tables, since there are no names, templates or sizes by default.
 [`config/dev.toml`](config/dev.toml) is the file `dev-up.sh` runs with. The file is decoded
 strictly, so an unknown or misspelt key, or one in the wrong case, is an error naming the key and
 its line, and the keys of `koyeb.instance_types` and `boat.types` must be size names of
 lowercase letters, digits and hyphens. Relative paths resolve against the working directory the
 binary starts in. Serving needs `order_token_public_key` and `packages_file`. Each provider's
-settings live in its own table, `[boxd]`, `[e2b]`, `[koyeb]`, `[boat]`, `[lium]` and `[hf]`, and
-the local provider starts only with `local.enabled = true`.
+settings live in its own table, `[boxd]`, `[e2b]`, `[koyeb]`, `[boat]`, `[lium]`, `[hf]` and
+`[self]`, and the local provider starts only with `local.enabled = true`.
 
 Each router that shares a provider account needs its own `deployment_id`. Every sandbox carries
 its router's deployment, and a router's sweep destroys the sandboxes of its deployment that its
@@ -1251,7 +1257,9 @@ on a placing placement whose order did not ask for secrets, or a ready one on a 
 `SERVICE_UNKNOWN` carries only `service_id`, the first unknown id. Every other refusal carries
 only the metadata its row names.
 
-A provider failure carries the provider's code in lowercase instead, such as `rate_limited`. A
+A provider failure carries the provider's code in lowercase instead, such as `rate_limited`. On
+`self` the code comes from the daemon's refusal, as [The self provider](#the-self-provider) maps
+it. A
 call that its caller cancels or lets run out of time answers `Canceled` or `DeadlineExceeded`,
 with only the context error as its message.
 
@@ -2034,7 +2042,8 @@ a request that resolves to no placement makes no span anywhere.
 
 ## Providers
 
-Every provider has an adapter: boxd, E2B, Koyeb and Boat, beside `local` for development. Each reads
+Every provider has an adapter: boxd, E2B, Koyeb, Boat, Lium, HF and `self`, Bugnet's own server,
+beside `local` for development. Each reads
 its key from the environment and its settings from its table in the settings file, and `providers`
 lists the ones a deployment uses. A placement tries the providers that can host the package cheapest
 first by its price, the provider's official cost plus `pricing.markup`, with the package's minutes,
@@ -2083,16 +2092,19 @@ included, costs as above. A Lium refusal caused only by the order's cap
   comes from `GET /limits`. When the key cannot read it, the router prices the fee from the
   starts every replica counts in Valkey under `valkey.prefix`, kept for the day-long window, and
   from each process's own count while Valkey does not answer.
+- `self` runs Firecracker microVMs on Bugnet's own server through its `bugnet-host` daemon, with
+  `[self]`, `[[self.sizes]]`, `[images.self]` and the client key credential, see The self
+  provider.
 
 A GPU package tries the providers `gpu_order` names first, in that order (`["lium", "hf"]` by
 default), ahead of warm members, speed and cost, and every other provider after them. `gpu_order`
 may name a provider that `providers` does not list, which then has no candidate. Each provider's
-table sets `ready_timeout`, how long a new sandbox may take to become ready, 60 s to 15 minutes
-(60 s by default, 6 minutes in `[lium]` and 5 in `[hf]`). A package without a GPU starts candidates
-for 30 s, a GPU package for `gpu_placing_budget` (13 minutes). The router refuses to start with a
-budget under Lium's slowest boot that fails, its 30 s destroy and the next provider's create, every
-boot step at its timeout and `harden` failing last (12 minutes 40 seconds with the default
-timeouts), so HF still gets its turn.
+table sets `ready_timeout`, how long a new sandbox may take to become ready, 60 s to 15 minutes (60
+s by default and in `[self]`, 6 minutes in `[lium]` and 5 in `[hf]`). A package without a GPU starts
+candidates for 30 s, a GPU package for `gpu_placing_budget` (13 minutes). The router refuses to
+start with a budget under Lium's slowest boot that fails, its 30 s destroy and the next provider's
+create, every boot step at its timeout and `harden` failing last (12 minutes 40 seconds with the
+default timeouts), so HF still gets its turn.
 
 Both routers also refuse to start when:
 
@@ -2112,6 +2124,15 @@ Both routers also refuse to start when:
   key's budget.
 - `hf.ops_per_second` is 0, or over 3 with `hf.token_plan = "free"` or over 8 with `"pro"`, the
   token user's Hub rate limit.
+- `providers` lists `self` without `self.addr`, `self.server_name`, `self.gate_host`,
+  `self.ca_file`, `self.cert_file` or a `[[self.sizes]]` table.
+- `self.vcpu_hour_price_micros` or `self.gib_hour_price_micros` is under 1 or over 100000000, or
+  `self.min_order_micros` is under 0 or over 100000000, so no self price is ever 0.
+- A self size has a name that is not lowercase letters, digits and hyphens or that an earlier size
+  has, or a `vcpu` outside 1 to 256, `memory_mib` outside 1 to 1048576 or `disk_gib` outside 1 to
+  65536; `self.addr` is not host:port; `self.server_name` or `self.gate_host` is not a lowercase
+  host name; `self.key_credential` is not a bare credential name; `[images.self]` sets `ref` or
+  `refs`, since the daemon keeps its templates by version.
 - `previews.providers` lists `hf` while `previews.gate_port` is not 29417, the one gate port every
   HF Job exposes.
 
@@ -2127,6 +2148,83 @@ minutes sells at k times its price, and costs at most k times one start, since t
 the start fee count once. HF reads its hardware list hourly, and a new price that leaves a package
 unpriced or a fixed price under the markup logs an error. Lium and HF bill their boot in their
 start fee, and `[pricing.overhead]` names neither.
+
+### The self provider
+
+`self` places sandboxes on Bugnet's own server, where the `bugnet-host` daemon keeps one
+Firecracker microVM per sandbox, restored from one snapshot template per size. The router reaches
+the daemon's `bugnet.host.v1.HostService` at `self.addr` over HTTP/2 and TLS 1.3 with mutual TLS.
+It trusts `self.ca_file` alone, checks the daemon's certificate for `self.server_name`, and
+presents `self.cert_file` with the key from the `self.key_credential` credential (see Secrets).
+One connection carries every call, with a ping after 30 s idle.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `addr` | none | The daemon's API as host and port, such as `62.210.129.131:7443` |
+| `server_name` | none | The name in the daemon's certificate, such as `h1.hosts.bugnet.sh` |
+| `gate_host` | none | The gate relay's name, so a gate route is `https://<gate_host>` |
+| `ca_file`, `cert_file` | none | The daemon's CA and the router's client certificate in PEM, on the VPS `/etc/bugnet/self-ca.pem` and `/etc/bugnet/self-client.pem` |
+| `key_credential` | `self_client_key` | The client key's file name under `$CREDENTIALS_DIRECTORY`, never a path |
+| `vcpu_hour_price_micros`, `gib_hour_price_micros` | 900, 700 | The user's price per vCPU-hour and per memory GiB-hour, 1 to 100000000; disk is not charged |
+| `min_order_micros` | 1000 | The least price of a start, a window or an extension, 0 for none |
+| `max_lifetime` | `24h7m` | The longest a placement may run with its extensions, 24 hours of paid time, the 5-minute slack and 2 minutes of boot |
+| `max_concurrent`, `creates_per_second`, `ops_per_second` | 512, 2, 20 | The count cap, the create bucket and the user operation bucket; the daemon's memory admission is the real gate |
+| `ready_timeout` | `60s` | As every provider's |
+| `harden_required`, `harden_no_gateway`, `harden_allow` | true, true, none | The VM's gateway is the host, so harden blocks it too |
+
+`[images.self] version` is the image whose templates the daemon restores. It takes no `ref` or
+`refs`, since the daemon keeps its templates by version, and every create and every `Host`
+reading names it. An empty version reads every size as not ready, so `self` sells nothing.
+
+Each `[[self.sizes]]` table is one template on the daemon, `name`, `vcpu`, `memory_mib` and
+`disk_gib`. The example lists the five the server builds: `canary` (1, 512, 4) for canaries and
+probes alone, `2x2` (2, 2048, 10) for small, `2x4` (2, 4096, 40) for medium, `4x8` (4, 8192, 10) for
+large and `4x12` (4, 12288, 100) for xlarge. `SizeFor` takes the cheapest size that covers every
+field of the package.
+
+A size's hourly cost is the user's price with the markup divided out, `(vcpu x
+vcpu_hour_price_micros + memory_mib x gib_hour_price_micros / 1024) x 10000 / (10000 + markup in
+basis points)`, in whole micros rounded down and never 0, so `pricing.markup` brings the price back
+to the user's price within a micro an hour and never above it. At 900, 700 and a 10% markup, `2x2`
+costs 2909 an hour and sells at 3200. `self` is a `provider.MinPricer`: a start, a window and an
+extension on it cost at least `min_order_micros`, and a held quote keeps its floored price.
+`[pricing.overhead]` leaves `self` at 0, since the paid clock is the whole price.
+
+`self` is a `provider.Admitter`. It reads the daemon's `Host` every 5 s and after each create and
+destroy, and a quote on it reads unavailable while the newest reading is over 30 s old, the two
+clocks differ by over 2 s with half the round trip added, the daemon is cordoned, the size's
+template is not ready or the size does not fit under the daemon's start line, or a `drain_by` ahead
+falls before the package's minutes, the hold and the lifetime slack have run from now. A `drain_by`
+ahead also caps every extension (`MaxUntiler`); one in the past is ignored. `ReadLimits` answers the
+daemon's `max_vms` and every VM on the server, dev VMs included.
+
+`self` uploads bugnet-run (a baked runner that matches costs one ping), runs one sandbox per key,
+runs commands as root, has no GPU, and takes its lifetime from `self.max_lifetime`. `PrepareGate`
+asks the daemon for a route token, stored sealed as `_token`, and the gate route is
+`https://<gate_host>` with the headers `Bugnet-Vm` and `Bugnet-Route-Token`, so `previews.providers`
+may list `self`. Every sandbox gets the Bugnet CA, and harden blocks every deny range inside the VM
+too, behind the host's own rules.
+
+The daemon's refusals map to these codes:
+
+| Daemon refusal | Code |
+| --- | --- |
+| `no_room`, `cordoned`, `template_missing` | `capacity`, fails over |
+| `not_found` | `not_found`, a `Destroy` of it is done and an `Inspect` reads gone |
+| `invalid` | `invalid` |
+| `no_space` | `no_space` |
+| `deployment_quota` | `quota`, fails over |
+| `create_failed` | `internal`, fails over |
+| A create sent with no answer | `outcome_unknown`; the daemon answers a retry of the same key with the same VM |
+| A create that never left the router | `internal`, fails over, nothing made |
+| Anything else | `internal` |
+
+Every refusal the daemon names on a create leaves nothing made (`provider.Error.Unmade`), since the
+daemon refuses before it writes the VM's record or after it tears the VM down.
+
+`Inspect` reads `creating` as starting, `running` (an idle VM the daemon paused too) as running,
+`degraded` as degraded, and `gone` as gone with the daemon's end reason and its `ended_at` as the
+time of the end. An unknown state is an error.
 
 ### Limits and account standing
 

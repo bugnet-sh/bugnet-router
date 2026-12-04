@@ -21,13 +21,14 @@ type Images struct {
 	Boat    ProviderImage
 	Lium    ProviderImage
 	HF      ProviderImage
+	Self    ProviderImage
 }
 
 // ProviderImage is one [images.<provider>] table, what that provider's creates start from
 type ProviderImage struct {
 	// Version is empty for the provider's own image
 	Version string
-	// Ref is one artifact for every size, Koyeb, Boat, Lium and HF
+	// Ref is one artifact for every size, Koyeb, Boat, Lium and HF, none for self
 	Ref string
 	// Refs maps a size to its artifact, boxd
 	Refs  map[string]string
@@ -50,6 +51,8 @@ func (i Images) Of(name string) (ProviderImage, bool) {
 		return i.Lium, true
 	case "hf":
 		return i.HF, true
+	case "self":
+		return i.Self, true
 	}
 	return ProviderImage{}, false
 }
@@ -76,6 +79,7 @@ type imagesFile struct {
 	Koyeb   imageFile `toml:"koyeb"`
 	Lium    imageFile `toml:"lium"`
 	HF      imageFile `toml:"hf"`
+	Self    imageFile `toml:"self"`
 }
 
 type imageFile struct {
@@ -122,7 +126,8 @@ func (f imagesFile) read(
 		file imageFile
 		dst  *ProviderImage
 	}{{"boat", f.Boat, &out.Boat}, {"boxd", f.Boxd, &out.Boxd}, {"e2b", f.E2B, &out.E2B},
-		{"koyeb", f.Koyeb, &out.Koyeb}, {"lium", f.Lium, &out.Lium}, {"hf", f.HF, &out.HF}} {
+		{"koyeb", f.Koyeb, &out.Koyeb}, {"lium", f.Lium, &out.Lium}, {"hf", f.HF, &out.HF},
+		{"self", f.Self, &out.Self}} {
 		pi, err := p.file.read("images."+p.name, p.name, templates)
 		if err != nil {
 			return out, nil, err
@@ -175,6 +180,11 @@ func (f imageFile) read(key, name string, templates int) (ProviderImage, error) 
 		if p.Ref != "" || len(p.Refs) > 0 {
 			return p, fmt.Errorf("%s names no ref, e2b starts from [[e2b.templates]]", key)
 		}
+	case "self":
+		if p.Ref != "" || len(p.Refs) > 0 {
+			return p, fmt.Errorf("%s names no ref, the daemon keeps its templates by version",
+				key)
+		}
 	default:
 		if len(p.Refs) > 0 {
 			return p, fmt.Errorf("%s.refs is for boxd, %s takes ref", key, name)
@@ -187,6 +197,8 @@ func (f imageFile) read(key, name string, templates int) (ProviderImage, error) 
 			missing = len(p.Refs) == 0
 		case "e2b":
 			missing = templates == 0
+		case "self":
+			// The daemon builds and keeps the version's templates itself, so none is missing
 		default:
 			missing = p.Ref == ""
 		}
