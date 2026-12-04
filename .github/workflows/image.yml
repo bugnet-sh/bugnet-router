@@ -2,6 +2,7 @@ name: image
 
 # Builds the Bugnet base image for one channel, pushes it to ghcr.io/bugnet-sh/bugnet-base with
 # this repository's own token, and pushes the build record to an image-records/ branch
+# A kernel-* tag builds the self provider's guest kernel instead and keeps it as an artifact
 on:
   workflow_dispatch:
     inputs:
@@ -13,6 +14,7 @@ on:
     tags:
       - "image-prod-*"
       - "image-dev-*"
+      - "kernel-*"
 
 permissions:
   contents: write
@@ -24,6 +26,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/image-')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:
@@ -137,3 +140,48 @@ jobs:
             "HEAD:refs/heads/$branch"
           echo "### $CHANNEL $version" >> "$GITHUB_STEP_SUMMARY"
           echo "\`$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # Builds the kernel of record and keeps vmlinux, its resolved config and its record together
+  kernel:
+    if: startsWith(github.ref, 'refs/tags/kernel-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: router
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: router
+          persist-credentials: false
+
+      - name: Check the config
+        run: deploy/kernel/build.sh --check
+
+      - name: Build
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          deploy/kernel/build.sh --tag "$TAG"
+          cat "deploy/kernel/builds/$TAG.json"
+          {
+            echo "### $TAG"
+            echo '```json'
+            cat "deploy/kernel/builds/$TAG.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ github.ref_name }}
+          path: |
+            router/deploy/kernel/dist/out/vmlinux-6.1-bugnet
+            router/deploy/kernel/dist/out/config
+            router/deploy/kernel/builds/${{ github.ref_name }}.json
+          if-no-files-found: error
+          retention-days: 90
