@@ -212,19 +212,24 @@ back: `cd ~/bugnet-deploy/<old version> && sudo ./deploy.sh <old version> ./bin`
 
 Before any change, `deploy.sh` compares the bundle's `providers` with the installed
 `/etc/bugnet/router.toml`'s and the `providers=` line of `/etc/bugnet/deployed`, taken together.
-That line names every provider a router may still serve: once the guard passes, a deploy adds its
-bundle's list to the line before it changes anything, and narrows the line to its bundle's list
-only once `check.sh` passes. A deploy that fails at any step, even after its new router-api served,
-leaves the line naming every list a router of it may have placed on, so the next deploy, a retry or
-a rollback, still counts each of those it drops. A missing file or line means the installed list
-alone. When the bundle drops one, it counts that provider's placements that are not `terminated`
-(those still placing on it included) with `psql` as `postgres` on the local socket, and stops
-naming the provider while any is live: without it in `providers` the router can neither reach nor
-end them (spec 8.2). Drain the provider first or fix forward. When nothing is dropped it runs no
-query and never calls router-api, so a rollback works during a router-api outage. A count that
-fails, or a `providers=` line with an entry no provider name could be, also stops the deploy. Only
-bundles from this change on carry the guard, so a rollback to an older bundle runs without it and
-writes no `providers=` line.
+That line names every provider a router may still serve. A deploy adds its bundle's list to the
+line just before it installs its configs, the first step after which a router can read that list,
+and narrows the line to its bundle's list only once `check.sh` passes. A deploy that fails from
+there on, even after its new router-api served, leaves the line naming every list a router of it
+may have placed on, so the next deploy, a retry or a rollback, still counts each of those it drops.
+One that fails earlier, in Postgres say, leaves the line as it was. A missing file or line means
+the installed list alone. When the bundle drops one, it counts that provider's placements that are
+not `terminated` (those still placing on it included) with `psql` as `postgres` on the local
+socket, and stops naming the provider while any is live: without it in `providers` the router can
+neither reach nor end them (spec 8.2). Drain the provider first or fix forward. After `check.sh`
+passes it counts each dropped provider again, since the old router-api placed until the roll
+stopped it, and keeps on the line, with a warning, one that still has a live placement or cannot be
+counted, so the next deploy that drops it refuses. When nothing is dropped it runs no query and
+never calls router-api, so a rollback works during a router-api outage. A count that fails, a
+`router.toml` with no `providers` list on one line (the router then serves its default list), a
+bundle entry or a `providers=` entry no provider name could be, also stops the deploy before any
+change. Only bundles from this change on carry the guard, so a rollback to an older bundle runs
+without it and writes no `providers=` line.
 
 While `self` is in `providers`, the deploy also needs `SELF_HEARTBEAT_URL` in `router.env` and
 the router's pair for the self daemon, which `deploy.sh mtls-host` installs from the `vps`

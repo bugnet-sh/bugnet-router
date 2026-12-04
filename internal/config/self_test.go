@@ -257,6 +257,11 @@ func TestSelfRefusedWhereItCannotServe(t *testing.T) {
 			refuse: "[self]\nharden_allow = [\"198.51.100.7\", \"169.254.0.22\"]\n",
 			want:   "self.harden_allow entry 2 overlaps 169.254.0.0/16, where a VM reaches",
 		},
+		"harden allow slots": {
+			pass:   "[self]\nharden_allow = [\"10.13.0.0/16\"]\n",
+			refuse: "[self]\nharden_allow = [\"10.13.0.0/16\", \"10.0.0.0/8\"]\n",
+			want:   "self.harden_allow entry 2 overlaps 10.12.0.0/16, where a VM reaches",
+		},
 		"harden allow everything": {
 			pass:   "[self]\nharden_allow = [\"198.51.100.0/24\", \"::/0\"]\n",
 			refuse: "[self]\nharden_allow = [\"0.0.0.0/0\"]\n",

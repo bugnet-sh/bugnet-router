@@ -605,17 +605,35 @@ deploy v3
 	}
 }
 
-// TestDeployGuardKeepsWhatAFailedDeployMayServe fails deploys past the roll and before it, and
-// checks the providers line names every list a router of theirs may serve until check.sh passes
-func TestDeployGuardKeepsWhatAFailedDeployMayServe(t *testing.T) {
+// liveStubs are guardStubs whose psql answers STUB_LIVE_<provider> and fails on PG_DOWN=1
+var liveStubs = func() map[string]string {
 	stubs := maps.Clone(guardStubs)
-	// psql answers each provider's count from STUB_LIVE_<provider>, 0 when unset
 	stubs["psql"] = logCall + `sed 's/^/sql /' >>"$STUB_LOG"
+if [[ ${PG_DOWN:-0} != 0 ]]; then
+	echo "psql: could not connect to server" >&2
+	exit 2
+fi
 p=""
 for a in "$@"; do case $a in p=*) p=${a#p=} ;; esac; done
 v="STUB_LIVE_$p"
 echo "${!v:-0}"
 `
+	return stubs
+}()
+
+// deployEnds are the lines of out that deploy prints as each run ends
+func deployEnds(out string) []string {
+	var ends []string
+	for l := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(l, "== ") {
+			ends = append(ends, l)
+		}
+	}
+	return ends
+}
+
+// TestDeployGuardKeepsWhatAFailedDeployMayServe checks the line holds what failed deploys may serve
+func TestDeployGuardKeepsWhatAFailedDeployMayServe(t *testing.T) {
 	body := fullDeploy + `
 restart_worker() { [[ ${WORKER_FAILS:-0} == 0 ]] || die "router-worker never became ready"; }
 migrate() { [[ ${MIGRATE_FAILS:-0} == 0 ]] || die "router-api migrate failed"; }
@@ -642,16 +660,11 @@ export ROLL_FAILS=0 STUB_LIVE_self=1
 printf 'providers = ["boat"]\n' >"$here/config/router.toml"
 deploy v3
 `
-	out, log, err := deployScript(t, stubs, nil, body)
+	out, log, err := deployScript(t, liveStubs, nil, body)
 	if err != nil {
 		t.Fatalf("the script failed: %v\n%s", err, out)
 	}
-	var ends []string
-	for l := range strings.SplitSeq(out, "\n") {
-		if strings.HasPrefix(l, "== ") {
-			ends = append(ends, l)
-		}
-	}
+	ends := deployEnds(out)
 	want := []string{
 		// router-api v2 serves boat and boxd, then router-worker fails
 		"== v2 ended 1: current=v1 previous=v0 providers=boat boxd self ",
@@ -690,6 +703,222 @@ deploy v3
 				t.Errorf("run %d counted %s %v, want %v:\n%s", i+1, p, got, want, runs[i])
 			}
 		}
+	}
+}
+
+// TestDeployGuardRollsBackPastABrokenDatabase rolls back past a deploy that broke Postgres
+func TestDeployGuardRollsBackPastABrokenDatabase(t *testing.T) {
+	body := fullDeploy + `
+install_postgres() {
+	say "install_postgres reached"
+	[[ ${PG_BREAKS:-0} == 0 ]] || { export PG_DOWN=1; die "postgres does not answer"; }
+	export PG_DOWN=0
+}
+printf 'providers = ["boat"]\n' >"$etc/router.toml"
+printf 'current=v3\nprevious=v2\nproviders=boat\n' >"$deployed"
+printf 'providers = ["boat", "self"]\n' >"$here/config/router.toml"
+export PG_BREAKS=1
+deploy v4
+export PG_BREAKS=0 PG_DOWN=1
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v3
+`
+	out, log, err := deployScript(t, liveStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		// no router read v4's list, so the line never took self
+		"== v4 ended 1: current=v3 previous=v2 providers=boat ",
+		// the rollback drops nothing, so it needs no database and puts Postgres back
+		"== v3 ended 0: current=v3 previous=v3 providers=boat ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	if n := strings.Count(out, "install_postgres reached"); n != 2 {
+		t.Errorf("install_postgres ran %d times, want 2:\n%s", n, out)
+	}
+	if strings.Contains(log, "psql") {
+		t.Errorf("a deploy that drops nothing counted:\n%s", log)
+	}
+}
+
+// TestDeployGuardRefusesANameBeforeAnyChange keeps a misspelt provider off the line and the server
+func TestDeployGuardRefusesANameBeforeAnyChange(t *testing.T) {
+	body := fullDeploy + `
+install_packages() { say "install_packages reached"; }
+printf 'providers = ["boat"]\n' >"$etc/router.toml"
+printf 'current=v3\nprevious=v2\nproviders=boat\n' >"$deployed"
+printf 'providers = ["boat", "Boxd"]\n' >"$here/config/router.toml"
+deploy v4
+printf '== installed %s\n' "$(tr '\n' ' ' <"$etc/router.toml")"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v3
+printf 'providers = ["boat", "boxd"]\n' >"$here/config/router.toml"
+deploy v5
+printf 'providers = ["boat", "Boxd"]\n' >"$etc/router.toml"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v6
+deploy v6
+`
+	out, log, err := deployScript(t, liveStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		"== v4 ended 1: current=v3 previous=v2 providers=boat ",
+		"== installed providers = [\"boat\"] ",
+		"== v3 ended 0: current=v3 previous=v3 providers=boat ",
+		"== v5 ended 0: current=v5 previous=v3 providers=boat boxd ",
+		// a hand-edited installed name is counted, then left off the line no router could load
+		"== v6 ended 0: current=v6 previous=v5 providers=boat ",
+		"== v6 ended 0: current=v6 previous=v6 providers=boat ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	for _, line := range []string{
+		"config/router.toml lists provider Boxd, which is no provider name, so nothing was changed",
+		"warning: the providers line leaves out Boxd, which is no provider name",
+	} {
+		if !strings.Contains(out, line) {
+			t.Errorf("no run said %q:\n%s", line, out)
+		}
+	}
+	runs := strings.Split(log, "== ")[1:]
+	if len(runs) != 5 || strings.Count(out, "install_packages reached") != 4 {
+		t.Fatalf("want 5 runs, the refused one stopped before install_packages:\n%s\n%s", out, log)
+	}
+	if !strings.Contains(runs[3], " p=Boxd\n") || strings.Contains(runs[4], " p=Boxd\n") {
+		t.Errorf("want the hand-edited name counted once, then gone:\n%s", log)
+	}
+
+	// a pattern is no name, though the files it matches in / are spelled like names
+	out, log, err = guardRun(t, "providers = [\"boat\"]\n", "providers = [\"boat\", \"*\"]\n", nil)
+	if err == nil || !strings.Contains(out, "lists provider *, which is no provider name") ||
+		strings.Contains(out, "preflight reached") || log != "" {
+		t.Errorf("a pattern: err %v, want a refusal before any change:\n%s\n%s", err, out, log)
+	}
+}
+
+// TestDeployNarrowingKeepsADroppedProviderStillLive keeps a provider the old router placed on
+func TestDeployNarrowingKeepsADroppedProviderStillLive(t *testing.T) {
+	body := fullDeploy + `
+migrate() { [[ -z ${DURING:-} ]] || export "$DURING"; }
+printf 'providers = ["boat", "boxd"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat boxd\n' >"$deployed"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+export DURING=STUB_LIVE_boxd=1
+deploy v2
+export DURING="" STUB_LIVE_boxd=1
+deploy v3
+export STUB_LIVE_boxd=0 DURING=PG_DOWN=1
+deploy v3
+export DURING=""
+deploy v3
+`
+	out, log, err := deployScript(t, liveStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		// boxd had none live at the guard, then the old router-api placed there
+		"== v2 ended 0: current=v2 previous=v1 providers=boat boxd ",
+		"== v3 ended 1: current=v2 previous=v1 providers=boat boxd ",
+		// the count after check.sh fails, so the line keeps boxd
+		"== v3 ended 0: current=v3 previous=v2 providers=boat boxd ",
+		"== v3 ended 0: current=v3 previous=v3 providers=boat ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	for _, line := range []string{
+		"warning: provider boxd, which v2 dropped, still has live placements: 1.",
+		"drops provider boxd, which still has live placements: 1.",
+		"warning: the live placements of provider boxd, which v3 dropped, cannot be counted",
+		"deployed v2",
+	} {
+		if !strings.Contains(out, line) {
+			t.Errorf("no run said %q:\n%s", line, out)
+		}
+	}
+	runs := strings.Split(log, "== ")[1:]
+	if len(runs) != len(want) {
+		t.Fatalf("the log holds %d runs, want %d:\n%s", len(runs), len(want), log)
+	}
+	// the guard and the count after check.sh each ask for boxd, the refusal only the guard
+	for i, n := range []int{2, 1, 2, 2} {
+		got := 0
+		for l := range strings.SplitSeq(runs[i], "\n") {
+			if strings.HasPrefix(l, "psql ") && strings.HasSuffix(l, " p=boxd") {
+				got++
+			}
+		}
+		if got != n {
+			t.Errorf("run %d counted boxd %d times, want %d:\n%s", i+1, got, n, runs[i])
+		}
+	}
+}
+
+// TestDeployGuardReadsEveryListSpelling reads a list without spaces and refuses a missing one
+func TestDeployGuardReadsEveryListSpelling(t *testing.T) {
+	out, log, err := guardRun(t, "providers = [\"boat\",\"boxd\",\"self\"]\n",
+		"providers = [\"boat\",\"self\"]\n", map[string]string{"STUB_LIVE": "3"})
+	if err == nil || !strings.Contains(out, "provider boxd, which still has live placements: 3.") ||
+		strings.Contains(log, " p=boat") || strings.Contains(log, " p=self") {
+		t.Errorf("commas alone: err %v, want boxd counted and refused:\n%s\n%s", err, out, log)
+	}
+	// with no providers list the router serves its default list, which the guard cannot see
+	for name, tc := range map[string]struct{ installed, next, want string }{
+		"installed": {"[previews]\nproviders = [\"boat\"]\n", "providers = [\"boat\"]\n",
+			"router.toml has no providers list on one line, so nothing was changed"},
+		"bundle": {"providers = [\"boat\"]\n", "[previews]\nproviders = [\"boat\"]\n",
+			"config/router.toml has no providers list on one line, so nothing was changed"},
+	} {
+		out, log, err := guardRun(t, tc.installed, tc.next, nil)
+		if err == nil || !strings.Contains(out, tc.want) || log != "" ||
+			strings.Contains(out, "preflight reached") {
+			t.Errorf("%s list missing: err %v, want %q:\n%s\n%s", name, err, tc.want, out, log)
+		}
+	}
+}
+
+// TestWriteDeployedLeavesTheOldFileWhole stops a write before its move and checks nothing changed
+func TestWriteDeployedLeavesTheOldFileWhole(t *testing.T) {
+	body := `
+deployed=$T/etc/deployed
+mkdir -p "$T/etc"
+printf 'current=v1\nprevious=v0\nproviders=boat\n' >"$deployed"
+mv() { echo "mv refused" >&2; return 1; }
+(write_deployed v2 v1 "boat self") && echo "the write went on"
+printf '== %s\n' "$(tr '\n' ' ' <"$deployed")"
+ls "$T/etc"
+unset -f mv
+write_deployed v2 v1 "boat Self self"
+printf '== %s\n' "$(tr '\n' ' ' <"$deployed")"
+stat -c '%a' "$deployed" 2>/dev/null || stat -f '%Lp' "$deployed"
+ls "$T/etc"
+`
+	out, _, err := deployScript(t, nil, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		"== current=v1 previous=v0 providers=boat ",
+		"== current=v2 previous=v1 providers=boat self ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the file read\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	if strings.Contains(out, "the write went on") || strings.Contains(out, "deployed.") ||
+		!strings.Contains(out, "\n644\n") ||
+		!strings.Contains(out, "leaves out Self, which is no provider name") {
+		t.Errorf("want a refused write, no temp file left, mode 644 and Self left out:\n%s", out)
 	}
 }
 

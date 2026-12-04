@@ -152,10 +152,12 @@ func (f selfFile) read(d selfFile) (Self, error) {
 // selfGatewayRange holds a VM's gateway, the host end of its tap at 169.254.0.22 (spec 3.7)
 var selfGatewayRange = netip.MustParsePrefix("169.254.0.0/16")
 
-// checkSelfAllow refuses a harden_allow entry that reaches the host, by the VM's gateway range or
-// by the server's address when addr names one, since harden accepts every allow before any block
+// selfSlotRange holds every slot's veth pair, whose even end is an address of the host (spec 3.7)
+var selfSlotRange = netip.MustParsePrefix("10.12.0.0/16")
+
+// checkSelfAllow refuses an entry reaching the host, as harden accepts every allow before any block
 func checkSelfAllow(allow []string, addr string) error {
-	closed := []netip.Prefix{selfGatewayRange}
+	closed := []netip.Prefix{selfGatewayRange, selfSlotRange}
 	if host, _, err := net.SplitHostPort(addr); err == nil {
 		if a, err := netip.ParseAddr(host); err == nil {
 			a = a.WithZone("").Unmap()

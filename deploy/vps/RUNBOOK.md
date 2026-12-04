@@ -972,7 +972,8 @@ steps:
 Every shipped bundle stays in `~/bugnet-deploy/<version>/` on the VPS, and
 `/etc/bugnet/deployed` holds `current=<v>`, `previous=<old>` and, from bundles that carry the
 provider guard, `providers=<every provider a router may serve>`: the last deploy that passed
-`check.sh` narrows it to its list, and a deploy that failed since leaves its own list added.
+`check.sh` narrows it to its list, keeping a dropped provider that still has a live placement, and
+a deploy that failed once it began installing its configs leaves its own list added.
 Deploy the old bundle again; it rolls every unit and puts back that version's settings:
 
 ```sh
@@ -981,6 +982,12 @@ cd ~/bugnet-deploy/<old> && sudo ./deploy.sh <old> ./bin
 
 The last line must be `deploy.sh: deployed <old>`. A version that is already running gets a fresh
 instance named `<old>_r<timestamp>`.
+
+A deploy that drops a provider stops before any change while that provider has a live placement,
+and a deploy that passes warns when the old router-api placed there during it, keeping the
+provider on the `providers=` line. Either way, fix forward: put the provider back in
+`config/router.toml` and ship that, so the router can reach and end those placements, then drop it
+again once they have ended. The next deploy counts them again.
 
 Across a database migration: the old bundle's `deploy.sh` runs the old `router-api migrate`,
 which applies nothing, because goose skips versions newer than the ones it ships. The old code

@@ -15,8 +15,9 @@
 # Every step is idempotent. It never prints a secret. RUNBOOK.md is the order of operations. A
 # deploy, a rollback included, stops before any change when its config/router.toml drops a
 # provider that still has live placements (spec 8.2), against the installed list and the
-# providers line of /etc/bugnet/deployed, which a deploy widens by its list before any change and
-# narrows to its list once check.sh passes. A test sources this file for its functions.
+# providers line of /etc/bugnet/deployed, which a deploy widens by its list before it installs its
+# configs and narrows to its list once check.sh passes, keeping a dropped provider still live. A
+# test sources this file for its functions.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -100,14 +101,18 @@ toml_get() {
 		}' "$1"
 }
 
-# providers_of prints the providers a router.toml lists, one a line, and fails on a list that is
-# not on one line, so a guard never reads a list it cannot see whole
+# providers_of prints the providers a router.toml lists, one a line, split at commas and spaces. It
+# fails on a list that is not on one line, and on a missing one, for which the router serves its
+# default list, so a guard never reads a list it cannot see whole
 providers_of() {
 	local v
 	v=$(toml_get "$1" "" providers | sed 's/[[:space:]]*$//')
-	[[ -z $v || $v =~ ^\[[^]]*\]$ ]] || return 1
-	tr -d "[]\"'," <<<"$v" | tr -s '[:space:]' '\n' | sed '/^$/d'
+	[[ $v =~ ^\[[^]]*\]$ ]] || return 1
+	tr -d "[]\"'" <<<"$v" | tr -s ',[:space:]' '\n' | sed '/^$/d'
 }
+
+# provider_name matches each spelling a provider name may take, every name the router knows included
+provider_name='^[a-z0-9][a-z0-9_-]*$'
 
 #### Inputs
 
@@ -170,9 +175,23 @@ last_providers() {
 	[[ -f $deployed ]] || return 0
 	read -ra names <<<"$(env_value "$deployed" providers)"
 	for p in "${names[@]}"; do
-		[[ $p =~ ^[a-z0-9][a-z0-9_-]*$ ]] || return 1
+		[[ $p =~ $provider_name ]] || return 1
 		printf '%s\n' "$p"
 	done
+}
+
+# bundle_providers prints the providers config/router.toml lists, one a line, and dies on a list
+# providers_of cannot read or an entry no provider name could be, before any change
+bundle_providers() {
+	local v p
+	v=$(providers_of "$here/config/router.toml") ||
+		die "config/router.toml has no providers list on one line, so nothing was changed"
+	while read -r p; do
+		[[ -z $p || $p =~ $provider_name ]] ||
+			die "config/router.toml lists provider $p, which is no provider name, so nothing" \
+				"was changed"
+	done <<<"$v"
+	[[ -z $v ]] || printf '%s\n' "$v"
 }
 
 # known_providers prints every provider a router may serve before this deploy, one a line, the
@@ -181,42 +200,59 @@ known_providers() {
 	local old="" last
 	if [[ -f $etc/router.toml ]]; then
 		old=$(providers_of "$etc/router.toml") ||
-			die "cannot read providers in $etc/router.toml on one line, so nothing was changed"
+			die "$etc/router.toml has no providers list on one line, so nothing was changed"
 	fi
 	last=$(last_providers) ||
 		die "cannot read providers in $deployed, so nothing was changed"
 	printf '%s\n%s\n' "$old" "$last" | sed '/^$/d' | sort -u
 }
 
-# remember_providers sets the providers line of $deployed to $1 and keeps every other line, through
-# a new file moved into place
-remember_providers() {
-	local tmp
-	tmp=$(mktemp "$deployed.XXXXXX")
-	if [[ -f $deployed ]] && ! sed '/^providers=/d' "$deployed" >"$tmp"; then
+# write_deployed replaces $deployed with current $1, previous $2 and the providers of $3 through a
+# new file moved into place, so a deploy stopped midway leaves the old file or the new one whole.
+# It leaves out an entry no provider name could be, which no router loads, so the line stays one
+# its reader takes
+write_deployed() {
+	local tmp p names=() kept=()
+	read -ra names <<<"$3"
+	for p in "${names[@]}"; do
+		if [[ $p =~ $provider_name ]]; then
+			kept+=("$p")
+		else
+			say "warning: the providers line leaves out $p, which is no provider name"
+		fi
+	done
+	tmp=$(mktemp "$deployed.XXXXXX") || die "cannot write $deployed"
+	if ! printf 'current=%s\nprevious=%s\nproviders=%s\n' "$1" "$2" "${kept[*]}" >"$tmp" ||
+		! chmod 0644 "$tmp" || ! mv -f "$tmp" "$deployed"; then
 		rm -f "$tmp"
-		die "cannot read $deployed to rewrite its providers line"
+		die "cannot write $deployed"
 	fi
-	printf 'providers=%s\n' "$1" >>"$tmp"
-	chmod 0644 "$tmp"
-	mv -f "$tmp" "$deployed"
 }
 
-# guard_providers refuses a bundle whose providers drop one that still has live placements,
-# since without it the router can neither reach nor end them (spec 8.2). The live list is the
-# installed router.toml's and the providers line's together, since a deploy that fails leaves a
-# router-api placing on a provider the installed file may no longer list, and the line keeps every
-# list a router of a failed deploy may serve. It compares the lists first and counts only for a
-# dropped provider, so a rollback that drops none needs no database
+# remember_providers sets the providers line of $deployed to $1, keeping current and previous
+remember_providers() {
+	local cur="" prev=""
+	if [[ -f $deployed ]]; then
+		if ! cur=$(env_value "$deployed" current) || ! prev=$(env_value "$deployed" previous); then
+			die "cannot read $deployed to rewrite its providers line"
+		fi
+	fi
+	write_deployed "$cur" "$prev" "$1"
+}
+
+# guard_providers refuses a bundle whose providers, the list $1, drop one that still has live
+# placements, since without it the router can neither reach nor end them (spec 8.2). The live list
+# is the installed router.toml's and the providers line's together, since a deploy that fails
+# leaves a router-api placing on a provider the installed file may no longer list, and the line
+# keeps every list a router of a failed deploy may serve. It compares the lists first and counts
+# only for a dropped provider, so a rollback that drops none needs no database
 guard_providers() {
-	local old new p n dropped=()
+	local old p n dropped=()
 	old=$(known_providers) || exit 1
 	[[ -n $old ]] || return 0
-	new=$(providers_of "$here/config/router.toml") ||
-		die "cannot read providers in config/router.toml on one line, so nothing was changed"
-	for p in $old; do
-		grep -qxF "$p" <<<"$new" || dropped+=("$p")
-	done
+	while read -r p; do
+		[[ " $1 " == *" $p "* ]] || dropped+=("$p")
+	done <<<"$old"
 	((${#dropped[@]} > 0)) || return 0
 	for p in "${dropped[@]}"; do
 		n=$(live_placements "$p") ||
@@ -244,7 +280,7 @@ preflight() {
 		done
 	done
 	providers=$(providers_of "$here/config/router.toml") ||
-		die "cannot read providers in config/router.toml on one line"
+		die "config/router.toml has no providers list on one line"
 	for p in $providers; do
 		n=${provider_env[$p]:-}
 		[[ -z $n ]] || has_name "$etc/router.env" "$n" || missing+=("$n in $etc/router.env")
@@ -730,15 +766,14 @@ cmd_deploy() {
 	# psql and runuser start in the working directory, which a service user may not enter
 	cd /
 	check_bundle
-	guard_providers
-	preflight
-	# The bundle's list, preflight having read it whole, and every list a router may serve once
-	# this deploy changes anything, which the providers line keeps until a deploy passes check.sh
+	# The bundle's list, read whole and checked as names before any change
 	local listed wide
-	listed=$(providers_of "$here/config/router.toml" | paste -sd' ' -)
+	listed=$(bundle_providers | paste -sd' ' -) || exit 1
+	guard_providers "$listed"
+	preflight
+	# Every list a router may serve once this deploy installs its configs
 	wide=$({ known_providers && tr ' ' '\n' <<<"$listed"; } | sed '/^$/d' | sort -u |
 		paste -sd' ' -) || exit 1
-	remember_providers "$wide"
 	install_packages
 	install_backup
 	backup_database
@@ -746,6 +781,9 @@ cmd_deploy() {
 	install_postgres
 	install_valkey
 	install_binaries
+	# From install_configs on a router may read the bundle's list, so the line keeps it from here
+	# until a deploy passes check.sh
+	remember_providers "$wide"
 	install_configs
 	install_units
 	install_haproxy
@@ -766,14 +804,30 @@ cmd_deploy() {
 	fi
 	flip_current router edge ssh egress
 	restart_worker
-	printf 'current=%s\nprevious=%s\nproviders=%s\n' "$version" "$previous" "$wide" >"$deployed"
+	write_deployed "$version" "$previous" "$wide"
 	warm_names
 	say "running check.sh"
 	if ! "$opt/check.sh"; then
 		die "check.sh failed, so the deploy failed. $version serves; to go back, run" \
 			"deploy.sh ${previous:-<old version>} with that version's bundle"
 	fi
-	remember_providers "$listed"
+	# The old router-api placed until roll stopped it, so a dropped provider it placed on stays on
+	# the line, and the next deploy that drops it refuses
+	local still=$listed p n all=()
+	read -ra all <<<"$wide"
+	for p in "${all[@]}"; do
+		[[ " $listed " != *" $p "* ]] || continue
+		if ! n=$(live_placements "$p"); then
+			say "warning: the live placements of provider $p, which $version dropped, cannot be" \
+				"counted, so the providers line keeps $p"
+			still+=" $p"
+		elif ((n > 0)); then
+			say "warning: provider $p, which $version dropped, still has live placements: $n." \
+				"No router reaches them, so the providers line keeps $p. Fix forward (RUNBOOK 10.1)"
+			still+=" $p"
+		fi
+	done
+	remember_providers "$still"
 	say "deployed $version"
 }
 
