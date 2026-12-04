@@ -23,7 +23,8 @@ marker=$state/lab-open
 save=$state/nft-revert
 current=/opt/bugnet/host/current
 revert=bugnet-host-nft-revert
-core_cgroup=0::/system.slice/bugnet-host.service/
+# every VM runs in a scope of its own under bugnet-vms.slice, never in the core's unit (R7)
+vm_scopes=0::/bugnet.slice/bugnet-vms.slice/bugnet-vm-
 lab_taps='labtap*'
 mining_src=${BUGNET_MINING_POOLS:-$here/../vps/config/mining-pools.txt}
 daemon_units=(bugnet-host.service bugnet-host-relay.socket bugnet-host-relay.service
@@ -172,10 +173,10 @@ ufw_active() {
 	ufw status 2>/dev/null | grep '^Status: active' >/dev/null
 }
 
-# stray_firecracker prints the pids of firecracker processes outside the core's cgroup
+# stray_firecracker prints the pids of firecracker processes outside the VM scopes
 stray_firecracker() {
-	ps -ww -eo pid=,comm=,cgroup= 2>/dev/null | awk -v core="$core_cgroup" '
-		$2 == "firecracker" && index($NF, core) != 1 { printf "%s%s", sep, $1; sep = " " }'
+	ps -ww -eo pid=,comm=,cgroup= 2>/dev/null | awk -v vms="$vm_scopes" '
+		$2 == "firecracker" && index($NF, vms) != 1 { printf "%s%s", sep, $1; sep = " " }'
 }
 
 # check_mining_list fails unless mining-pools.txt holds IPv4 addresses or ranges, at most 10,000
@@ -710,7 +711,7 @@ lab_close() {
 	local pids g
 	pids=$(stray_firecracker)
 	[[ -z $pids ]] ||
-		die "firecracker $pids runs outside bugnet-host, stop it with /opt/lab/scripts/stopvms.sh"
+		die "firecracker $pids runs outside the VM scopes, stop it with /opt/lab/scripts/stopvms.sh"
 	lab=0
 	plan_rules
 	install_rules

@@ -1003,9 +1003,13 @@ func TestCheckHostFailsOnStrayFirecracker(t *testing.T) {
 		{"1 systemd 0::/init.scope\n" +
 			"4242 firecracker 0::/user.slice/user-1000.slice/session-3.scope",
 			"fail firecracker-outside-core: ", false},
-		{"4243 firecracker 0::/system.slice/bugnet-host.service.evil/vm", "fail ", false},
-		{"4244 firecracker 0::/system.slice/bugnet-host.service", "fail ", false},
-		{"4245 firecracker 0::/system.slice/bugnet-host.service/vms/vm-0123/fc\n" +
+		{"4243 firecracker 0::/bugnet.slice/bugnet-vms.slice.evil/bugnet-vm-s7.scope/vmm",
+			"fail ", false},
+		{"4244 firecracker 0::/bugnet.slice/bugnet-vms.slice", "fail ", false},
+		// R7 moved every VM out of the core's unit, so a VMM left there is a stray
+		{"4247 firecracker 0::/system.slice/bugnet-host.service/vms/vm-0123/fc", "fail ", false},
+		{"4248 firecracker 0::/bugnet.slice/bugnet-vms.slice/other.scope/vmm", "fail ", false},
+		{"4245 firecracker 0::/bugnet.slice/bugnet-vms.slice/bugnet-vm-s7.scope/vmm\n" +
 			"4246 sshd 0::/system.slice/ssh.service", "ok firecracker-outside-core", true},
 	} {
 		ps := "cat <<'EOF'\n" + tc.ps + "\nEOF"

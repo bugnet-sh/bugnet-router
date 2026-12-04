@@ -22,7 +22,8 @@ etc=/etc/bugnet-host
 nftdir=$etc/nftables
 current=/opt/bugnet/host/current
 revert=bugnet-host-nft-revert
-core_cgroup=0::/system.slice/bugnet-host.service/
+# every VM runs in a scope of its own under bugnet-vms.slice, never in the core's unit (R7)
+vm_scopes=0::/bugnet.slice/bugnet-vms.slice/bugnet-vm-
 units=(bugnet-host.service bugnet-host-relay.socket bugnet-host-relay.service
 	bugnet-host-logs.service 'run-bugnet\x2dhost-jail.mount')
 old_templates='run-bugnet\x2dhost-templates.mount'
@@ -497,8 +498,8 @@ check_ipv6_listeners() {
 
 check_firecracker_outside_core() {
 	local stray
-	stray=$(ps -ww -eo pid=,comm=,cgroup= 2>/dev/null | awk -v core="$core_cgroup" '
-		$2 == "firecracker" && index($NF, core) != 1 {
+	stray=$(ps -ww -eo pid=,comm=,cgroup= 2>/dev/null | awk -v vms="$vm_scopes" '
+		$2 == "firecracker" && index($NF, vms) != 1 {
 			printf "%spid %s in %s", sep, $1, $NF; sep = ", "
 		}')
 	if [[ -n $stray ]]; then
