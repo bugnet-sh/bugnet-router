@@ -3,6 +3,7 @@ package window
 import (
 	"errors"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,6 +44,9 @@ func TestNextWindow(t *testing.T) {
 		{"a local evening that is already tuesday in UTC",
 			time.Date(2026, 12, 7, 23, 30, 0, 0, time.FixedZone("minus5", -5*3600)), tuesday4,
 			at(15, 4, 0, 0)},
+		{"a wednesday at plus 14 that is still tuesday in UTC before the window",
+			time.Date(2026, 12, 9, 1, 0, 0, 0, time.FixedZone("plus14", 14*3600)),
+			Window{Day: time.Tuesday, At: 20 * time.Hour}, at(8, 20, 0, 0)},
 	}
 	for _, c := range cases {
 		got := Next(c.now, c.w)
@@ -68,6 +72,8 @@ func TestNextWindowOutOfRange(t *testing.T) {
 		{Window{Day: time.Tuesday - 7, At: 4 * time.Hour}, at(8, 4, 0, 0)},
 		{Window{Day: time.Tuesday, At: 28 * time.Hour}, at(8, 4, 0, 0)},
 		{Window{Day: time.Tuesday, At: -20 * time.Hour}, at(8, 4, 0, 0)},
+		// math.MaxInt is a sunday, and only the modulo keeps its weekday sum from overflowing
+		{Window{Day: math.MaxInt, At: 4 * time.Hour}, at(13, 4, 0, 0)},
 	}
 	now := at(7, 16, 0, 0)
 	for _, c := range cases {
@@ -230,20 +236,31 @@ func TestReadReleaseRefusesOtherFiles(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	refusesAtOnce(t, "a FIFO with no writer", fifo)
+	// the test holds both ends, so the FIFO has a writer that never writes
+	held, err := os.OpenFile(fifo, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
+	refusesAtOnce(t, "a FIFO with a silent writer", fifo)
+	refusesAtOnce(t, "a directory", dir)
+}
+
+// refusesAtOnce fails the test unless ReadRelease on path returns an error within 5 s
+func refusesAtOnce(t *testing.T, name, path string) {
+	t.Helper()
 	done := make(chan error, 1)
 	go func() {
-		_, err := ReadRelease(fifo)
+		_, err := ReadRelease(path)
 		done <- err
 	}()
 	select {
 	case err := <-done:
 		if err == nil {
-			t.Error("a FIFO reads as a release")
+			t.Errorf("%s reads as a release", name)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("ReadRelease on a FIFO with no writer still blocks after 5 s")
-	}
-	if r, err := ReadRelease(dir); err == nil {
-		t.Errorf("a directory reads as %+v", r)
+		t.Fatalf("ReadRelease on %s still blocks after 5 s", name)
 	}
 }

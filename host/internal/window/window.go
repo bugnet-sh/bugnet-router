@@ -27,8 +27,7 @@ const (
 	daysInWeek = 7
 )
 
-// Next is the first window time after now, in UTC, never now itself
-// Day counts modulo a week and At modulo a day, so a window out of range still gives a time
+// Next is the first window time in UTC after now, with Day modulo a week and At modulo a day
 func Next(now time.Time, w Window) time.Time {
 	now = now.UTC()
 	wd := ((int(w.Day) % daysInWeek) + daysInWeek) % daysInWeek
@@ -43,15 +42,15 @@ func Next(now time.Time, w Window) time.Time {
 }
 
 // Pending is true while a reboot is required or a live VM runs a Firecracker before securityFC
-// securityFC is the newest security release ship-host has shipped, empty when there is none
-// A version that does not parse counts as older, so an unreadable one keeps the window pending
 func Pending(rebootRequired bool, securityFC string, liveFC []string) bool {
 	if rebootRequired {
 		return true
 	}
+	// an empty securityFC means ship-host has shipped no security release
 	if securityFC == "" {
 		return false
 	}
+	// a version that does not parse counts as older, so an unreadable one keeps the window pending
 	if _, ok := parseVersion(securityFC); !ok {
 		return true
 	}
@@ -80,15 +79,14 @@ type Release struct {
 // maxReleaseBytes caps the release file, which holds one short object
 const maxReleaseBytes = 64 << 10
 
-// ReadRelease reads the release file, refusing one that is too large or not one whole release
-// A missing file gives an error that is fs.ErrNotExist, so the caller can tell fcwatch never ran
-// The open never blocks and only a regular file is read, so a FIFO cannot stall the core's sweep
+// ReadRelease reads one whole release, and a missing file gives an error that is fs.ErrNotExist
 func ReadRelease(path string) (Release, error) {
+	// the open never blocks and only a regular file is read, so a FIFO cannot stall the sweep
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return Release{}, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	if st, err := f.Stat(); err != nil {
 		return Release{}, err
 	} else if !st.Mode().IsRegular() {
@@ -121,10 +119,10 @@ func ReadRelease(path string) (Release, error) {
 }
 
 // CompareVersions orders versions such as v1.18.0 by major, minor and patch, a leading v allowed
-// A version that does not parse sorts before every one that does, and two such compare as text
 func CompareVersions(a, b string) int {
 	va, okA := parseVersion(a)
 	vb, okB := parseVersion(b)
+	// a version that does not parse sorts before every one that does
 	switch {
 	case okA && okB:
 		return cmp.Or(cmp.Compare(va[0], vb[0]), cmp.Compare(va[1], vb[1]),
@@ -134,6 +132,7 @@ func CompareVersions(a, b string) int {
 	case okB:
 		return -1
 	}
+	// two that do not parse compare as text, so the order stays total
 	return strings.Compare(a, b)
 }
 
