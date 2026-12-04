@@ -321,7 +321,8 @@ var freshHost = map[string]string{
 // commands a dry run must never start
 var forbidden = []string{"apt-get", "swapoff", "useradd", "groupadd", "usermod", "gpasswd",
 	"modprobe", "systemd-run", "systemd-tmpfiles", "install", "rm", "rmdir", "mv", "cp", "mkdir",
-	"chmod", "chown", "ln", "tee", "touch", "mount", "umount", "logger", "bugnet-hostctl"}
+	"chmod", "chown", "ln", "tee", "touch", "mount", "umount", "logger", "bugnet-hostctl",
+	"udevadm"}
 
 // nftFake lists a table as the text loaded into it, the live one being the file $NFT_LIVE names
 // A scratch netns lists what its nft -f loaded, with includes read under the fake root
@@ -709,6 +710,50 @@ func TestMiningPoolsFile(t *testing.T) {
 	}
 }
 
+func TestUdevKeepsOffThinDevices(t *testing.T) {
+	rule := read(t, "56-bugnet-thin.rules")
+	joined := strings.ReplaceAll(rule, "\\\n", "")
+	for _, want := range []string{`ENV{DM_NAME}=="bugnet-thin*"`,
+		`ENV{DM_UDEV_DISABLE_DISK_RULES_FLAG}="1"`, `ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"`,
+		`OPTIONS:="nowatch"`} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("56-bugnet-thin.rules lacks %s", want)
+		}
+	}
+	const path = "/etc/udev/rules.d/56-bugnet-thin.rules"
+	out := dryRun(t, fixture(t, nil), nil)
+	if got := afterWrite(out, path); got+"\n" != rule {
+		t.Errorf("the dry run does not install the rule as shipped:\n%s", got)
+	}
+	ls := lines(out)
+	if !has(ls, "+ udevadm control --reload") || index(ls, "+ udevadm control --reload") <
+		index(ls, "+ write "+path+" (0644 root:root)") {
+		t.Errorf("the dry run does not reload udev after the rule:\n%s", out)
+	}
+	same := fixture(t, map[string]string{strings.TrimPrefix(path, "/"): rule})
+	if out := dryRun(t, same, nil); strings.Contains(out, path) ||
+		strings.Contains(out, "udevadm") {
+		t.Errorf("an installed rule is written or reloaded again:\n%s", out)
+	}
+
+	for _, tc := range []struct {
+		files map[string]string
+		want  string
+		pass  bool
+	}{
+		{map[string]string{strings.TrimPrefix(path, "/"): rule}, "ok udev-thin", true},
+		{map[string]string{strings.TrimPrefix(path, "/"): rule + "# edited\n"},
+			"fail udev-thin: ", false},
+		{nil, "fail udev-thin: " + path + " is missing", false},
+	} {
+		out, err := checkHost(t, fixture(t, tc.files), nil, "udev-thin")
+		if (err == nil) != tc.pass || !strings.Contains(out, tc.want) {
+			t.Errorf("check-host udev-thin passed %v, want %v and %q:\n%s", err == nil, tc.pass,
+				tc.want, out)
+		}
+	}
+}
+
 // setupFiles returns the rule files setup-host.sh installs, lab rules and marker when open
 func setupFiles(t *testing.T, open bool) map[string]string {
 	t.Helper()
@@ -1085,12 +1130,15 @@ func TestCheckHostNeedsShippedCopies(t *testing.T) {
 		"etc/systemd/system/bugnet-host-relay.service":     "",
 		"etc/systemd/system/bugnet-host-logs.service":      "",
 		`etc/systemd/system/run-bugnet\x2dhost-jail.mount`: "",
+		"etc/udev/rules.d/56-bugnet-thin.rules":            read(t, "56-bugnet-thin.rules"),
 	})
-	out, err := script(t, root, nil, alone, "sysctls", "unit-files", "host-table", "mining-pools")
+	out, err := script(t, root, nil, alone, "sysctls", "unit-files", "host-table", "mining-pools",
+		"udev-thin")
 	if err == nil {
 		t.Errorf("check-host passed with no shipped copies beside it:\n%s", out)
 	}
-	for _, it := range []string{"sysctls", "unit-files", "host-table", "mining-pools"} {
+	for _, it := range []string{"sysctls", "unit-files", "host-table", "mining-pools",
+		"udev-thin"} {
 		if !regexp.MustCompile(`(?m)^fail ` + it + `: .*shipped .*missing`).MatchString(out) {
 			t.Errorf("%s does not fail on a missing shipped copy:\n%s", it, out)
 		}

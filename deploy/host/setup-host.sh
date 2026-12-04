@@ -541,6 +541,14 @@ step_tunables() {
 	fi
 }
 
+# step_udev keeps udev from reading the thin pools' devices, whose bytes the VMs write (spec 3.6)
+step_udev() {
+	put /etc/udev/rules.d/56-bugnet-thin.rules 0644 root:root <"$here/56-bugnet-thin.rules"
+	if ((put_changed)); then
+		run udevadm control --reload
+	fi
+}
+
 # board_watchdog tells whether a watchdog other than softdog is registered
 board_watchdog() {
 	local f
@@ -686,6 +694,7 @@ setup() {
 	step_firewall
 	step_sysctl
 	step_tunables
+	step_udev
 	step_watchdog
 	step_users
 	step_units

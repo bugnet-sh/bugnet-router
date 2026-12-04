@@ -28,9 +28,9 @@ units=(bugnet-host.service bugnet-host-relay.socket bugnet-host-relay.service
 	bugnet-host-logs.service 'run-bugnet\x2dhost-jail.mount')
 old_templates='run-bugnet\x2dhost-templates.mount'
 items=(kernel swap chrony smartd needrestart ufw-off nftables host-table nft-revert sysctls ksm
-	thp kvm-halt-poll watchdog users uid-ranges state-dirs templates-dir mount-jail mining-pools
-	unit-files units pool ipv6-listeners firecracker-outside-core bugnet-groups lab-removed
-	unattended-upgrades)
+	thp kvm-halt-poll udev-thin watchdog users uid-ranges state-dirs templates-dir mount-jail
+	mining-pools unit-files units pool ipv6-listeners firecracker-outside-core bugnet-groups
+	lab-removed unattended-upgrades)
 failed=0
 scratch=
 
@@ -307,6 +307,16 @@ check_kvm_halt_poll() {
 		ok kvm-halt-poll
 	else
 		fail kvm-halt-poll "halt_poll_ns is ${v:-missing}, want 0"
+	fi
+}
+
+# check_udev_thin wants the rule that keeps udev off the VMs' disks, as shipped (spec 3.6)
+check_udev_thin() {
+	local why
+	if why=$(shipped_mismatch 56-bugnet-thin.rules /etc/udev/rules.d/56-bugnet-thin.rules); then
+		fail udev-thin "$why"
+	else
+		ok udev-thin
 	fi
 }
 
