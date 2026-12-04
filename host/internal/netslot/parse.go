@@ -10,8 +10,8 @@ import (
 	"strings"
 )
 
-// maxTop is how many destinations a reading keeps for the abuse evidence (S19)
-const maxTop = 16
+// MaxTop is how many destinations a reading keeps for the abuse evidence (S19)
+const MaxTop = 16
 
 // Counters is one reading of a slot's table, every count since the slot was set up
 // Unanswered attempts are SynOut less SynAckIn over a window, since nft cannot see ct timeouts
@@ -152,7 +152,7 @@ func parseCounters(counters, seen []byte) (Counters, error) {
 		}
 		return a.addr.Compare(b.addr)
 	})
-	for _, e := range elems[:min(len(elems), maxTop)] {
+	for _, e := range elems[:min(len(elems), MaxTop)] {
 		c.Top = append(c.Top, e.addr)
 	}
 	return c, nil

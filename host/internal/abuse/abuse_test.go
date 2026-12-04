@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"regexp"
 	"slices"
 	"sync"
 	"testing"
@@ -185,9 +186,15 @@ func TestScanDistinct(t *testing.T) {
 }
 
 func TestDistinctWindowIsTheSetTimeout(t *testing.T) {
-	// Distinct5m counts the slot's seen set, whose entries time out after 5 minutes
-	if w := settings(t).Detector.ScanDistinctWindow; w != 5*time.Minute {
-		t.Fatalf("scan_distinct_window %s, the seen set times out after 5m", w)
+	// Distinct5m counts the slot's seen set, so the setting is the timeout SlotRules writes
+	w := settings(t).Detector.ScanDistinctWindow
+	src := netslot.SlotRules(netslot.New(0, 512), netslot.Policy{})
+	found := regexp.MustCompile(`(?m)^\s*timeout (\S+)$`).FindAllStringSubmatch(src, -1)
+	if len(found) != 1 {
+		t.Fatalf("the slot table has %d set timeouts, want the seen set's one", len(found))
+	}
+	if got, err := time.ParseDuration(found[0][1]); err != nil || got != w {
+		t.Fatalf("the seen set times out after %s, scan_distinct_window is %s", found[0][1], w)
 	}
 }
 
@@ -519,17 +526,38 @@ func TestForgetStartsOver(t *testing.T) {
 func TestBaselineAfterAReset(t *testing.T) {
 	t.Run("a counter going back", func(t *testing.T) {
 		f := newFeed(t)
-		f.step(func(s *Sample) { s.C.SynOut, s.C.SynAckIn, s.C.Forged = 5000, 4990, 4 })
-		// the slot's table was built again, so its counters start over
+		// the last VM's drops, each short of its limit
+		f.step(func(s *Sample) {
+			s.C.SynOut, s.C.SynAckIn, s.C.Forged, s.C.Deny = 5000, 4990, 9, 45
+		})
+		// the slot was built again for the next VM without a Forget, so its counters start over
 		r := f.step(func(s *Sample) { s.C = netslot.Counters{SynOut: 300} })
 		if r.fired {
 			t.Fatalf("a rebuilt table fired %s", r.reason)
 		}
-		if r := f.step(func(s *Sample) { s.C.Forged += 6 }); r.fired {
-			t.Fatalf("4 and 6 forged drops across a rebuild fired %s", r.reason)
+		rebuilt := f.s.At
+		if r := f.step(func(s *Sample) { s.C.Forged, s.C.Deny = 10, 6 }); r.fired {
+			t.Fatalf("the next VM's 10 forged and 6 deny drops fired %s", r.reason)
 		}
-		if r := f.step(func(s *Sample) { s.C.Forged++ }); !r.fired || r.reason != "abuse_spoof" {
-			t.Fatalf("11 forged drops counted across a rebuild did not fire, got %q", r.reason)
+		r = f.step(func(s *Sample) { s.C.Forged++ })
+		if !r.fired || r.reason != "abuse_spoof" {
+			t.Fatalf("11 forged drops after a rebuild did not fire, got %q", r.reason)
+		}
+		if w := decode(t, r.evidence).WatchedSince; !w.Equal(rebuilt) {
+			t.Fatalf("watched since %s, want the rebuilt slot's first reading %s", w, rebuilt)
+		}
+	})
+	t.Run("a fired slot built again", func(t *testing.T) {
+		f := newFeed(t)
+		if r := f.step(func(s *Sample) { s.C.Forged = 11 }); r.reason != "abuse_spoof" {
+			t.Fatalf("11 forged drops fired %q, want abuse_spoof", r.reason)
+		}
+		// the slot was built again for the next VM without a Forget
+		if r := f.step(func(s *Sample) { s.C = netslot.Counters{} }); r.fired {
+			t.Fatalf("the next VM's first reading answered the last VM's %s", r.reason)
+		}
+		if r := f.step(func(s *Sample) { s.C.Forged = 10 }); r.fired {
+			t.Fatalf("10 forged drops on the rebuilt slot fired %s", r.reason)
 		}
 	})
 	t.Run("the clock going back", func(t *testing.T) {
@@ -543,6 +571,72 @@ func TestBaselineAfterAReset(t *testing.T) {
 			t.Fatalf("10 forged drops after the clock went back fired %s", r.reason)
 		}
 	})
+}
+
+func TestJitteredTicks(t *testing.T) {
+	cfg := settings(t).Detector
+	for _, rl := range []struct {
+		name, reason string
+		window       time.Duration
+		limit        int
+		add          func(s *Sample, n uint64)
+	}{
+		{"unanswered", "abuse_scan", cfg.ScanUnansweredWindow, cfg.ScanUnanswered,
+			func(s *Sample, n uint64) { s.C.SynOut += n }},
+		{"drops", "abuse_scan", cfg.ScanDropsWindow, cfg.ScanDrops,
+			func(s *Sample, n uint64) { s.C.Deny += n }},
+		{"mining", "abuse_mining", cfg.MiningWindow, cfg.MiningDrops,
+			func(s *Sample, n uint64) { s.C.Mining += n }},
+		{"forged", "abuse_spoof", cfg.SpoofWindow, cfg.SpoofDrops,
+			func(s *Sample, n uint64) { s.C.Forged += n }},
+	} {
+		ticks, limit := int(rl.window/cfg.Tick), uint64(rl.limit)
+		jitter := 10 * time.Millisecond
+		for _, tick := range []time.Duration{cfg.Tick - jitter, cfg.Tick, cfg.Tick + jitter} {
+			// after quiet ticks, first lands on the next tick and one more last ticks after
+			const quiet = 3
+			for _, tc := range []struct {
+				name       string
+				first      uint64
+				last, want int
+			}{
+				{"one over the limit inside the window", limit, ticks, ticks},
+				{"the limit inside the window", limit - 1, ticks, 0},
+				{"one over the limit a tick wider", limit, ticks + 1, 0},
+			} {
+				t.Run(fmt.Sprintf("%s/%s/%s", rl.name, tick, tc.name), func(t *testing.T) {
+					f := newFeed(t)
+					f.tick = tick
+					at, r := f.steps(quiet+tc.last, func(i int, s *Sample) {
+						switch i {
+						case quiet + 1:
+							rl.add(s, tc.first)
+						case quiet + tc.last:
+							rl.add(s, 1)
+						}
+					})
+					if tc.want == 0 {
+						if at != 0 {
+							t.Fatalf("fired %s at tick %d", r.reason, at)
+						}
+						return
+					}
+					wantFire(t, at, r, quiet+tc.want, rl.reason, rl.name)
+					// since is the window's start, or the first drop's earlier interval start
+					since := t0.Add(quiet * tick)
+					start := t0.Add(time.Duration(at)*tick - rl.window)
+					if start.Before(since) {
+						since = start
+					}
+					for _, x := range decode(t, r.evidence).Rules {
+						if x.Rule == rl.name && !x.Since.Equal(since) {
+							t.Fatalf("since %s, want %s", x.Since, since)
+						}
+					}
+				})
+			}
+		}
+	}
 }
 
 func TestSlotsApart(t *testing.T) {

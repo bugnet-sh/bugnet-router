@@ -14,9 +14,6 @@ import (
 	"github.com/bugnet-sh/bugnet-router/host/internal/records"
 )
 
-// maxTop is how many destinations the evidence keeps, as many as netslot.Read returns (S19)
-const maxTop = 16
-
 // Sample is one reading of a slot, its counters running totals since the slot's table was built
 type Sample struct {
 	At time.Time
@@ -31,13 +28,16 @@ type Sample struct {
 
 // Detector keeps each slot's counter deltas over the longest window, safe for concurrent use
 type Detector struct {
-	t       hostcfg.Detector
-	longest time.Duration
-	mu      sync.Mutex
-	slots   map[int]*watch
+	t hostcfg.Detector
+	// slack is how far before a window's start a step may begin and still count, half a tick
+	slack time.Duration
+	// keep is the age past which a step can count in no window and is dropped
+	keep  time.Duration
+	mu    sync.Mutex
+	slots map[int]*watch
 }
 
-// watch is what the detector holds for one slot since its first sample or its last Forget
+// watch is what the detector holds for one slot since its first sample, Forget or rebuild
 type watch struct {
 	since time.Time
 	prev  Sample
@@ -61,8 +61,9 @@ type fire struct {
 
 // New returns a detector on thresholds t, each rule firing once its count passes the value
 func New(t hostcfg.Detector) *Detector {
+	slack := t.Tick / 2
 	longest := max(t.ScanUnansweredWindow, t.ScanDropsWindow, t.MiningWindow, t.SpoofWindow)
-	return &Detector{t: t, longest: longest, slots: map[int]*watch{}}
+	return &Detector{t: t, slack: slack, keep: longest + slack, slots: map[int]*watch{}}
 }
 
 // Observe adds slot's sample and reports the first rule it passes, with the evidence to record
@@ -77,20 +78,21 @@ func (d *Detector) Observe(
 		// the first sample after New or Forget is the baseline the next one's deltas start from
 		w = &watch{since: s.At}
 		d.slots[slot] = w
+	case wentBack(w.prev.C, s.C):
+		// counters only go back when the slot was built again for a new VM, so nothing carries over
+		w = &watch{since: s.At}
+		d.slots[slot] = w
 	case w.fired != nil:
-		// a fired slot answers its first fire until Forget, so a retried destroy reads the same
+		// a fired slot answers its first fire until Forget, so a retried destroy writes the same
 		return w.fired.reason, slices.Clone(w.fired.evidence), true
 	case !s.At.After(w.prev.At):
 		// a clock that went back leaves no interval to place the deltas in
 		w.steps, w.run = nil, 0
-	case wentBack(w.prev.C, s.C):
-		// a rebuilt table starts its counters over, so this sample is a new baseline
-		w.run = 0
 	default:
 		d.add(w, s)
 	}
 	w.prev = s
-	cut := s.At.Add(-d.longest)
+	cut := s.At.Add(-d.keep)
 	i := 0
 	for i < len(w.steps) && w.steps[i].from.Before(cut) {
 		i++
@@ -160,19 +162,24 @@ type rule struct {
 // rules reads every detector at sample s
 func (d *Detector) rules(w *watch, s Sample) []rule {
 	t := d.t
-	// a window counts only the steps whose whole interval lies inside it
+	// a window counts steps starting up to half a tick before it, so a late tick keeps its oldest
 	sum := func(window time.Duration, of func(step) int64) rule {
-		from := s.At.Add(-window)
-		var n int64
+		r := rule{Since: s.At.Add(-window)}
+		edge := r.Since.Add(-d.slack)
 		for _, st := range w.steps {
-			if !st.from.Before(from) {
-				n += of(st)
+			if st.from.Before(edge) {
+				continue
+			}
+			r.Count += of(st)
+			// a step counted from before the window moves Since back, at most slack early
+			if st.from.Before(r.Since) {
+				r.Since = st.from
 			}
 		}
-		if from.Before(w.since) {
-			from = w.since
+		if r.Since.Before(w.since) {
+			r.Since = w.since
 		}
-		return rule{Count: n, Since: from}
+		return r
 	}
 	over := func(r rule, name, reason string, limit int) rule {
 		r.Rule, r.Reason, r.Limit, r.Fired = name, reason, int64(limit), r.Count > int64(limit)
@@ -235,7 +242,7 @@ func (d *Detector) evidence(w *watch, s Sample, reason string, rules []rule) evi
 	if len(top) == 0 {
 		top = s.C.Top
 	}
-	top = slices.Clone(top[:min(len(top), maxTop)])
+	top = slices.Clone(top[:min(len(top), netslot.MaxTop)])
 	if top == nil {
 		top = []netip.Addr{}
 	}
@@ -261,7 +268,7 @@ type Assignment struct {
 	From, To time.Time
 }
 
-// Whois names the one VM whose slot's port block held port at that time, never a guess
+// Whois names the one VM whose slot held port at that time, under the max_vms then in force
 func Whois(port int, at time.Time, maxVMs int, history []Assignment) (string, bool) {
 	n, ok := netslot.SlotOfPort(port, maxVMs)
 	if !ok {
