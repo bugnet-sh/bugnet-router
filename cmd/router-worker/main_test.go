@@ -268,8 +268,7 @@ func TestRedriveOutboxNeedsOnlyDatabaseURL(t *testing.T) {
 	}
 }
 
-// TestMainsSetDeadlineCheck gives the worker's saga the deadline check, which a deployment with
-// self in providers refuses to start without
+// TestMainsSetDeadlineCheck gives the worker's saga the deadline check that self requires
 func TestMainsSetDeadlineCheck(t *testing.T) {
 	cfg := config.Config{Providers: []string{"boat", "self"}}
 	d, err := withDeadlineCheck(saga.Deps{}, cfg)

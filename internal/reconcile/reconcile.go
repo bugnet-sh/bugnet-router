@@ -194,8 +194,7 @@ func (r *Reconciler) recheck(ctx context.Context, p store.Placement, after time.
 	return nil
 }
 
-// act ends the placement with e for the verdict, the end holding its wallet actions when the guard
-// says one provider incident is behind it
+// act ends p with e, the end holding its wallet actions when one provider incident is behind it
 func (r *Reconciler) act(ctx context.Context, p store.Placement, e saga.End, v Verdict) error {
 	ended := p.State == store.PlacementTerminated || p.State == store.PlacementFailed
 	end := func(e saga.End) error {

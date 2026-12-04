@@ -26,8 +26,7 @@ import (
 // deadlineCheck is the saga's check of a placement its deadline ends
 type deadlineCheck = func(context.Context, store.Placement) (saga.End, bool, error)
 
-// selfEnv is endEnv with a correlated maximum no test reaches, so only the outage flag lifts the
-// daily cap, and the deadline check given
+// selfEnv is endEnv with a correlated maximum no test reaches and the deadline check given
 func selfEnv(t *testing.T, clk *clock, prov provider.Provider, check deadlineCheck) *env {
 	t.Helper()
 	if prov == nil {
@@ -43,8 +42,7 @@ func selfEnv(t *testing.T, clk *clock, prov provider.Provider, check deadlineChe
 	}, prov)
 }
 
-// selfWindow starts a 60-minute window paid by payer, its order then repriced to amount for
-// 3,600 s, what a self size costs an hour
+// selfWindow starts a 60-minute window paid by payer, its order repriced to amount for the hour
 func (e *env) selfWindow(t *testing.T, order, payer string, amount int64) store.Placement {
 	t.Helper()
 	c := windowFor(smallPkg, order, 6*smallPrice, 60)
@@ -148,7 +146,7 @@ func TestOutageReplacesTerminatingDeadline(t *testing.T) {
 	ctx := t.Context()
 	p := e.selfWindow(t, "order-1", payerA, 9200)
 	// The host reboots 52 minutes in, and the deadline end cannot destroy the VM while it is down
-	clk.Advance(55 * time.Minute)
+	clk.Advance(time.Hour)
 	down.Store(true)
 	if err := e.saga.Terminate(ctx, p.ID, *p.Deadline); err == nil {
 		t.Fatal("the deadline end destroyed a VM on a host that is down")
@@ -281,7 +279,7 @@ func TestFullRefund(t *testing.T) {
 	eq(t, err, nil)
 	eq(t, n, 2)
 
-	// A full refund pays every order back whatever time is left
+	// A full refund found past the deadline pays every order back when the VM died before it
 	q, _ := e.placePaid(t, "order-2", payerB)
 	clk.Advance(11 * time.Minute)
 	full = outageAt(q.Deadline.Add(-time.Minute))
@@ -289,6 +287,24 @@ func TestFullRefund(t *testing.T) {
 	eq(t, e.end(t, q.ID, full).Refundable, true)
 	ev, _ = e.terminated(t, q.ID)
 	eq(t, ev.Refunds, []saga.Refund{rf("order-2", smallPrice)})
+
+	// A VM reclaimed at or after its deadline had its paid time, as the deadline check reads it
+	late, _ := e.placePaid(t, "order-3", payerC)
+	undated, _ := e.placePaid(t, "order-4", payerC)
+	clk.Advance(11 * time.Minute)
+	for _, c := range []struct {
+		p    store.Placement
+		died time.Time
+	}{{late, *late.Deadline}, {undated, time.Time{}}} {
+		full = outageAt(c.died)
+		full.FullRefund = true
+		got := e.end(t, c.p.ID, full)
+		eq(t, []any{got.TerminationReason, got.Refundable, got.FullRefund},
+			[]any{saga.ReasonProviderFailed, false, false})
+		ev, _ = e.terminated(t, c.p.ID)
+		eq(t, ev.Refunds, []saga.Refund{})
+	}
+	eq(t, e.walletEvents(t, payerC, store.WalletStrike), 0)
 }
 
 func TestJudgeMarginSkipsSelf(t *testing.T) {

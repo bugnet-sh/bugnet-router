@@ -1927,8 +1927,7 @@ func (s *Saga) Terminate(ctx context.Context, placementID uuid.UUID, due time.Ti
 	return err
 }
 
-// endAsOutage asks the deadline check once about a placement its deadline ends and ends it as the
-// outage the check reads, reporting whether it did
+// endAsOutage asks the deadline check once and reports whether it ended p as the outage read
 func (s *Saga) endAsOutage(ctx context.Context, p store.Placement, due time.Time) (bool, error) {
 	if s.d.DeadlineCheck == nil || p.Deadline == nil {
 		return false, nil

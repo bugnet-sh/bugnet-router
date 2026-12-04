@@ -1,4 +1,7 @@
 -- +goose Up
+-- a long query holding placements makes the deploy fail instead of queueing every query behind it
+set local lock_timeout = '5s';
+
 -- when an outage's sandbox died by its provider's reading, null for any other end
 alter table placements add column died_at timestamptz;
 

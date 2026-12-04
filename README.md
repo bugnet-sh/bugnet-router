@@ -1159,8 +1159,9 @@ than the router's reading, goes to `placements.died_at`, and the unused time cou
 of `ready_at` and `died_at`, not from when the router noticed. An outage refunds while a whole
 second was left at `died_at`, or at the reading when the daemon gave no time, so one noticed after
 the deadline still refunds. `End.FullRefund` (the `memory_reclaim` and `host_oom` rows) sets
-`placements.full_refund`, and every order of the placement goes back in full, used or not,
-whatever time was left.
+`placements.full_refund`, and every order of the placement goes back in full, used or not, when
+the VM died before its deadline. A VM that died at or after its deadline had its paid time, so no
+outage refunds it, which is what the deadline check reads too.
 
 `Saga.Terminate` asks `saga.Deps.DeadlineCheck` once before it ends a placement for its deadline,
 when the placement is due or already ending for `deadline`. Both mains set it to

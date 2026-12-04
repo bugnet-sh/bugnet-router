@@ -676,8 +676,7 @@ func TestListedLifetimeDriftIsCorrectedBySweep(t *testing.T) {
 	eq(t, e.reload(t, p.ID).State, store.PlacementReady)
 }
 
-// A self VM its host lost ends as an outage dated by the daemon, and the outage replaces a
-// deadline's end still in flight when the VM died first (spec 2.8, decision 12.14 a)
+// A self VM its host lost ends as an outage dated by the daemon, replacing a deadline end in flight
 func TestSelfOutageReadingEndsAsTheOutage(t *testing.T) {
 	self := newInspecting(t, "self")
 	e := newEnv(t, options{providers: []provider.Provider{self}})
@@ -720,9 +719,11 @@ func TestSelfOutageReadingEndsAsTheOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	outage(q.ID, died)
+	var unused []int64
 	for _, ev := range e.pendingEvents(t, saga.EventTerminated) {
 		if ev.PlacementID == q.ID {
-			eq(t, *ev.UnusedSeconds, int64(480))
+			unused = append(unused, *ev.UnusedSeconds)
 		}
 	}
+	eq(t, unused, []int64{480})
 }

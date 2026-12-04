@@ -433,8 +433,12 @@ func (s *Saga) ownOutage(p store.Placement, e *End) (bool, string, error) {
 	if !e.DiedAt.IsZero() {
 		died = e.DiedAt
 	}
+	// A sandbox that died at or after its deadline had its paid time, as the deadline check reads
+	if p.Deadline == nil || !died.Before(*p.Deadline) {
+		return false, actionEnded, nil
+	}
 	// No whole second left at the death refunds nothing, unless every order goes back in full
-	if !e.FullRefund && (p.Deadline == nil || p.Deadline.Sub(died) < time.Second) {
+	if !e.FullRefund && p.Deadline.Sub(died) < time.Second {
 		return false, actionEnded, nil
 	}
 	// The daily refund count leaves out evidence marked correlated

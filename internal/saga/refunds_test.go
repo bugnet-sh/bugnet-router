@@ -7,8 +7,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/store"
 )
 
-// TestRefundsRoundOnce prices each order's unused share as (amount + fee) x take / seconds_bought
-// rounded down once, the rows of spec 6.7
+// TestRefundsRoundOnce checks the rows of spec 6.7, each order's share rounded down once
 func TestRefundsRoundOnce(t *testing.T) {
 	order := func(amount, fee, seconds int64) store.Order {
 		return store.Order{ID: "o", AmountMicros: amount, FeeMicros: fee, SecondsBought: seconds}
