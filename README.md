@@ -2303,17 +2303,19 @@ On the VPS only the worker's unit reads that directory, through the `bugnet-cert
 `router-api` never can.
 
 `self_window` runs every minute on the adapter's newest `Host` reading. A reading is good when it
-reached the daemon in the last 30 s, the two clocks differ by at most 2 s, and the daemon is not
-cordoned or is cordoned only for its patch window. After a good reading the worker sends a GET to
-`SELF_HEARTBEAT_URL`, at most once in 50 s, so the outside check pages once the daemon is down,
-cordoned for a problem or out of step with the router's clock. While the daemon is cordoned with
-reason `window` (spec 8.5), the job ends each ready `self` placement as an `operator` end that
-refunds its unused time, actor `router`, evidence source `self_window`, 8 at a time; what one run
-cannot end, the next ends.
+reached the daemon in the last 30 s, the two clocks differ by at most 2 s with half the round trip
+added (the bound admission uses, so a slow read that stops every start stops the beat too), and the
+daemon is not cordoned or is cordoned only for its patch window. After a good reading the worker
+sends a GET to `SELF_HEARTBEAT_URL`, at most once in 50 s, so the outside check pages once the
+daemon is down, cordoned for a problem or out of step with the router's clock. While the daemon is
+cordoned with reason `window` (spec 8.5), the job ends each ready `self` placement as an `operator`
+end that refunds its unused time, actor `router`, evidence source `self_window`, 8 at a time; what
+one run cannot end, the next ends.
 
 `/monitor` on `router-worker` shows each of the daemon's problem lines as `self <line>`, `self
-clock skew <d>` while the skew passes 2 s, which is the router's line since the server's clock may
-be the right one, and `self host not reached for <n> s` once a minute passes with no reading.
+clock skew <d>` while the skew with half the round trip added passes 2 s, followed by `, round trip
+<d>` when the read took time, which is the router's line since the server's clock may be the right
+one, and `self host not reached for <n> s` once a minute passes with no new reading.
 
 ### Limits and account standing
 

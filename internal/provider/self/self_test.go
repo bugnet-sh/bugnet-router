@@ -936,8 +936,14 @@ func TestAdmitsFalseOnClockSkew(t *testing.T) {
 			t.Errorf("skew %s over a %s call: Admits %v, want %v", s.skew, s.trip, got, s.admits)
 		}
 		r, ok := p.HostReport()
-		if !ok || r.Skew != s.skew.Abs() {
-			t.Errorf("skew %s over a %s call: HostReport gave %s, %v", s.skew, s.trip, r.Skew, ok)
+		if !ok || r.Skew != s.skew.Abs() || r.Slack != s.trip/2 {
+			t.Errorf("skew %s over a %s call: HostReport gave skew %s slack %s, %v",
+				s.skew, s.trip, r.Skew, r.Slack, ok)
+		}
+		// The report's bound is the one admission uses, so the worker's heartbeat agrees with it
+		if within := r.Skew+r.Slack <= r.MaxSkew; within != s.admits {
+			t.Errorf("skew %s over a %s call: the report's bound reads %v, Admits %v",
+				s.skew, s.trip, within, s.admits)
 		}
 	}
 }

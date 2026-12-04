@@ -82,15 +82,26 @@ func TestHostLinesShowClockSkew(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := hostLines(reg, now.Add(-time.Hour), func() time.Time { return now })
-	for skew, want := range map[time.Duration][]string{
-		3 * time.Second:                         {"self clock skew 3s"},
-		2*time.Second + 250*time.Millisecond:    {"self clock skew 2.25s"},
-		2 * time.Second:                         nil,
-		1500 * time.Millisecond:                 nil,
-		3*time.Second + 123456*time.Microsecond: {"self clock skew 3.123s"},
+	for _, c := range []struct {
+		skew, slack time.Duration
+		want        []string
+	}{
+		{3 * time.Second, 0, []string{"self clock skew 3s"}},
+		{2*time.Second + 250*time.Millisecond, 0, []string{"self clock skew 2.25s"}},
+		{2 * time.Second, 0, nil},
+		{1500 * time.Millisecond, 0, nil},
+		{3*time.Second + 123456*time.Microsecond, 0, []string{"self clock skew 3.123s"}},
+		// Admission adds half the round trip, so a slow read in step stops every start too
+		{100 * time.Millisecond, 2100 * time.Millisecond,
+			[]string{"self clock skew 100ms, round trip 4.2s"}},
+		{3 * time.Second, time.Millisecond, []string{"self clock skew 3s, round trip 2ms"}},
+		{time.Second, time.Second, nil},
+		{1500 * time.Millisecond, 400 * time.Millisecond, nil},
 	} {
-		self.set(provider.HostReport{At: now, Skew: skew, MaxSkew: 2 * time.Second}, true)
-		eq(t, source(t.Context()), want)
+		self.set(provider.HostReport{
+			At: now, Skew: c.skew, Slack: c.slack, MaxSkew: 2 * time.Second,
+		}, true)
+		eq(t, source(t.Context()), c.want)
 	}
 }
 
@@ -117,5 +128,12 @@ func TestHostLinesShowADaemonNotReached(t *testing.T) {
 	// One failed read inside the minute is no line yet
 	last.At = now.Add(-10 * time.Second)
 	self.set(last, false)
+	eq(t, source(t.Context()), []string{"self chrony unsynced"})
+	// A reached reading that went a minute without a newer one means the poller is stuck
+	last.At = now.Add(-90 * time.Second)
+	self.set(last, true)
+	eq(t, source(t.Context()), []string{"self host not reached for 90 s", "self chrony unsynced"})
+	last.At = now.Add(-10 * time.Second)
+	self.set(last, true)
 	eq(t, source(t.Context()), []string{"self chrony unsynced"})
 }

@@ -270,7 +270,9 @@ type HostReport struct {
 	DrainBy time.Time
 	// Skew is how far the server's clock stood from the router's, either way
 	Skew time.Duration
-	// MaxSkew is the most Skew the provider starts sandboxes under
+	// Slack is how far off Skew may be, half the round trip of the reading
+	Slack time.Duration
+	// MaxSkew is the most Skew plus Slack the provider starts sandboxes under
 	MaxSkew time.Duration
 }
 

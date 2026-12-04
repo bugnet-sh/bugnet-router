@@ -20,32 +20,37 @@ func hostLines(reg *provider.Registry, since time.Time, now func() time.Time) pr
 			if !ok {
 				continue
 			}
-			r, reached := reporter.HostReport()
-			out = append(out, reportLines(p.Name(), r, reached, since, now())...)
+			// A failed read keeps the last reading, so its age is how long the daemon went unread
+			r, _ := reporter.HostReport()
+			out = append(out, reportLines(p.Name(), r, since, now())...)
 		}
 		return out
 	}
 }
 
 // reportLines are one daemon's lines, its problem lines kept to printable text on one line each
-func reportLines(
-	name string, r provider.HostReport, reached bool, since, now time.Time,
-) []string {
+func reportLines(name string, r provider.HostReport, since, now time.Time) []string {
 	var out []string
 	last := r.At
 	// A daemon never reached counts from when the worker started
 	if last.Before(since) {
 		last = since
 	}
-	if gone := now.Sub(last); !reached && gone > hostUnreachedAfter {
+	// A reached report this old means the poller read nothing since, so it reads as unreached too
+	if gone := now.Sub(last); gone > hostUnreachedAfter {
 		out = append(out, fmt.Sprintf("%s host not reached for %d s", name, int(gone.Seconds())))
 	}
 	for _, line := range r.Problems {
 		out = append(out, name+" "+oneLine(line))
 	}
 	// The server's clock may be the right one, so the skew is the router's line, not the daemon's
-	if r.Skew > r.MaxSkew {
-		out = append(out, fmt.Sprintf("%s clock skew %s", name, r.Skew.Round(time.Millisecond)))
+	if r.Skew+r.Slack > r.MaxSkew {
+		line := fmt.Sprintf("%s clock skew %s", name, r.Skew.Round(time.Millisecond))
+		// Admission adds half the round trip to the skew, so a slow read names its round trip
+		if r.Slack > 0 {
+			line += fmt.Sprintf(", round trip %s", (2 * r.Slack).Round(time.Millisecond))
+		}
+		out = append(out, line)
 	}
 	return out
 }

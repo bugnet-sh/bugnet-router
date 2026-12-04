@@ -619,8 +619,8 @@ harden_no_gateway = true      # the VM's gateway is the host
 harden_allow = []
 cert_dir = "/var/lib/bugnet-certs/self-h1"   # the relay's pair bugnet-certs keeps, fullchain.pem
                                              # and key.pem, which router-worker sends daily
-                                             # SELF_HEARTBEAT_URL (env) gets a GET a minute
-                                             # while the daemon reads well
+# SELF_HEARTBEAT_URL in the environment gets a GET a minute from router-worker while the daemon
+# reads well, its clocks in step as admission reads them and no cordon but the patch window's
 
 # No sizes by default. These are the five templates the daemon builds, vCPU x GiB of memory, and
 # a canary for probes alone, which no package lands on.

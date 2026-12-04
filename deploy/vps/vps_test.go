@@ -748,6 +748,10 @@ func TestRouterWorkerReadsRemoteCerts(t *testing.T) {
 	if !ok {
 		t.Fatal("deploy.sh has no cmd_deploy")
 	}
+	// Only cmd_deploy's own body counts, so a step moved out of it fails the check
+	if body, _, ok = strings.Cut(body, "\n}\n"); !ok {
+		t.Fatal("deploy.sh's cmd_deploy has no end")
+	}
 	at := func(step string) int { return strings.Index(body, "\t"+step+"\n") }
 	users, units := at("install_users"), at("install_units")
 	certs, worker := at("install_certs"), at("restart_worker")

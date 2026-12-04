@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river/rivertype"
 
 	"github.com/bugnet-sh/bugnet-router/internal/jobargs"
 	"github.com/bugnet-sh/bugnet-router/internal/provider"
@@ -165,9 +167,10 @@ func TestSelfJobsScheduled(t *testing.T) {
 	if push.MaxAttempts < 2 {
 		t.Errorf("self_cert_push retries %d times, want a failed push retried", push.MaxAttempts)
 	}
-	for _, o := range []any{window.UniqueOpts.ByState, push.UniqueOpts.ByState} {
-		if o == nil {
-			t.Error("a self job runs more than one at a time")
+	// A unique insert that skips a running job keeps the job to one run at a time
+	for _, o := range [][]rivertype.JobState{window.UniqueOpts.ByState, push.UniqueOpts.ByState} {
+		if !slices.Contains(o, rivertype.JobStateRunning) {
+			t.Errorf("a self job's unique states are %v, so it may run twice at once", o)
 		}
 	}
 }
@@ -230,6 +233,23 @@ func TestCertPushWithoutSelfDoesNothing(t *testing.T) {
 	e := newEnv(t, options{selfCertDir: dir})
 	if err := e.worker.PushSelfCert(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCertPushNeedsCertDir(t *testing.T) {
+	var logs syncBuffer
+	h := newHostSelf(t)
+	e := newEnv(t, options{providers: []provider.Provider{h}, log: &logs})
+	// A pair in the working directory is never the one an empty cert_dir sends
+	dir := t.TempDir()
+	certPair(t, dir)
+	t.Chdir(dir)
+	if err := e.worker.PushSelfCert(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, len(h.pushed()), 0)
+	if !strings.Contains(logs.String(), "cert_dir") {
+		t.Errorf("the log does not say cert_dir is empty:\n%s", logs.String())
 	}
 }
 
@@ -420,24 +440,33 @@ func TestNoHeartbeatOnSkew(t *testing.T) {
 	e := newEnv(t, options{
 		providers: []provider.Provider{h}, heartbeatURL: b.url(), workerClock: c,
 	})
-	for _, skew := range []time.Duration{3 * time.Second, 2*time.Second + time.Millisecond} {
+	// Admission adds half the round trip to the skew, so a slow read in step sends no GET either
+	for _, s := range [][2]time.Duration{
+		{3 * time.Second, 0}, {2*time.Second + time.Millisecond, 0},
+		{100 * time.Millisecond, 2100 * time.Millisecond}, {time.Second, time.Second + 1},
+	} {
 		r := good(c.Now())
-		r.Skew = skew
+		r.Skew, r.Slack = s[0], s[1]
 		h.set(r, true)
 		if err := e.worker.SelfWindow(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		eq(t, b.count(), 0)
+		if b.count() != 0 {
+			t.Fatalf("skew %s slack %s sent a GET", s[0], s[1])
+		}
 		c.Advance(time.Minute)
 	}
-	// A skew of MaxSkew itself still beats
-	r := good(c.Now())
-	r.Skew = 2 * time.Second
-	h.set(r, true)
-	if err := e.worker.SelfWindow(t.Context()); err != nil {
-		t.Fatal(err)
+	// A skew and slack of MaxSkew together still beat, as admission still starts sandboxes
+	for i, s := range [][2]time.Duration{{2 * time.Second, 0}, {time.Second, time.Second}} {
+		r := good(c.Now())
+		r.Skew, r.Slack = s[0], s[1]
+		h.set(r, true)
+		if err := e.worker.SelfWindow(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		eq(t, b.count(), i+1)
+		c.Advance(time.Minute)
 	}
-	eq(t, b.count(), 1)
 }
 
 func TestNoHeartbeatWhileCordoned(t *testing.T) {

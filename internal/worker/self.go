@@ -105,6 +105,11 @@ func (w *Worker) pushSelfCert(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	// An empty directory would read the pair from the working directory
+	if w.d.SelfCertDir == "" {
+		w.log.Error("self_cert_push has no cert_dir to read the pair from")
+		return nil
+	}
 	chain, key, err := readPair(w.d.SelfCertDir)
 	if err != nil {
 		w.log.Error("self_cert_push has no pair to send, it tries again tomorrow", "err", err)
@@ -182,10 +187,10 @@ func (w *Worker) selfWindow(ctx context.Context) error {
 	return w.endForWindow(ctx, r)
 }
 
-// goodReading reports whether the clocks agree and no cordon but the patch window's holds
+// goodReading reports whether the clocks agree as admission reads them and no cordon but a window
 func goodReading(r provider.HostReport) bool {
 	// A skew stops every start yet is no daemon problem line, so only this rule pages it
-	return r.Skew <= r.MaxSkew && (!r.Cordoned || r.CordonReason == windowCordon)
+	return r.Skew+r.Slack <= r.MaxSkew && (!r.Cordoned || r.CordonReason == windowCordon)
 }
 
 // beat sends the heartbeat GET at most once in beatGap, never naming its address in a log
