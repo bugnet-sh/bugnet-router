@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -319,8 +320,31 @@ func Teardown(s Slot) error {
 			errs = append(errs, err)
 		}
 	}
+	// The host's own entries for the slot's addresses outlive the netns, so a reused slot
+	// would get the last VM's flows, which go too (R28)
+	if _, err := flushConntrack(s.H, s.G); err != nil {
+		errs = append(errs, err)
+	}
 	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("netslot: tear down slot %d: %w", s.N, err)
 	}
 	return nil
+}
+
+// Cut loads CutRules over slot s's table, leaving the VM the gate path alone (spec 3.13)
+func Cut(s Slot) error {
+	if err := s.checkNames(); err != nil {
+		return err
+	}
+	return inNetns(s.NS, func() error { return load(CutRules(s)) })
+}
+
+// AllowDev adds a dev_sources entry to the host table, which nft drops at its timeout
+func AllowDev(a netip.Addr, ttl time.Duration) error {
+	if !a.Is4() || a.IsUnspecified() || ttl < time.Second {
+		return fmt.Errorf("netslot: a dev source %s for %v", a, ttl)
+	}
+	_, err := tool("", nftBin, "add", "element", "inet", HostTable, devSources,
+		fmt.Sprintf("{ %s timeout %ds }", a, int64(ttl/time.Second)))
+	return err
 }

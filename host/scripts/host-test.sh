@@ -7,6 +7,7 @@
 # Each binary is checked against its pin, in the cache here and again on the host
 # One SSH connection carries the test binary, the package's folder and the binaries to the host
 # deploy/host goes with them as ../deploy-host beside the package, for tests that run its scripts
+# bugnet-run is built from the module's own bugnet-run checkout for the testvm guests
 # There the binaries go to /var/tmp/bugnet-host-test/bin, owned by root, named by BUGNET_HOST_BIN
 # The test binary runs as root with BUGNET_HOST_LIVE=1 in a copy of the package's folder
 # What it sent and installed is removed whether the tests pass or fail
@@ -131,12 +132,15 @@ fetch_kernel() {
 
 # build writes the test binary, copies of the package's folder and deploy/host, and the binaries
 build() {
-	local dir=\<dir\>
+	local dir=\<dir\> runner=\<run\>
 	if ((!dry)); then
 		dir=$(GOWORK=off GOOS=linux GOARCH=amd64 go list -f '{{.Dir}}' "$pkg")
+		runner=$(GOWORK=off go list -m -f '{{.Dir}}' github.com/bugnet-sh/bugnet-run)
 	fi
 	run env GOWORK=off GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
 		go test -c -o "$stage/pkg.test" "$pkg"
+	run env GOWORK=off GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+		go build -C "$runner" -trimpath -o "$stage/bugnet-run" ./cmd/bugnet-run
 	if ((!dry)) && [[ ! -x $stage/pkg.test ]]; then
 		die "$pkg has no tests to build"
 	fi
@@ -200,6 +204,7 @@ remote() {
 	run sudo -n install -m 0644 -o root -g root "$d/vmlinux" "$bin/"
 	run cd "$bin"
 	run sha256sum --strict --quiet -c "$d/SHA256SUMS"
+	run sudo -n install -m 0755 -o root -g root "$d/bugnet-run" "$bin/"
 	run cd "$d/pkg"
 	run sudo -n env BUGNET_HOST_LIVE=1 BUGNET_HOST_BIN="$bin" ../pkg.test -test.run "$regex" \
 		-test.timeout "$timeout" -test.v </dev/null || status=$?

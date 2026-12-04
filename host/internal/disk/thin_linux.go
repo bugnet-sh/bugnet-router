@@ -65,7 +65,7 @@ func known(msg string, err error) error {
 	case strings.Contains(msg, "No data available"):
 		return errNoData
 	case strings.Contains(msg, "Device or resource busy"):
-		return errBusy
+		return ErrBusy
 	case strings.Contains(msg, "No such device or address"),
 		strings.Contains(msg, "Device does not exist"):
 		return errNoDevice
@@ -186,6 +186,10 @@ func loops() (map[string]struct {
 			return nil, err
 		}
 		ro, err := readSys(filepath.Join(sysBlock, e.Name(), "ro"))
+		// a loop device detached since the listing is no loop to find (R28)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}

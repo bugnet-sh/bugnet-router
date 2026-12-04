@@ -106,6 +106,8 @@ func TestHostTestDryRunOrder(t *testing.T) {
 		"+ check <.kernel>/" + pins["KERNEL_ASSET"] + " " + pins["KERNEL_SHA256"],
 		"+ env GOWORK=off GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o " +
 			"<bugnet-host-test>/pkg.test ./internal/records",
+		"+ env GOWORK=off GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -C <run> -trimpath " +
+			"-o <bugnet-host-test>/bugnet-run ./cmd/bugnet-run",
 		"+ cp -R <dir> <bugnet-host-test>/pkg",
 		"/../../deploy/host <bugnet-host-test>/deploy-host",
 		"| ssh -o BatchMode=yes tester@192.0.2.10 host-test.sh --remote",
@@ -117,6 +119,8 @@ func TestHostTestDryRunOrder(t *testing.T) {
 		"+ sudo -n install -m 0644 -o root -g root <host stage>/vmlinux",
 		"+ cd /var/tmp/bugnet-host-test/bin",
 		"+ sha256sum --strict --quiet -c <host stage>/SHA256SUMS",
+		"+ sudo -n install -m 0755 -o root -g root <host stage>/bugnet-run " +
+			"/var/tmp/bugnet-host-test/bin/",
 		"+ cd <host stage>/pkg",
 		"+ sudo -n env BUGNET_HOST_LIVE=1 BUGNET_HOST_BIN=/var/tmp/bugnet-host-test/bin " +
 			"../pkg.test -test.run Put|All -test.timeout 30m -test.v",

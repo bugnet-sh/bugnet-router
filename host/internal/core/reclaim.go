@@ -1,0 +1,141 @@
+package core
+
+import (
+	"errors"
+	"time"
+
+	"github.com/bugnet-sh/bugnet-router/host/internal/admit"
+	"github.com/bugnet-sh/bugnet-router/host/internal/records"
+)
+
+const mib = 1 << 20
+
+// refresh reads every VM's and the helpers' real use and the templates on disk (R5, R26, R27)
+// A VM measured in it no longer needs its starting charge, which ends at its first reading
+func (c *Core) refresh(now time.Time) {
+	c.mu.Lock()
+	type group struct {
+		id, path string
+	}
+	var groups []group
+	for id, v := range c.vms {
+		if v.slot != nil && v.slot.made.scope {
+			groups = append(groups, group{id, v.slot.scope.Group().Path})
+		}
+	}
+	for _, ss := range c.pool {
+		for _, sl := range ss {
+			groups = append(groups, group{"", sl.scope.Group().Path})
+		}
+	}
+	c.mu.Unlock()
+	if c.d.HelpersCgroup != "" {
+		groups = append(groups, group{"", c.d.HelpersCgroup})
+	}
+	var used int64
+	var useErr error
+	measured := map[string]bool{}
+	for _, g := range groups {
+		b, err := c.d.Cgroups.Use(g.path)
+		if err != nil {
+			useErr = errors.Join(useErr, err)
+			continue
+		}
+		used += b
+		if g.id != "" {
+			measured[g.id] = true
+		}
+	}
+	tpl, terr := admit.TemplatesMiB(c.cfg.Firecracker.TemplatesDir)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.usedMiB, c.useErr = (used+mib-1)/mib, useErr
+	c.templatesMiB, c.templatesErr = tpl, terr
+	for id := range measured {
+		if v := c.vms[id]; v != nil && v.rec.State != records.StateCreating {
+			delete(c.inflight, id)
+		}
+	}
+	_, _ = c.readLocked(now)
+}
+
+// readLocked takes a host reading with the use, the templates and the charges in flight
+// Any part it cannot read fails it, so admission refuses rather than guess (R26)
+func (c *Core) readLocked(now time.Time) (admit.Reading, error) {
+	if c.useErr != nil {
+		return admit.Reading{}, c.useErr
+	}
+	if c.templatesErr != nil {
+		return admit.Reading{}, c.templatesErr
+	}
+	r, err := c.d.Host.Read()
+	if err != nil {
+		return admit.Reading{}, err
+	}
+	r.UsedMiB, r.TemplatesMiB = c.usedMiB, c.templatesMiB
+	for _, ch := range c.inflight {
+		r.InFlightMiB += ch
+	}
+	c.d.Gate.Observe(r)
+	held := c.d.Gate.CPUHeld()
+	switch {
+	case held && c.heldSince.IsZero():
+		c.heldSince = now
+	case !held:
+		c.heldSince = time.Time{}
+	}
+	c.reading = r
+	return r, nil
+}
+
+// Reading is the core's newest reading of the host, charges in flight included
+func (c *Core) Reading() admit.Reading {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.reading
+	r.InFlightMiB = 0
+	for _, ch := range c.inflight {
+		r.InFlightMiB += ch
+	}
+	return r
+}
+
+// ReclaimStep ends a VM under reclaim_below_mib, then one every 2 s until the floor (3.10)
+// The victims come lab first, then dev, then the newest production VM
+func (c *Core) ReclaimStep() {
+	now := c.now()
+	c.mu.Lock()
+	r, err := c.readLocked(now)
+	if err != nil {
+		// no reading ends nothing, a guess would end a paid VM
+		c.mu.Unlock()
+		return
+	}
+	a := c.cfg.Admission
+	free := admit.Free(r, a)
+	switch {
+	case !c.reclaiming && free < a.ReclaimBelowMiB:
+		c.reclaiming = true
+	case c.reclaiming && free >= a.HostFloorMiB:
+		c.reclaiming = false
+	}
+	if !c.reclaiming || now.Sub(c.lastReclaim) < ReclaimEvery {
+		c.mu.Unlock()
+		return
+	}
+	var victims []admit.Victim
+	for id, v := range c.vms {
+		if !v.ending && v.rec.State != records.StateCreating {
+			victims = append(victims, admit.Victim{ID: id, Deployment: v.rec.Deployment,
+				CreatedAt: v.rec.CreatedAt})
+		}
+	}
+	if len(victims) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	v := c.vms[admit.ReclaimOrder(victims)[0].ID]
+	c.lastReclaim = now
+	c.mu.Unlock()
+	_ = c.end(v, records.EndMemoryReclaim, nil, time.Time{})
+}

@@ -193,3 +193,8 @@ func Call(path string, r Request) (Response, error) {
 	}
 	return resp, nil
 }
+
+// PeerUID reads the uid of the process at the other end of a Unix socket, as Serve checks it
+func PeerUID(c *net.UnixConn) (int, error) {
+	return peerUID(c)
+}

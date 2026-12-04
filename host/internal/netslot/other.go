@@ -2,7 +2,11 @@
 
 package netslot
 
-import "errors"
+import (
+	"errors"
+	"net/netip"
+	"time"
+)
 
 var errLinux = errors.New("netslot: network slots need Linux")
 
@@ -26,3 +30,9 @@ func SlotHash(Slot) (string, error) { return "", errLinux }
 
 // HostRulesHash fails off Linux
 func HostRulesHash(string) (string, error) { return "", errLinux }
+
+// Cut fails off Linux
+func Cut(Slot) error { return errLinux }
+
+// AllowDev fails off Linux
+func AllowDev(netip.Addr, time.Duration) error { return errLinux }

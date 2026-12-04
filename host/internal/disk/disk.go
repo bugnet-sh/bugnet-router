@@ -4,6 +4,7 @@ package disk
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/cgroup"
 )
@@ -53,9 +55,11 @@ const (
 var (
 	errExists   = errors.New("already exists")
 	errNoData   = errors.New("no such thin id")
-	errBusy     = errors.New("device busy")
 	errNoDevice = errors.New("no such device")
 )
+
+// ErrBusy is a volume still open, whose Delete a teardown retries once its VMM has gone
+var ErrBusy = errors.New("device busy")
 
 var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
@@ -127,7 +131,7 @@ func parseCount(s string) (int64, error) {
 type dmOps interface {
 	// create makes a device from one table line and resumes it
 	create(name, table string) error
-	// remove removes a device, one that is not there is no error, an open one is errBusy
+	// remove removes a device, one that is not there is no error, an open one is ErrBusy
 	remove(name string) error
 	// message sends a pool message, errExists or errNoData when dm-thin answers so
 	message(pool, msg string) error
@@ -713,17 +717,25 @@ func (p *Pool) Health() (Health, error) {
 	return h, err
 }
 
+// preReadWait bounds one pre-read, a stalled read never holding AttachOrigin for good (R28)
+var preReadWait = 10 * time.Minute
+
 // CachePreRead runs exe's preread kind inside g for each base, so g holds its page cache (R13)
 func CachePreRead(g *cgroup.Group, exe string) func(string) error {
 	return func(path string) error {
 		if !filepath.IsAbs(exe) {
 			return fmt.Errorf("disk: pre-read helper %q is not an absolute path", exe)
 		}
-		cmd := exec.Command(exe, PreReadKind, path)
+		ctx, cancel := context.WithTimeout(context.Background(), preReadWait)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, exe, PreReadKind, path)
 		var out bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &out
 		cmd.Env = []string{}
 		if err := g.Run(cmd); err != nil {
+			if ctx.Err() != nil {
+				err = fmt.Errorf("%w after %v", ctx.Err(), preReadWait)
+			}
 			return fmt.Errorf("disk: pre-read of %s: %v: %s", path, err,
 				strings.TrimSpace(out.String()))
 		}

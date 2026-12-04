@@ -1,0 +1,677 @@
+package core
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	hostv1 "github.com/bugnet-sh/bugnet-proto/gen/go/bugnet/host/v1"
+
+	"github.com/bugnet-sh/bugnet-router/host/internal/admit"
+	"github.com/bugnet-sh/bugnet-router/host/internal/cgroup"
+	"github.com/bugnet-sh/bugnet-router/host/internal/hostcfg"
+	"github.com/bugnet-sh/bugnet-router/host/internal/jail"
+	"github.com/bugnet-sh/bugnet-router/host/internal/memory"
+	"github.com/bugnet-sh/bugnet-router/host/internal/netslot"
+	"github.com/bugnet-sh/bugnet-router/host/internal/records"
+	"github.com/bugnet-sh/bugnet-router/host/internal/routes"
+	"github.com/bugnet-sh/bugnet-router/host/internal/waiter"
+)
+
+// The core's own bounds and rates (spec 3.2, 3.3, 3.9, 3.10)
+const (
+	// MaxLifetime is the longest life of a VM, a day and the patch window's 7 minutes (12.5 c)
+	MaxLifetime = 24*time.Hour + 7*time.Minute
+	// SweepEvery is the core's sweep, heartbeat, exits, lifetimes, detector, pings
+	SweepEvery = 10 * time.Second
+	// ReclaimEvery is the gap between two VMs memory reclaim ends
+	ReclaimEvery = 2 * time.Second
+	// createWait is ready_timeout, the longest a create may take
+	createWait = 60 * time.Second
+	// pingWait bounds one agent ping, silentAfter turns a VM degraded
+	pingWait    = 5 * time.Second
+	silentAfter = 30 * time.Second
+	// identityWait bounds the identity call of a create
+	identityWait = 10 * time.Second
+	// wakeWait bounds a wake a relay request or a packet asks for
+	wakeWait = 5 * time.Second
+	// idleShare is the guest CPU under which a VM counts as idle, 2% of one vCPU
+	idleShare = 0.02
+	// capShare of a cap held over a tick counts as at that cap for the flood rule
+	capShare = 0.9
+	// recentEnds is how long an end by reclaim or the host's OOM killer stays a problem line
+	recentEnds = time.Hour
+	// heldLine is how long a CPU hold lasts before it is a problem line
+	heldLine = 10 * time.Minute
+	// certLine is how long before its end a certificate is a problem line
+	certLine = 30 * 24 * time.Hour
+	// pingsAtOnce caps the helpers the pings start together
+	pingsAtOnce = 16
+	// deleteTries and deleteGap retry a busy volume's delete once its VMM is gone
+	deleteTries = 50
+	deleteGap   = 100 * time.Millisecond
+)
+
+// The VMM's log pipes at the jail's root, which the drain reads (S5)
+const (
+	LogFIFO     = "/fc.log"
+	MetricsFIFO = "/fc.metrics"
+)
+
+// Cordon holders, a cordon stands while any holder holds it
+const (
+	cordonOperator  = "operator"
+	cordonDisk      = "disk"
+	cordonHostTable = "host table"
+	cordonEscape    = "escape"
+)
+
+// slot is one jailed Firecracker at its API socket in its netns and scope, pooled or a VM's
+type slot struct {
+	n     int
+	name  string
+	size  hostcfg.Size
+	net   netslot.Slot
+	spec  jail.Spec
+	scope cgroup.Scope
+	dir   *os.File
+	pid   int
+	start uint64
+	vmm   VMM
+	fifos [2]*os.File
+	// exited is closed once Firecracker ends, through its pidfd
+	exited <-chan struct{}
+	// fc is the Firecracker version the slot runs, the shipped one when it was built
+	fc string
+	// bound is true once a VM took the slot and its files carry the VM's id
+	bound bool
+	// made is what a build made so far, which a teardown removes
+	made struct{ netns, jail, files, scope bool }
+}
+
+// vmmLeaf is the group Firecracker runs in, which way C's copy and kvm-pit join (R27)
+func (s *slot) vmmLeaf() *cgroup.Group {
+	return &cgroup.Group{Path: s.scope.Group().Path + "/" + waiter.VMMLeaf}
+}
+
+// vm is one VM the core holds, from its admission until its end
+type vm struct {
+	rec  records.Record
+	size hostcfg.Size
+	slot *slot
+	thin uint32
+	way  memory.Way
+	mem  memory.Prepared
+	// ctx ends with the VM, so its agent calls and VMM acts never outlive it
+	ctx    context.Context
+	cancel context.CancelFunc
+	// ready closes once its create ended, done once its end did
+	ready     chan struct{}
+	readyOnce sync.Once
+	done      chan struct{}
+	timer     *time.Timer
+	// ops lets one pause, tick, wake or end act on the VMM at a time
+	ops sync.Mutex
+	// wake cuts a balloon wait or an idle tick short
+	wake chan struct{}
+
+	// the rest is guarded by Core.mu
+	active   time.Time
+	paused   bool
+	pausedAt time.Time
+	inbound  uint64
+	lastPing time.Time
+	// heard is when the core last knew the agent well, a ping or a resume, silence counts from it
+	heard     time.Time
+	cpu       time.Duration
+	cpuAt     time.Time
+	counters  netslot.Counters
+	countAt   time.Time
+	ending    bool
+	measured  bool
+	escapedBy string
+}
+
+// Core implements Lifecycle, it keeps the VMs, their slots, admission and the sweeps
+type Core struct {
+	d   CoreDeps
+	cfg hostcfg.Config
+	// statusWait is how long a VMM's end waits for its waiter's status (spec 3.11)
+	statusWait time.Duration
+	// readyWait bounds how long a new slot's Firecracker takes to open its API socket
+	readyWait time.Duration
+	// testSleep stands in for the balloon and tick waits, which a wake cuts short otherwise
+	testSleep func(time.Duration)
+	// notes are the core's own failures by what failed, each a problem line until it clears
+	notes map[string]string
+
+	mu           sync.Mutex
+	vms          map[string]*vm
+	inflight     map[string]int64
+	held         map[int]bool
+	pool         map[string][]*slot
+	building     map[string]int
+	leftovers    []*slot
+	pendingDisks []uint32
+	usedMiB      int64
+	useErr       error
+	templatesMiB int64
+	templatesErr error
+	reading      admit.Reading
+	cordons      map[string]string
+	opDrain      time.Time
+	winDrain     time.Time
+	devSources   map[netip.Addr]time.Time
+	problems     []string
+	heldSince    time.Time
+	escapes      []string
+	cuts         map[string]string
+	cutAt        map[string]time.Time
+	lastVersion  string
+	reclaiming   bool
+	lastReclaim  time.Time
+	bootID       string
+
+	// kvmMu makes one load at a time, so a diff of KVM's threads names one VM's own
+	kvmMu sync.Mutex
+	logMu sync.Mutex
+	drain *net.UnixConn
+
+	bg      sync.WaitGroup
+	closing chan struct{}
+	closed  sync.Once
+}
+
+// NewCore makes the core over d, arming nothing until Run or a sweep
+func NewCore(d CoreDeps) *Core {
+	testSleep := d.Sleep
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	if d.Sleep == nil {
+		d.Sleep = time.Sleep
+	}
+	if d.Random == nil {
+		d.Random = rand.Reader
+	}
+	if d.Gate == nil {
+		d.Gate = admit.NewGate(d.Cfg.Admission)
+	}
+	c := &Core{d: d, cfg: d.Cfg, statusWait: 5 * time.Second, readyWait: 10 * time.Second,
+		testSleep: testSleep,
+		notes:     map[string]string{},
+		vms:       map[string]*vm{}, inflight: map[string]int64{}, held: map[int]bool{},
+		pool: map[string][]*slot{}, building: map[string]int{}, cordons: map[string]string{},
+		devSources: map[netip.Addr]time.Time{}, cuts: map[string]string{},
+		cutAt: map[string]time.Time{}, closing: make(chan struct{})}
+	if d.Facts != nil {
+		c.bootID, _ = d.Facts.BootID()
+	}
+	c.adoptAll()
+	return c
+}
+
+// adoptAll takes on every running or degraded record of this boot whose VMM still runs (S26)
+// Recovery decides the rest, so a record whose process does not match is left as it is
+func (c *Core) adoptAll() {
+	all, err := c.d.Records.All()
+	if err != nil {
+		c.note("adopt", err)
+		return
+	}
+	for _, r := range all {
+		if r.State != records.StateRunning && r.State != records.StateDegraded {
+			continue
+		}
+		if err := c.Adopt(r); err != nil {
+			c.note("adopt "+r.ID, err)
+		}
+	}
+}
+
+// Adopt takes on a VM an earlier core made, its Firecracker the record's by pid and start time
+// It arms the VM's lifetime, exit watch and pings as a create does (spec 3.11)
+func (c *Core) Adopt(r records.Record) error {
+	size, ok := c.cfg.SizeNamed(r.Size)
+	switch {
+	case !ok:
+		return fmt.Errorf("VM %s has no size %q", r.ID, r.Size)
+	case c.bootID == "" || r.HostBootID != c.bootID:
+		return fmt.Errorf("VM %s is of boot %q, not this one", r.ID, r.HostBootID)
+	case r.PID <= 0 || r.Jail == "" || r.Cgroup == "" || r.ThinID == 0:
+		return fmt.Errorf("VM %s lacks its process, jail, scope or disk", r.ID)
+	}
+	name := filepath.Base(filepath.Dir(r.Jail))
+	fc := c.cfg.Firecracker
+	ns := netslot.New(r.Slot, c.cfg.Admission.MaxVMs)
+	ns.UID = r.UID
+	scope := cgroup.VMScope(name, cgroup.LimitsFor(size,
+		c.cfg.Admission.OverheadFor(size.MemoryMiB), c.cfg.IO))
+	spec := jail.Spec{ID: name, UID: r.UID, GID: r.UID,
+		ChrootBase: filepath.Join(fc.JailDir, name), NetNS: ns.NS,
+		ParentCgroup: waiter.VMMCgroup(scope), ExecFile: filepath.Join(fc.Dir, "firecracker")}
+	if err := spec.Check(); err != nil || spec.Root() != r.Jail || scope.Rel() != r.Cgroup {
+		return fmt.Errorf("VM %s's jail %s and scope %s are not a slot's: %v", r.ID, r.Jail,
+			r.Cgroup, err)
+	}
+	dir, pid, err := c.d.Jails.Open(spec)
+	if err != nil {
+		return err
+	}
+	sl := &slot{n: r.Slot, name: name, size: size, net: ns, spec: spec, scope: scope, dir: dir,
+		pid: pid, bound: true}
+	sl.made.netns, sl.made.jail, sl.made.files, sl.made.scope = true, true, true, true
+	start, err := c.d.Waiters.StartTime(pid)
+	if err == nil && (pid != r.PID || start != r.PIDStartTime) {
+		err = fmt.Errorf("VM %s's jail holds pid %d of start %d, the record names %d of %d",
+			r.ID, pid, start, r.PID, r.PIDStartTime)
+	}
+	if err == nil {
+		sl.exited, err = c.d.Waiters.Exited(pid)
+	}
+	if err != nil {
+		_ = dir.Close()
+		return err
+	}
+	sl.vmm = c.d.VMMs.Dial(dir, pid)
+	if fifos, err := c.d.Jails.Reopen(dir); err == nil {
+		sl.fifos = fifos
+	}
+	now := c.now()
+	vctx, cancel := context.WithCancel(context.Background())
+	v := &vm{rec: r, size: size, slot: sl, thin: r.ThinID, ctx: vctx, cancel: cancel,
+		ready: make(chan struct{}), done: make(chan struct{}), wake: make(chan struct{}, 1),
+		active: now, paused: r.Paused, pausedAt: now, lastPing: r.LastPing, heard: now}
+	v.readyOnce.Do(func() { close(v.ready) })
+	c.mu.Lock()
+	if c.vms[r.ID] != nil || c.held[r.Slot] {
+		c.mu.Unlock()
+		cancel()
+		_ = dir.Close()
+		return fmt.Errorf("VM %s or slot %d is held already", r.ID, r.Slot)
+	}
+	c.vms[r.ID], c.held[r.Slot] = v, true
+	c.mu.Unlock()
+	c.arm(v)
+	c.watch(v)
+	return nil
+}
+
+// Close stops the core's watchers and timers, the VMs keep running as a core restart leaves them
+func (c *Core) Close() {
+	c.closed.Do(func() {
+		close(c.closing)
+		c.mu.Lock()
+		for _, v := range c.vms {
+			if v.timer != nil {
+				v.timer.Stop()
+			}
+		}
+		c.mu.Unlock()
+		c.logMu.Lock()
+		if c.drain != nil {
+			_ = c.drain.Close()
+			c.drain = nil
+		}
+		c.logMu.Unlock()
+	})
+	c.bg.Wait()
+}
+
+// Run drives the sweeps until ctx ends, then closes the core
+func (c *Core) Run(ctx context.Context) error {
+	defer c.Close()
+	c.Sweep()
+	c.FillPool()
+	loop := func(every time.Duration, step func()) {
+		c.bg.Go(func() {
+			t := time.NewTicker(every)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-c.closing:
+					return
+				case <-t.C:
+					step()
+				}
+			}
+		})
+	}
+	loop(SweepEvery, func() { c.Sweep(); c.FillPool() })
+	loop(time.Second, c.Second)
+	loop(ReclaimEvery, c.ReclaimStep)
+	<-ctx.Done()
+	return nil
+}
+
+func (c *Core) now() time.Time { return c.d.Now() }
+
+// live answers the VM of id the core holds, nil once it ended
+func (c *Core) live(id string) *vm {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.vms[id]
+}
+
+// Get reads a VM's record, with the last ping and pause of one the core holds
+func (c *Core) Get(_ Caller, id string) (records.Record, error) {
+	rec, ok, err := c.d.Records.Get(id)
+	if err != nil {
+		return records.Record{}, err
+	}
+	c.mu.Lock()
+	v := c.vms[id]
+	if v != nil && !ok {
+		rec, ok = v.rec, true
+	}
+	if v != nil && ok && rec.State != records.StateGone {
+		rec.LastPing, rec.Paused = v.lastPing, v.paused
+	}
+	c.mu.Unlock()
+	if !ok {
+		return records.Record{}, notFound()
+	}
+	return rec, nil
+}
+
+// Wait waits until the VM's create ended, then reads it
+func (c *Core) Wait(ctx context.Context, cl Caller, id string) (records.Record, error) {
+	if v := c.live(id); v != nil {
+		select {
+		case <-v.ready:
+		case <-ctx.Done():
+			return records.Record{}, ctx.Err()
+		}
+	}
+	return c.Get(cl, id)
+}
+
+// List answers the caller's VMs that are not gone, in id order, a page after the token's id
+func (c *Core) List(cl Caller, sel map[string]string, page string, size int) ([]records.Record,
+	string, error) {
+	all, err := c.d.Records.All()
+	if err != nil {
+		return nil, "", err
+	}
+	if size < 1 {
+		size = 1
+	}
+	var out []records.Record
+	for _, r := range all {
+		if !owns(cl, r) || r.State == records.StateGone || !carries(r.Labels, sel) ||
+			(page != "" && r.ID <= page) {
+			continue
+		}
+		if len(out) == size {
+			return out, out[len(out)-1].ID, nil
+		}
+		out = append(out, r)
+	}
+	return out, "", nil
+}
+
+// Destroy ends a VM as reason, a gone one already being no error
+func (c *Core) Destroy(ctx context.Context, _ Caller, id, reason string) error {
+	v := c.live(id)
+	if v == nil {
+		rec, ok, err := c.d.Records.Get(id)
+		switch {
+		case err != nil:
+			return err
+		case !ok:
+			return notFound()
+		case rec.State == records.StateGone:
+			return nil
+		}
+		return fmt.Errorf("VM %s is %s and the core holds no process for it", id, rec.State)
+	}
+	select {
+	case <-v.ready:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return c.end(v, reason, nil, time.Time{})
+}
+
+// SetLifetime moves when the core ends a VM as lifetime, never calling its VMM
+func (c *Core) SetLifetime(_ Caller, id string, until time.Time) error {
+	now := c.now()
+	if until.After(now.Add(MaxLifetime)) {
+		return Refuse(hostv1.RefusalCode_REFUSAL_CODE_INVALID,
+			"until is more than %v away", MaxLifetime)
+	}
+	c.mu.Lock()
+	v := c.vms[id]
+	if v == nil || v.ending || v.rec.State == records.StateCreating {
+		c.mu.Unlock()
+		return Refuse(hostv1.RefusalCode_REFUSAL_CODE_NOT_FOUND, "VM %s is not live", id)
+	}
+	v.rec.ExpiresAt = until.UTC()
+	rec := v.rec
+	c.mu.Unlock()
+	if err := c.d.Records.Put(rec); err != nil {
+		return err
+	}
+	c.arm(v)
+	return nil
+}
+
+// Touch counts a call or a relay request as the VM's activity, which holds off its pause
+func (c *Core) Touch(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v := c.vms[id]; v != nil {
+		v.active = c.now()
+	}
+}
+
+// Wake resumes a paused VM and deflates its balloon, every call to a VM asks it first
+func (c *Core) Wake(ctx context.Context, id string) error {
+	c.mu.Lock()
+	v := c.vms[id]
+	if v == nil || v.ending {
+		c.mu.Unlock()
+		return Refuse(hostv1.RefusalCode_REFUSAL_CODE_NOT_FOUND, "VM %s is not live", id)
+	}
+	v.active = c.now()
+	c.mu.Unlock()
+	select {
+	case v.wake <- struct{}{}:
+	default:
+	}
+	return c.resume(ctx, v, true)
+}
+
+// resume runs a paused VM again, deflating unless an idle tick only looks at it
+func (c *Core) resume(ctx context.Context, v *vm, deflate bool) error {
+	v.ops.Lock()
+	defer v.ops.Unlock()
+	c.mu.Lock()
+	paused, ending := v.paused, v.ending
+	c.mu.Unlock()
+	if ending || !paused {
+		return nil
+	}
+	ctx, cancel := joinCtx(ctx, v.ctx)
+	defer cancel()
+	if err := v.slot.vmm.Resume(ctx); err != nil {
+		return fmt.Errorf("resume %s: %w", v.rec.ID, err)
+	}
+	if deflate {
+		if err := v.slot.vmm.SetBalloon(ctx, 0); err != nil {
+			return fmt.Errorf("deflate %s: %w", v.rec.ID, err)
+		}
+	}
+	c.mu.Lock()
+	v.paused, v.rec.Paused = false, false
+	v.active, v.heard = c.now(), c.now()
+	rec := v.rec
+	c.mu.Unlock()
+	return c.d.Records.Put(rec)
+}
+
+// joinCtx ends with either context
+func joinCtx(a, b context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(a)
+	stop := context.AfterFunc(b, cancel)
+	return ctx, func() { stop(); cancel() }
+}
+
+// OpenGate wakes the VM, then answers a new 32-byte route token whose SHA-256 the record keeps
+func (c *Core) OpenGate(ctx context.Context, _ Caller, id string, port int) (string, error) {
+	if err := c.Wake(ctx, id); err != nil {
+		return "", err
+	}
+	raw := make([]byte, 32)
+	if _, err := io.ReadFull(c.d.Random, raw); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	c.mu.Lock()
+	v := c.vms[id]
+	if v == nil || v.ending {
+		c.mu.Unlock()
+		return "", notFound()
+	}
+	v.rec.RouteTokenHash, v.rec.GatePort = hex.EncodeToString(sum[:]), port
+	rec := v.rec
+	c.mu.Unlock()
+	if err := c.d.Records.Put(rec); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+// Route answers the relay's route to a VM with a token, waking it first as any request does
+func (c *Core) Route(id string) (routes.Route, bool) {
+	c.mu.Lock()
+	v := c.vms[id]
+	if v == nil || v.ending || v.rec.State == records.StateCreating ||
+		v.rec.RouteTokenHash == "" || v.slot == nil {
+		c.mu.Unlock()
+		return routes.Route{}, false
+	}
+	r := routes.Route{ID: id, Slot: v.slot.n, Addr: v.slot.net.G, Port: v.rec.GatePort,
+		TokenHash: v.rec.RouteTokenHash}
+	c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), wakeWait)
+	defer cancel()
+	if err := c.Wake(ctx, id); err != nil {
+		return routes.Route{}, false
+	}
+	return r, true
+}
+
+// Cordon refuses new creates for the operator's reason until Uncordon
+func (c *Core) Cordon(reason string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if reason == "" {
+		reason = "operator"
+	}
+	c.cordons[cordonOperator] = reason
+}
+
+// Uncordon clears every cordon an operator judges, the host table's clears itself
+func (c *Core) Uncordon() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, k := range []string{cordonOperator, cordonDisk, cordonEscape} {
+		delete(c.cordons, k)
+	}
+	c.escapes = nil
+	if !c.opDrain.After(c.now()) {
+		c.opDrain = time.Time{}
+	}
+}
+
+// cordonedLocked answers whether any holder cordons and why
+func (c *Core) cordonedLocked() (bool, string) {
+	if len(c.cordons) == 0 {
+		return false, ""
+	}
+	keys := make([]string, 0, len(c.cordons))
+	for k := range c.cordons {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var why []string
+	for _, k := range keys {
+		why = append(why, c.cordons[k])
+	}
+	return true, strings.Join(why, "; ")
+}
+
+// Allow adds a dev_sources entry until then, which the dev identity may call from (spec 3.7)
+func (c *Core) Allow(a netip.Addr, until time.Time) error {
+	ttl := until.Sub(c.now())
+	if !a.Is4() || ttl < time.Second || ttl > 24*time.Hour {
+		return fmt.Errorf("an allow of %s for %v, want IPv4 for 1s to 24h", a, ttl)
+	}
+	if err := c.d.Slots.AllowDev(a, ttl); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.devSources[a] = until
+	return nil
+}
+
+// Live says whether a holds a dev_sources entry at now, the core being the server's DevSources
+func (c *Core) Live(a netip.Addr, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	until, ok := c.devSources[a.Unmap()]
+	return ok && until.After(now)
+}
+
+// EscapeSuspected ends a VM whose socket peer is not its VMM, cordons and raises the line (3.1)
+func (c *Core) EscapeSuspected(id string, cause error) {
+	c.mu.Lock()
+	c.cordons[cordonEscape] = "escape suspected"
+	c.escapes = append(c.escapes, fmt.Sprintf("escape suspected: VM %s: %v", id, cause))
+	v := c.vms[id]
+	c.mu.Unlock()
+	if v != nil {
+		_ = c.end(v, records.EndVMMCrash, nil, time.Time{})
+	}
+}
+
+// scopeOf names a live VM's scope, the zero scope for none
+func (c *Core) scopeOf(id string) cgroup.Scope {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v := c.vms[id]; v != nil && v.slot != nil {
+		return v.slot.scope
+	}
+	return cgroup.Scope{}
+}
+
+// paused says whether the core holds the VM paused
+func (c *Core) paused(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v := c.vms[id]
+	return v != nil && v.paused
+}
+
+// slotsHeld counts the slot numbers in use
+func (c *Core) slotsHeld() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.held)
+}

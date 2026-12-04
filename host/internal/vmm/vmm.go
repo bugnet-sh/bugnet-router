@@ -15,6 +15,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/hostcfg"
 	"github.com/bugnet-sh/bugnet-router/host/internal/jail"
@@ -32,7 +33,7 @@ const (
 
 // BootArgs is the guest kernel's command line of R6, with no init_on_free so the balloon works
 const BootArgs = "reboot=k panic=1 pci=off quiet loglevel=1 8250.nr_uarts=0 " +
-	"clocksource=kvm-clock init=/sbin/bugnet-init " +
+	"clocksource=kvm-clock ipv6.disable=1 init=/sbin/bugnet-init " +
 	"ip=" + GuestAddr + "::" + HostAddr + ":255.255.255.252::" + IfaceID + ":off"
 
 // rootDriveID names the root drive, which a snapshot keeps and a restore reopens by its path
@@ -43,6 +44,22 @@ const refillMs = 1000
 
 // maxErrorBody caps how much of a refusal's body an error keeps
 const maxErrorBody = 512
+
+// callWait bounds each call whatever its context, a load 30 s and a full snapshot 5 min (R28)
+// A snapshot writes the whole guest memory to the root disk, which 5 s cannot cover at 12 GiB
+var callWait = map[string]time.Duration{
+	"":                 5 * time.Second,
+	"/snapshot/load":   30 * time.Second,
+	"/snapshot/create": 5 * time.Minute,
+}
+
+// deadlineOf is the bound of a call to path
+func deadlineOf(path string) time.Duration {
+	if d, ok := callWait[path]; ok {
+		return d
+	}
+	return callWait[""]
+}
 
 // ifaceRE is the shape of an interface id, which becomes a path segment of the API
 var ifaceRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -235,6 +252,8 @@ func jailPaths(paths ...string) error {
 
 // do sends one call and wants a 2xx, a refusal keeps a capped copy of what the VMM said
 func (c *Client) do(ctx context.Context, method, p string, body map[string]any) error {
+	ctx, cancel := context.WithTimeout(ctx, deadlineOf(p))
+	defer cancel()
 	b, err := json.Marshal(body)
 	if err != nil {
 		return err

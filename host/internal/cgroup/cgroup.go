@@ -391,7 +391,50 @@ func (g *Group) Kill() error {
 	}
 }
 
-// AddThreads moves each thread, such as a VM's kvm-pit, into the group, one write each
+// CPU reads the group's CPU time so far, usage_usec of cpu.stat
+func (g *Group) CPU() (time.Duration, error) {
+	m, err := g.keyed("cpu.stat", "usage_usec")
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(m["usage_usec"]) * time.Microsecond, nil
+}
+
+// KVMThreadPrefixes name the kernel threads KVM makes for a VM outside its VMM's cgroup
+var KVMThreadPrefixes = []string{"kvm-pit/", "kvm-nx-lpage-recovery-"}
+
+// procDir is where KVMThreads lists processes, a variable for the test
+var procDir = "/proc"
+
+// KVMThreads lists the kernel threads KVM made for VMs, by name, which a VM's create diffs
+func KVMThreads() ([]int, error) {
+	es, err := os.ReadDir(procDir)
+	if err != nil {
+		return nil, err
+	}
+	var out []int
+	for _, e := range es {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(procDir, e.Name(), "comm"))
+		if err != nil {
+			continue
+		}
+		name := strings.TrimSpace(string(b))
+		for _, p := range KVMThreadPrefixes {
+			if strings.HasPrefix(name, p) {
+				out = append(out, pid)
+				break
+			}
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// AddThreads moves each process, such as a VM's kvm-pit kernel thread, into the group
 func (g *Group) AddThreads(tids []int) error {
 	for _, tid := range tids {
 		if tid <= 0 {

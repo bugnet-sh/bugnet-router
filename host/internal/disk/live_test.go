@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -463,7 +464,7 @@ func TestDeleteBusyStaysPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Delete(id); !errors.Is(err, errBusy) {
+	if err := s.Delete(id); !errors.Is(err, ErrBusy) {
 		_ = held.Close()
 		t.Fatalf("a delete of an open volume answered %v", err)
 	}
@@ -611,5 +612,26 @@ func TestUdevNeverProbesThinDevices(t *testing.T) {
 	}
 	if !bytes.Contains(out, []byte("DM_UDEV_DISABLE_DISK_RULES_FLAG=1")) {
 		t.Fatalf("the udev rule for bugnet-thin devices did not apply to %s:\n%s", dev, out)
+	}
+}
+
+func TestPreReadHasADeadline(t *testing.T) {
+	live(t)
+	g := cache(t)
+	dir := t.TempDir()
+	slow := filepath.Join(dir, "slow")
+	if err := os.WriteFile(slow, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := preReadWait
+	t.Cleanup(func() { preReadWait = old })
+	preReadWait = 300 * time.Millisecond
+	start := time.Now()
+	err := CachePreRead(g, slow)(filepath.Join(dir, "base"))
+	if err == nil || !strings.Contains(err.Error(), "deadline") {
+		t.Errorf("a stalled pre-read gave %v, want its deadline", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("the stalled pre-read held the caller %v", d)
 	}
 }

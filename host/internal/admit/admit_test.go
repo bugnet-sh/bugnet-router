@@ -1,6 +1,7 @@
 package admit
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -86,10 +88,12 @@ func TestAdmitMemAvailableFloor(t *testing.T) {
 		avail, inFlight int64
 		want            bool
 	}{
-		{avail: 2048 + 64 - 1, want: false},
-		{avail: 2048 + 64, want: false},
-		{avail: 2048 + 64 + 1, want: true},
-		{avail: 2048 + 64 + 1, inFlight: 1, want: false},
+		// MemAvailable counts the 1280 MiB of templates memory.min keeps as free (R26)
+		{avail: 1280 + 2048 + 64 - 1, want: false},
+		{avail: 1280 + 2048 + 64, want: false},
+		{avail: 1280 + 2048 + 64 + 1, want: true},
+		{avail: 1280 + 2048 + 64 + 1, inFlight: 1, want: false},
+		{avail: 2048 + 64 + 1, want: false},
 	}
 	for _, c := range cases {
 		r := server(1000)
@@ -101,11 +105,30 @@ func TestAdmitMemAvailableFloor(t *testing.T) {
 	}
 }
 
+func TestFreeLeavesOutProtectedTemplates(t *testing.T) {
+	a := admission(t)
+	r := server(0)
+	r.MemAvailableMiB = 5000
+	if got := Free(r, a); got != 5000-1280 {
+		t.Errorf("Free with 1280 MiB of templates = %d, want %d", got, 5000-1280)
+	}
+	// memory.min protects the budget at most, so templates past it count as free
+	r.TemplatesMiB = 2000
+	if got := Free(r, a); got != 5000-1280 {
+		t.Errorf("Free with 2000 MiB of templates over a 1280 budget = %d, want %d", got,
+			5000-1280)
+	}
+	r.TemplatesMiB = 100
+	if got := Free(r, a); got != 4900 {
+		t.Errorf("Free with 100 MiB of templates = %d, want 4900", got)
+	}
+}
+
 func TestInFlightChargesHoldTheLine(t *testing.T) {
 	g := NewGate(admission(t))
 	start := server(10735 - 3*64 - 10)
 	floor := server(0)
-	floor.MemAvailableMiB = 2048 + 3*64 + 10
+	floor.MemAvailableMiB = 1280 + 2048 + 3*64 + 10
 	for name, r := range map[string]Reading{"start line": start, "floor": floor} {
 		admitted := 0
 		for range 10 {
@@ -383,6 +406,36 @@ func TestTemplatesMiBCountsDataNotHoles(t *testing.T) {
 	}
 	if _, err := TemplatesMiB(filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("a missing templates folder read without an error")
+	}
+	// A root that is a link or a file is no templates folder, and reads fail closed (R26)
+	link := filepath.Join(t.TempDir(), "root")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := TemplatesMiB(link); err == nil {
+		t.Fatalf("a linked templates root read %d MiB and no error", got)
+	}
+	if got, err := TemplatesMiB(filepath.Join(dir, "2026.12.1/2x2/mem")); err == nil {
+		t.Fatalf("a file as the templates root read %d MiB and no error", got)
+	}
+}
+
+func TestCgroupUseReadsENODEVAsGone(t *testing.T) {
+	dir := cgroupDir(t, 1024*mb, 0, 0, 0, 0)
+	old := readFile
+	t.Cleanup(func() { readFile = old })
+	readFile = func(string) ([]byte, error) {
+		return nil, &fs.PathError{Op: "read", Path: dir, Err: syscall.ENODEV}
+	}
+	if got, err := CgroupUse(dir); err != nil || got != 0 {
+		t.Fatalf("a cgroup that went between open and read gives %d, %v, want 0 and nil", got,
+			err)
+	}
+	readFile = func(string) ([]byte, error) {
+		return nil, &fs.PathError{Op: "read", Path: dir, Err: syscall.EIO}
+	}
+	if _, err := CgroupUse(dir); err == nil {
+		t.Fatal("an I/O error reads as no use")
 	}
 }
 

@@ -200,7 +200,15 @@ func TestPutRefusesBadRecords(t *testing.T) {
 	noReason.EndReason = ""
 	unknown := running("k4")
 	unknown.State = "paused"
-	for _, r := range []Record{bad, noEnd, noReason, unknown} {
+	// An id that is not VMID of the record's own identity, deployment and key (R28)
+	other := running("k4")
+	other.ID = VMID("dev-client", "dev", "k4")
+	moved := running("k4")
+	moved.Key = "k5"
+	// An end reason outside the fifteen of spec 3.9 (R28)
+	stray := gone("k4", t0)
+	stray.EndReason = "provider_failed"
+	for _, r := range []Record{bad, noEnd, noReason, unknown, other, moved, stray} {
 		if err := s.Put(r); err == nil {
 			t.Errorf("Put accepts %+v", r)
 		}
@@ -262,9 +270,20 @@ func TestPruneKeepsTombstones24h(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	n, err := s.Prune(now, 24*time.Hour)
-	if err != nil || n != 1 {
-		t.Fatalf("Prune = %d, %v, want 1", n, err)
+	for _, id := range []string{old.ID, kept.ID} {
+		if err := os.WriteFile(s.ErrPath(id), []byte("jailer: no"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := s.Prune(now, 24*time.Hour)
+	if err != nil || !slices.Equal(ids, []string{old.ID}) {
+		t.Fatalf("Prune = %v, %v, want [%s]", ids, err, old.ID)
+	}
+	if _, err := os.Stat(s.ErrPath(old.ID)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("its waiter error file stays: %v", err)
+	}
+	if _, err := os.Stat(s.ErrPath(kept.ID)); err != nil {
+		t.Errorf("a kept tombstone lost its waiter error file: %v", err)
 	}
 	if _, ok, _ := s.Get(old.ID); ok {
 		t.Error("a tombstone ended 24h01m ago stays")
@@ -307,5 +326,74 @@ func TestHeartbeat(t *testing.T) {
 	}
 	if n := names(t, dir); !slices.Equal(n, []string{"heartbeat"}) {
 		t.Errorf("beats left %v", n)
+	}
+}
+
+func TestEveryEndReasonIsKnown(t *testing.T) {
+	want := []string{EndDestroyed, EndLifetime, EndGuestExit, EndVMMCrash, EndOOM, EndHostOOM,
+		EndMemoryReclaim, EndHostReboot, EndDaemonLost, EndCreateFailed, EndDiskFailed,
+		EndAbuseScan, EndAbuseFlood, EndAbuseMining, EndAbuseSpoof}
+	if !slices.Equal(EndReasons(), want) {
+		t.Errorf("EndReasons %v, want the fifteen of spec 3.9 %v", EndReasons(), want)
+	}
+	s, _ := open(t)
+	for _, reason := range want {
+		r := gone("k-"+reason, t0)
+		r.EndReason = reason
+		if err := s.Put(r); err != nil {
+			t.Errorf("Put refuses %s: %v", reason, err)
+		}
+	}
+}
+
+func TestSlotFilesFollowTheVM(t *testing.T) {
+	s, dir := open(t)
+	vms := filepath.Join(dir, "vms")
+	if got := s.SlotExitPath("bn3-0a1b2c3d"); got != filepath.Join(vms, "slot-bn3-0a1b2c3d.exit") {
+		t.Errorf("slot exit path %s", got)
+	}
+	if got := s.SlotErrPath("bn3-0a1b2c3d"); got != filepath.Join(vms, "slot-bn3-0a1b2c3d.err") {
+		t.Errorf("slot error path %s", got)
+	}
+	for _, p := range []string{s.SlotExitPath("bn3-0a1b2c3d"), s.SlotErrPath("bn3-0a1b2c3d")} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := running("k6")
+	if err := s.BindSlotFiles("bn3-0a1b2c3d", r.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{s.ExitPath(r.ID), s.ErrPath(r.ID)} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s after bind: %v", p, err)
+		}
+	}
+	if err := s.BindSlotFiles("../x", r.ID); err == nil {
+		t.Error("BindSlotFiles takes a slot name with a slash")
+	}
+	if err := s.Put(r); err != nil {
+		t.Fatal(err)
+	}
+	if all, err := s.All(); err != nil || len(all) != 1 {
+		t.Errorf("All reads %d records and %v beside the slot files", len(all), err)
+	}
+}
+
+func TestSlotHoldTimes(t *testing.T) {
+	r := running("k7")
+	r.SlotAt, r.SlotFreedAt = t0.Add(time.Second), t0.Add(time.Hour)
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"slot_at", "slot_freed_at"} {
+		if !strings.Contains(string(b), `"`+k+`":`) {
+			t.Errorf("%s lacks %q", b, k)
+		}
+	}
+	b, _ = json.Marshal(running("k8"))
+	if strings.Contains(string(b), "slot_at") || strings.Contains(string(b), "slot_freed_at") {
+		t.Errorf("a record with no slot hold names one: %s", b)
 	}
 }

@@ -50,6 +50,12 @@ func StartLine(budget int64, percent int) int64 {
 	return budget * int64(percent) / 100
 }
 
+// Free is MemAvailable less the template page cache memory.min keeps, at most the budget (R26)
+// MemAvailable counts protected template pages as free, so the floor and reclaim read this
+func Free(r Reading, a hostcfg.Admission) int64 {
+	return r.MemAvailableMiB - min(max(r.TemplatesMiB, 0), a.TemplateBudgetMiB)
+}
+
 // Charge is a new VM's count until its first reading, plus its template copy under 12.2 b
 func Charge(a hostcfg.Admission, tplNonZeroMiB int64) int64 {
 	if a.ShareTemplate {
@@ -119,7 +125,7 @@ func (g *Gate) Admit(r Reading, charge int64) bool {
 	if r.UsedMiB+r.InFlightMiB+charge >= line {
 		return false
 	}
-	return r.MemAvailableMiB-r.InFlightMiB-charge > g.cfg.HostFloorMiB
+	return Free(r, g.cfg)-r.InFlightMiB-charge > g.cfg.HostFloorMiB
 }
 
 // Victim is a VM memory reclaim may end
@@ -208,9 +214,16 @@ func CgroupUse(dir string) (int64, error) {
 	return max(current-s.activeFile-s.inactiveFile+s.fileDirty+s.fileWriteback, 0), nil
 }
 
+// readFile reads a cgroup file, a variable so a test can answer ENODEV
+var readFile = os.ReadFile
+
 // readCgroupFile reads one file of a cgroup, or answers gone once the cgroup itself is gone
+// ENODEV is a cgroup removed between the open and the read (R26)
 func readCgroupFile(dir, name string) (raw []byte, gone bool, err error) {
-	raw, err = os.ReadFile(filepath.Join(dir, name))
+	raw, err = readFile(filepath.Join(dir, name))
+	if errors.Is(err, syscall.ENODEV) {
+		return nil, true, nil
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		if _, serr := os.Stat(dir); errors.Is(serr, fs.ErrNotExist) {
 			return nil, true, nil
@@ -234,9 +247,17 @@ func UsedMiB(dirs []string) (int64, error) {
 
 // TemplatesMiB is what the files under dir take on disk, holes left out, rounded up to a MiB
 // Symbolic links are not followed, and a file removed during the walk counts nothing
+// A root that is no real folder, such as a link to one, is an error (R26)
 func TemplatesMiB(dir string) (int64, error) {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return 0, err
+	}
+	if !fi.IsDir() {
+		return 0, fmt.Errorf("templates root %s is not a folder", dir)
+	}
 	var total int64
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if path != dir && errors.Is(err, fs.ErrNotExist) {
 				return nil

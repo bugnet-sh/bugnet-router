@@ -26,10 +26,11 @@ var (
 )
 
 // Spawn starts the waiter as its VM scope's first process and returns once it dropped root
-func Spawn(exe string, scope cgroup.Scope, jailerArgv []string, statusFile *os.File,
+// errFile is the core's per-slot file, which takes what the waiter and its jailer print (R28)
+func Spawn(exe string, scope cgroup.Scope, jailerArgv []string, statusFile, errFile *os.File,
 	dropUID int) (int, error) {
-	if statusFile == nil {
-		return 0, errors.New("the waiter needs the status file the core opened")
+	if statusFile == nil || errFile == nil {
+		return 0, errors.New("the waiter needs the status and error files the core opened")
 	}
 	argv, err := spawnArgv(exe, scope, jailerArgv, dropUID)
 	if err != nil {
@@ -40,15 +41,8 @@ func Spawn(exe string, scope cgroup.Scope, jailerArgv []string, statusFile *os.F
 		return 0, err
 	}
 	defer func() { _ = readyR.Close() }()
-	// errors go to a file with no name, never a pipe whose closing could SIGPIPE the waiter
-	errFile, err := os.CreateTemp("", "bugnet-host-waiter-")
-	if err != nil {
-		_ = readyW.Close()
-		return 0, err
-	}
-	_ = os.Remove(errFile.Name())
-	defer func() { _ = errFile.Close() }()
 	// systemd-run makes the scope under bugnet-vms.slice with its limits and Delegate=yes (R7)
+	// errors go to a file, never a pipe whose closing could SIGPIPE the waiter
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = []string{pathEnv}
 	cmd.Stderr = errFile
@@ -71,15 +65,19 @@ func Spawn(exe string, scope cgroup.Scope, jailerArgv []string, statusFile *os.F
 		return pid, nil
 	}
 	// a waiter that got into the scope ends with all of it, a scope it never entered is left
+	var kerr error
 	if cgroup.InScope(pid, scope) {
-		_ = scope.Group().Kill()
+		if kerr = scope.Group().Kill(); kerr != nil {
+			kerr = fmt.Errorf("its scope may still run a jailer: %w", kerr)
+		}
 	}
 	_ = cmd.Process.Kill()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 	}
-	return 0, fmt.Errorf("waiter of %s: %v: %s", scope.Unit, werr, tail(errFile))
+	return 0, errors.Join(fmt.Errorf("waiter of %s: %v: %s", scope.Unit, werr, Tail(errFile)),
+		kerr)
 }
 
 func awaitReady(r *os.File) error {
@@ -99,11 +97,11 @@ func awaitReady(r *os.File) error {
 	return fmt.Errorf("it said %q", b)
 }
 
-// tail reads the start of the waiter's error file for an error message
-func tail(f *os.File) string {
+// Tail reads the start of a waiter's error file for an error message, at most 2 KiB
+func Tail(f *os.File) string {
 	b := make([]byte, 2048)
 	n, _ := f.ReadAt(b, 0)
-	return strings.TrimSpace(string(b[:n]))
+	return strings.TrimSpace(string(b[:max(n, 0)]))
 }
 
 // Main is bugnet-host waiter, which reads nothing a guest controls and returns only on a failure

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/hostcfg"
 )
@@ -331,5 +332,44 @@ func TestGoneCoversARemovedGroup(t *testing.T) {
 		if got := gone(tc.err); got != tc.want {
 			t.Errorf("gone(%v) = %v, want %v", tc.err, got, tc.want)
 		}
+	}
+}
+
+func TestCPUReadsUsage(t *testing.T) {
+	g := &Group{Path: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(g.Path, "cpu.stat"),
+		[]byte("usage_usec 2500000\nuser_usec 2000000\nsystem_usec 500000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := g.CPU(); err != nil || got != 2500*time.Millisecond {
+		t.Errorf("CPU = %v, %v, want 2.5s", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(g.Path, "cpu.stat"), []byte("user_usec 1\n"),
+		0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.CPU(); err == nil {
+		t.Error("a cpu.stat without usage_usec read")
+	}
+}
+
+func TestKVMThreadsByName(t *testing.T) {
+	dir := t.TempDir()
+	old := procDir
+	t.Cleanup(func() { procDir = old })
+	procDir = dir
+	for pid, comm := range map[string]string{"12": "kvm-pit/1", "13": "kvm-nx-lpage-recovery-4401",
+		"14": "firecracker", "15": "kvm", "self": "kvm-pit/9", "16": "kvm-pit-not/1"} {
+		if err := os.MkdirAll(filepath.Join(dir, pid), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, pid, "comm"), []byte(comm+"\n"),
+			0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := KVMThreads()
+	if err != nil || !slices.Equal(got, []int{12, 13}) {
+		t.Errorf("KVMThreads = %v, %v, want [12 13]", got, err)
 	}
 }

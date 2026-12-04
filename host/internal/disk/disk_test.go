@@ -115,7 +115,7 @@ func (f *fakeDM) create(name, table string) error {
 func (f *fakeDM) remove(name string) error {
 	f.log("remove %s", name)
 	if f.busy[name] {
-		return errBusy
+		return ErrBusy
 	}
 	delete(f.active, name)
 	return nil
@@ -264,7 +264,7 @@ func TestIDsNeverReused(t *testing.T) {
 	}
 
 	f.busy[p.devName(2)] = true
-	if err := p.Delete(2); !errors.Is(err, errBusy) {
+	if err := p.Delete(2); !errors.Is(err, ErrBusy) {
 		t.Fatalf("a delete of a busy volume answered %v", err)
 	}
 	reopened, err := openWith(f, p.dir)
@@ -630,5 +630,42 @@ func TestUdevRuleCoversThePool(t *testing.T) {
 	p := &Pool{st: state{Name: DefaultName}}
 	if name := p.devName(MaxID); !strings.HasPrefix(name, DefaultName) {
 		t.Fatalf("a volume device %s falls outside the rule", name)
+	}
+}
+
+func TestKernelIOError(t *testing.T) {
+	names := []string{"sdb", "sdb2"}
+	for line, want := range map[string]bool{
+		"blk_update_request: I/O error, dev sdb, sector 2048 op 0x1:(WRITE) flags 0x800": true,
+		"I/O error, dev sdb2, sector 9 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 2":  true,
+		"critical medium error, dev sdb, sector 77 op 0x0:(READ) flags 0x0":              true,
+		"I/O error, dev sda, sector 2048 op 0x1:(WRITE) flags 0x800":                     false,
+		"I/O error, dev sdb22, sector 1 op 0x0:(READ)":                                   false,
+		"Buffer I/O error on dev dm-4, logical block 0, async page read":                 false,
+		"timeout error, dev sdb, sector 1 op 0x0:(READ)":                                 false,
+		"EXT4-fs (sdb2): I/O error, dev sdb3, sector 1":                                  false,
+		"": false,
+	} {
+		if got := KernelIOError(line, names); got != want {
+			t.Errorf("KernelIOError(%q) = %v, want %v", line, got, want)
+		}
+	}
+}
+
+func TestKmsgWatcherKeepsTheFirstError(t *testing.T) {
+	w := NewKmsgWatcher([]string{"sdb"})
+	if line, ok := w.Seen(); ok {
+		t.Fatalf("a fresh watcher saw %q", line)
+	}
+	w.Feed("6,1,2,-;sd 1:0:0:0: [sdb] Attached SCSI disk")
+	w.Feed("3,2,3,-;I/O error, dev sdb, sector 8 op 0x0:(READ) flags 0x0")
+	w.Feed("3,3,4,-;I/O error, dev sdb, sector 16 op 0x0:(READ) flags 0x0")
+	line, ok := w.Seen()
+	if !ok || !strings.Contains(line, "sector 8") {
+		t.Fatalf("the watcher saw %q %v, want the first error", line, ok)
+	}
+	w.Feed("not a record")
+	if line2, _ := w.Seen(); line2 != line {
+		t.Errorf("a later line replaced the first error with %q", line2)
 	}
 }
