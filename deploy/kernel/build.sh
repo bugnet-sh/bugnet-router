@@ -163,7 +163,7 @@ inner() {
 		echo "the config does not resolve to itself here, run build.sh --make-config" >&2
 		return 1
 	fi
-	# A fixed user, host and time keep the build's bytes the same on every run
+	# A fixed user, host and time keep the build's time and machine out of the image
 	KBUILD_BUILD_USER=bugnet KBUILD_BUILD_HOST=bugnet KBUILD_BUILD_VERSION=1 \
 		KBUILD_BUILD_TIMESTAMP="$SOURCE_DATE" "${kmake[@]}" -j"$(nproc)" vmlinux
 	if [[ $(cat include/config/kernel.release) != "$KERNEL_VERSION" ]]; then

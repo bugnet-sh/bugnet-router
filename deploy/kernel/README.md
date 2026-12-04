@@ -34,13 +34,16 @@ check the source tarball against `SOURCE_SHA256` and Firecracker's config agains
 `BASE_CONFIG_SHA256` before use, and keep both downloads in `dist/`. Docker runs the container on
 its own architecture: amd64 builds natively, arm64 (a Mac) builds with Ubuntu's x86_64 cross
 compiler and its libc, so the toolchain probes behind `CC_CAN_LINK` read the same.
-`BUGNET_KERNEL_PLATFORM=linux/amd64` forces amd64, under emulation on an arm64 host.
+`BUGNET_KERNEL_PLATFORM=linux/amd64` forces amd64. Under emulation on an arm64 Mac, `cc1`
+segfaulted on 2026-12-04, so use the cross compiler there.
 
 The build first runs `olddefconfig` and fails unless the config resolves to itself, the compiler's
 `CONFIG_CC_VERSION_TEXT` line aside. On 2026-12-04 the config resolved to the same bytes natively
-on amd64 and with the cross compiler on arm64. A fixed `KBUILD_BUILD_USER`, `KBUILD_BUILD_HOST`,
-`KBUILD_BUILD_VERSION` and `KBUILD_BUILD_TIMESTAMP` (`SOURCE_DATE`) keep the image's bytes free of
-the build's time and machine.
+on amd64 (in CI) and with the cross compiler on arm64. A fixed `KBUILD_BUILD_USER`,
+`KBUILD_BUILD_HOST`, `KBUILD_BUILD_VERSION` and `KBUILD_BUILD_TIMESTAMP` (`SOURCE_DATE`) keep the
+build's time and machine out of the image. The cross build is still not the native build byte for
+byte: on 2026-12-04 both carried the same version banner and lay 4,096 bytes apart. The kernel of
+record is CI's, and a local build serves to try a config.
 
 ## The source and the config
 
@@ -83,8 +86,28 @@ Commit the record from the artifact as `builds/<tag>.json`. It holds four fields
 (spec 4.3). Keep the vmlinux beside the host's release files, since the artifact expires, and check
 it against the record wherever it is copied.
 
+Kernels of record:
+
+- `kernel-6.1.193-1`, CI run 47261491613 on 2026-12-04, vmlinux SHA-256
+  `43e7fd2b1bce6a67a6f0b8d547375d2f5e939d8c4389839e938d749ffaa388cd`
+
 ## Checked on the server
 
-A lab boot with this kernel proves it before templates use it: raw Firecracker boots the Alpine lab
-rootfs and its agent answers on vsock port 52, and in a copy of that rootfs with nftables added,
-`nft -f` of the `inet bugnet` table `run/internal/harden/rules.go` writes loads with exit 0.
+Each kernel of record boots in the lab before templates use it. Raw Firecracker v1.18.0 boots the
+Alpine lab rootfs with 1 vCPU and 256 MiB, and the lab agent answers on vsock port 52. In a copy of
+that rootfs with Alpine's nftables 1.1.6 added, `nft -f` loads the `inet bugnet` table that
+`run/internal/harden/rules.go` writes (resolvers, mail ports, deny ranges, the mining pool set and
+both hooks) with exit 0, twice.
+
+`kernel-6.1.193-1` on the self server, 2026-12-04, boot arguments `reboot=k panic=1 pci=off quiet
+loglevel=1 8250.nr_uarts=0 init_on_free=1 init=/sbin/lab-init`:
+
+| Check | Result |
+|---|---|
+| Agent answers | yes, 477 ms from spawn |
+| `uname -r`, `uname -v` | `6.1.193`, `#1 SMP PREEMPT_DYNAMIC 2026-11-23` |
+| `nft -f` of harden's table, twice | exit 0 and 0, 19 reject rules in `output` |
+| `/dev/net/tun`, `fuse` in `/proc/filesystems` | present |
+| VMGenID | the `vmgenid` ACPI driver holds `VMGENCTR:00` |
+| `/proc/modules` | absent |
+| The lab's old kernel, Firecracker CI 6.1.155 | `nft` exit 3 (no netlink), no `/dev/net/tun` |
