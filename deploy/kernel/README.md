@@ -133,7 +133,10 @@ that follows it.
 Kernels of record:
 
 - `kernel-6.1.193-1`, CI run 47261491613 on 2026-12-04, vmlinux SHA-256
-  `43e7fd2b1bce6a67a6f0b8d547375d2f5e939d8c4389839e938d749ffaa388cd`
+  `43e7fd2b1bce6a67a6f0b8d547375d2f5e939d8c4389839e938d749ffaa388cd`. No patches, so power-off
+  and halt leave the VMM running; templates do not use it. Its vmlinux is not a release asset.
+- `kernel-6.1.193-2`, CI run 47283493496 on 2026-12-04, the power-off patch, vmlinux SHA-256
+  `dd1233d780b51cea48746a1b9bfce289801e2b4919010087cdb07a8364e54437`, a release asset of its tag
 
 ## Checked on the server
 
