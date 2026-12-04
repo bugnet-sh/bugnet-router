@@ -1,0 +1,21 @@
+//go:build !linux
+
+package jail
+
+import (
+	"errors"
+	"net"
+	"os"
+)
+
+var errLinux = errors.New("jail paths and peer checks need Linux")
+
+// OpenBeneath fails off Linux, which alone has openat2
+func OpenBeneath(_ *os.File, _ string, _ int) (*os.File, error) {
+	return nil, errLinux
+}
+
+// PeerPID fails off Linux, which alone has SO_PEERCRED
+func PeerPID(_ *net.UnixConn) (int, error) {
+	return 0, errLinux
+}
