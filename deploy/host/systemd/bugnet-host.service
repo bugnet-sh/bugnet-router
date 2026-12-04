@@ -1,0 +1,24 @@
+# The self host core (spec 3.1), root, serves HostService on port 7443 of 62.210.129.131
+# KillMode=process leaves the VMs and their waiters running across a core restart
+[Unit]
+Description=Bugnet self host core
+Documentation=file:///opt/bugnet/host/current
+Requires=nftables.service
+After=nftables.service network-online.target chrony.service
+Wants=network-online.target
+RequiresMountsFor=/run/bugnet-host/templates /run/bugnet-host/jail /var/lib/bugnet-host
+
+[Service]
+ExecStart=/opt/bugnet/host/current/bugnet-host core -config /etc/bugnet-host/host.toml
+EnvironmentFile=/etc/bugnet-host/host.env
+Delegate=yes
+KillMode=process
+OOMScoreAdjust=-900
+TasksMax=infinity
+LimitNOFILE=1048576
+LimitCORE=0
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

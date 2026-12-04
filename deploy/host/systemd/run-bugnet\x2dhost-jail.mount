@@ -1,0 +1,13 @@
+# Jails in RAM (spec 3.1), exec and device nodes allowed for the jailer, the sandbox memory budget
+[Unit]
+Description=Bugnet self host jails in RAM
+Before=bugnet-host.service
+
+[Mount]
+What=tmpfs
+Where=/run/bugnet-host/jail
+Type=tmpfs
+Options=nosuid,mode=0711,size=12G
+
+[Install]
+WantedBy=local-fs.target

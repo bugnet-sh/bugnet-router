@@ -1,0 +1,13 @@
+# The gate relay's port (spec 5.2), bound to the server's IPv4 address alone, never IPv6
+# FreeBind lets it bind at boot before DHCP has put the address on eno1
+[Unit]
+Description=Bugnet self host gate relay socket
+
+[Socket]
+ListenStream=62.210.129.131:443
+FreeBind=yes
+NoDelay=yes
+Service=bugnet-host-relay.service
+
+[Install]
+WantedBy=sockets.target
