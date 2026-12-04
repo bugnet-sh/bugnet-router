@@ -185,6 +185,9 @@ func (t poolFile) read(i int) (Pool, error) {
 	case gpuProviders[t.Provider]:
 		return Pool{}, fmt.Errorf("%s.provider %s cannot keep a pool, no GPU sandbox starts "+
 			"before payment", where, t.Provider)
+	case t.Provider == "self":
+		return Pool{}, fmt.Errorf("%s.provider self cannot keep a pool, a pool VM would hold "+
+			"memory the server sells to paid starts", where)
 	case t.Size == "":
 		return Pool{}, fmt.Errorf("%s.size must name a size the provider sells", where)
 	case t.Min < 0 || t.Max < 1 || t.Max > 1000 || t.Min > t.Max:

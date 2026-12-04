@@ -92,6 +92,14 @@ func (f selfFile) read(d selfFile) (Self, error) {
 		VCPUHourPriceMicros: f.VCPUHourPriceMicros, GiBHourPriceMicros: f.GiBHourPriceMicros,
 		MinOrderMicros: f.MinOrderMicros, CertDir: cmp.Or(f.CertDir, d.CertDir),
 	}
+	if !f.HardenRequired {
+		return Self{}, errors.New("self.harden_required must stay true, so a VM whose harden " +
+			"fails never serves and the order goes to the next provider")
+	}
+	if !f.HardenNoGateway {
+		return Self{}, errors.New("self.harden_no_gateway must stay true, a VM's gateway is the " +
+			"host, whose services a renter must not reach")
+	}
 	if s.Addr != "" && !isHostPort(s.Addr) {
 		return Self{}, errors.New("self.addr must be host:port with a port from 1 to 65535, " +
 			"such as 62.210.129.131:7443")

@@ -92,9 +92,12 @@ func TestHostLinesShowClockSkew(t *testing.T) {
 		{1500 * time.Millisecond, 0, nil},
 		{3*time.Second + 123456*time.Microsecond, 0, []string{"self clock skew 3.123s"}},
 		// Admission adds half the round trip, so a slow read in step stops every start too
-		{100 * time.Millisecond, 2100 * time.Millisecond,
-			[]string{"self clock skew 100ms, round trip 4.2s"}},
-		{3 * time.Second, time.Millisecond, []string{"self clock skew 3s, round trip 2ms"}},
+		{0, 2100 * time.Millisecond, []string{"self clock unsure"}},
+		{100 * time.Millisecond, 2100 * time.Millisecond, []string{"self clock unsure"}},
+		{time.Second, time.Second + 1, []string{"self clock unsure"}},
+		// A skew past the bound on its own is named, whatever the round trip
+		{3 * time.Second, time.Millisecond, []string{"self clock skew 3s"}},
+		{2*time.Second + time.Millisecond, time.Second, []string{"self clock skew 2.001s"}},
 		{time.Second, time.Second, nil},
 		{1500 * time.Millisecond, 400 * time.Millisecond, nil},
 	} {

@@ -230,6 +230,8 @@ type refusing struct{ shaped }
 
 func (refusing) Admits(provider.Size, time.Duration) bool { return false }
 
+func (refusing) DrainIn() (time.Duration, bool) { return 0, false }
+
 func TestAdmitterClosesLanding(t *testing.T) {
 	full := refusing{newShaped(t, "full", 1000, provider.Capabilities{}, size("2x2", 2, 2, 10))}
 	open := newShaped(t, "open", 1000, provider.Capabilities{}, size("2x2", 2, 2, 10))

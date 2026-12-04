@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -215,6 +216,43 @@ version = "2026.12.1"
 	eq(t, c.Images.Exempt, []string{"local", "self"})
 	eq(t, c.Images.Accept, []string{"2026.12.1"})
 	eq(t, c.Pricing.Rule.Overhead, map[string]time.Duration{"self": 0})
+}
+
+// TestSelfRefusedWhereItCannotServe is one row for each list or switch self never takes
+func TestSelfRefusedWhereItCannotServe(t *testing.T) {
+	pool := "[[pools.pool]]\nprovider = %q\nsize = \"2x2\"\nmax = 1\n"
+	runGPUChecks(t, map[string]gpuCheck{
+		"ssh": {
+			pass:   "[ssh]\nproviders = [\"e2b\"]\n",
+			refuse: "[ssh]\nproviders = [\"e2b\", \"self\"]\n",
+			want:   "ssh.providers may not list self",
+		},
+		"hooks": {
+			pass:   "[hooks]\nproviders = [\"e2b\"]\n",
+			refuse: "[hooks]\nproviders = [\"e2b\", \"self\"]\n",
+			want:   "hooks.providers may not list self",
+		},
+		"pool": {
+			pass:   fmt.Sprintf(pool, "boxd"),
+			refuse: fmt.Sprintf(pool, "self"),
+			want:   "pools.pool[0].provider self cannot keep a pool",
+		},
+		"reserve": {
+			pass:   "[reserve]\nspeculative_providers = [\"e2b\"]\n",
+			refuse: "[reserve]\nspeculative_providers = [\"e2b\", \"self\"]\n",
+			want:   "reserve.speculative_providers cannot list self",
+		},
+		"harden required": {
+			pass:   "[self]\nharden_required = true\n",
+			refuse: "[self]\nharden_required = false\n",
+			want:   "self.harden_required must stay true",
+		},
+		"harden no gateway": {
+			pass:   "[self]\nharden_no_gateway = true\n",
+			refuse: "[self]\nharden_no_gateway = false\n",
+			want:   "self.harden_no_gateway must stay true",
+		},
+	})
 }
 
 func TestSelfHardenRule(t *testing.T) {

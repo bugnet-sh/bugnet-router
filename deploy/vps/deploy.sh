@@ -14,7 +14,8 @@
 #
 # Every step is idempotent. It never prints a secret. RUNBOOK.md is the order of operations. A
 # deploy, a rollback included, stops before any change when its config/router.toml drops a
-# provider that still has live placements (spec 8.2). A test sources this file for its functions.
+# provider that still has live placements (spec 8.2), against the installed list and the one the
+# last good deploy wrote to /etc/bugnet/deployed. A test sources this file for its functions.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -161,14 +162,34 @@ SQL
 	printf '%s\n' "$n"
 }
 
+# last_providers prints the providers line the last good deploy wrote to $deployed, one a line,
+# nothing when the file or the line is missing, and fails on an entry no provider name could be
+last_providers() {
+	local p names=()
+	[[ -f $deployed ]] || return 0
+	read -ra names <<<"$(env_value "$deployed" providers)"
+	for p in "${names[@]}"; do
+		[[ $p =~ ^[a-z0-9][a-z0-9_-]*$ ]] || return 1
+		printf '%s\n' "$p"
+	done
+}
+
 # guard_providers refuses a bundle whose providers drop one that still has live placements,
-# since without it the router can neither reach nor end them (spec 8.2). It compares the lists
-# first and counts only for a dropped provider, so a rollback that drops none needs no database
+# since without it the router can neither reach nor end them (spec 8.2). The live list is the
+# installed router.toml's and the last good deploy's together, since a deploy that fails after
+# install_configs leaves the old router-api placing on a provider the installed file no longer
+# lists. It compares the lists first and counts only for a dropped provider, so a rollback that
+# drops none needs no database
 guard_providers() {
-	local old new p n dropped=()
-	[[ -f $etc/router.toml ]] || return 0
-	old=$(providers_of "$etc/router.toml") ||
-		die "cannot read providers in $etc/router.toml on one line, so nothing was changed"
+	local old="" last new p n dropped=()
+	if [[ -f $etc/router.toml ]]; then
+		old=$(providers_of "$etc/router.toml") ||
+			die "cannot read providers in $etc/router.toml on one line, so nothing was changed"
+	fi
+	last=$(last_providers) ||
+		die "cannot read providers in $deployed, so nothing was changed"
+	old=$(printf '%s\n%s\n' "$old" "$last" | sed '/^$/d' | sort -u)
+	[[ -n $old ]] || return 0
 	new=$(providers_of "$here/config/router.toml") ||
 		die "cannot read providers in config/router.toml on one line, so nothing was changed"
 	for p in $old; do
@@ -689,6 +710,9 @@ cmd_deploy() {
 	check_bundle
 	guard_providers
 	preflight
+	# The list the guard reads back once this deploy is good, preflight having read it whole
+	local listed
+	listed=$(providers_of "$here/config/router.toml" | paste -sd' ' -)
 	install_packages
 	install_backup
 	backup_database
@@ -716,7 +740,7 @@ cmd_deploy() {
 	fi
 	flip_current router edge ssh egress
 	restart_worker
-	printf 'current=%s\nprevious=%s\n' "$version" "$previous" >"$deployed"
+	printf 'current=%s\nprevious=%s\nproviders=%s\n' "$version" "$previous" "$listed" >"$deployed"
 	warm_names
 	say "running check.sh"
 	if ! "$opt/check.sh"; then

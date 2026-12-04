@@ -251,6 +251,8 @@ type StartCoster interface {
 // Admitter is a provider that knows whether a start of size fits now and may live for life
 type Admitter interface {
 	Admits(size Size, life time.Duration) bool
+	// DrainIn is how long until the provider drains, above 0, the most life Admits grants
+	DrainIn() (time.Duration, bool)
 }
 
 // MinPricer is a provider whose every start, window and extension costs at least a floor

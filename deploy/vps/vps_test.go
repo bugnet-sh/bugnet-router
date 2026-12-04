@@ -404,16 +404,16 @@ echo "${STUB_LIVE:-0}"
 	"curl":       logCall + "exit 7\n",
 }
 
-// guardRun runs cmd_deploy with the installed and the new router.toml providers given, the
-// installed file left out when installed is empty, and stops it where preflight would start
+// guardRun runs cmd_deploy on installed, next and DEPLOYED as its files and stops at preflight
 func guardRun(t *testing.T, installed, next string, vars map[string]string) (string, string,
 	error) {
 	t.Helper()
 	body := `
-etc=$T/etc keys=$T/etc/keys here=$T/bundle opt=$T/opt
+etc=$T/etc keys=$T/etc/keys here=$T/bundle opt=$T/opt deployed=$T/etc/deployed
 mkdir -p "$etc" "$here/config" "$T/bin" "$opt/router/current"
 printf '%s\n' "$NEXT" >"$here/config/router.toml"
 [[ -z $INSTALLED ]] || printf '%s\n' "$INSTALLED" >"$etc/router.toml"
+[[ -z ${DEPLOYED:-} ]] || printf '%s' "$DEPLOYED" >"$deployed"
 cp "$(command -v bugnet-dev)" "$T/bin/bugnet-dev"
 cp "$(command -v bugnet-dev)" "$opt/router/current/bugnet-dev"
 check_bin_dir() { :; }
@@ -503,6 +503,104 @@ func TestDeployGuardSkipsQueryWhenNothingDrops(t *testing.T) {
 		if log != "" {
 			t.Errorf("%s: the guard ran\n%s", name, log)
 		}
+	}
+}
+
+// fullDeploy stubs each step past the guard but install_configs, and roll fails on ROLL_FAILS=1
+const fullDeploy = `
+etc=$T/etc keys=$T/etc/keys here=$T/bundle opt=$T/opt deployed=$T/etc/deployed
+mkdir -p "$etc" "$here/config" "$T/bin" "$opt"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$opt/check.sh"
+chmod +x "$opt/check.sh"
+check_bin_dir() { :; }
+check_bundle() { :; }
+for f in preflight install_packages install_backup backup_database install_users \
+	install_postgres install_valkey install_binaries install_units install_haproxy \
+	install_firewall install_loopback_rule install_certs migrate flip_current restart_worker \
+	warm_names; do
+	eval "$f() { :; }"
+done
+install_configs() { cp "$here/config/router.toml" "$etc/router.toml"; }
+roll() { [[ ${ROLL_FAILS:-0} == 0 ]] || die "router-api@$version never became ready"; }
+deploy() {
+	local rc
+	printf '== %s\n' "$1" >>"$STUB_LOG"
+	set +e
+	(set -e; cmd_deploy "$1" "$T/bin")
+	rc=$?
+	set -e
+	printf '== %s ended %s: %s\n' "$1" "$rc" "$(tr '\n' ' ' <"$deployed")"
+}
+`
+
+func TestDeployGuardRemembersTheLastGoodProviders(t *testing.T) {
+	// A deploy dropping self fails after install_configs while the old router still places there
+	body := fullDeploy + `
+printf 'providers = ["boat", "self"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat self\n' >"$deployed"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+export STUB_LIVE=0 ROLL_FAILS=1
+deploy v2
+export STUB_LIVE=1 ROLL_FAILS=0
+deploy v2
+export STUB_LIVE=0
+deploy v2
+export STUB_PSQL_EXIT=2
+deploy v3
+`
+	out, log, err := deployScript(t, guardStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	var ends []string
+	for l := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(l, "== ") {
+			ends = append(ends, l)
+		}
+	}
+	want := []string{
+		// self is dropped with none live, then the roll fails, so the file keeps self
+		"== v2 ended 1: current=v1 previous=v0 providers=boat self ",
+		// the installed file lacks self now, the deployed file still names it
+		"== v2 ended 1: current=v1 previous=v0 providers=boat self ",
+		"== v2 ended 0: current=v2 previous=v1 providers=boat ",
+		// nothing is dropped from boat, so a failing psql changes nothing
+		"== v3 ended 0: current=v3 previous=v2 providers=boat ",
+	}
+	if !slices.Equal(ends, want) {
+		t.Fatalf("the four deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(ends, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	if !strings.Contains(out, "drops provider self, which still has live placements: 1.") {
+		t.Errorf("the retry did not name self's live placement:\n%s", out)
+	}
+	runs := strings.Split(log, "== ")
+	if len(runs) != 5 {
+		t.Fatalf("the log holds %d runs, want 4:\n%s", len(runs)-1, log)
+	}
+	for i, counted := range []bool{true, true, true, false} {
+		if got := strings.Contains(runs[i+1], " p=self\n"); got != counted {
+			t.Errorf("run %d counted self %v, want %v:\n%s", i+1, got, counted, runs[i+1])
+		}
+		if strings.Contains(runs[i+1], " p=boat\n") {
+			t.Errorf("run %d counted boat, which no run drops:\n%s", i+1, runs[i+1])
+		}
+	}
+
+	// A deployed file with no providers line, as an older deploy.sh writes it, reads as none
+	boat := "providers = [\"boat\"]\n"
+	out, log, err = guardRun(t, boat, boat, map[string]string{
+		"DEPLOYED": "current=v1\nprevious=v0\n", "STUB_PSQL_EXIT": "2"})
+	if err != nil || !strings.Contains(out, "preflight reached") || log != "" {
+		t.Errorf("no providers line: err %v, want the deploy to go on uncounted:\n%s\n%s", err,
+			out, log)
+	}
+	// A line the guard cannot trust refuses before any change
+	out, _, err = guardRun(t, boat, boat, map[string]string{
+		"DEPLOYED": "current=v1\nproviders=boat *\n"})
+	if err == nil || !strings.Contains(out, "cannot read providers in") ||
+		strings.Contains(out, "preflight reached") {
+		t.Errorf("an untrusted line: err %v, want a refusal:\n%s", err, out)
 	}
 }
 

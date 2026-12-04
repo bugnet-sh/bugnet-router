@@ -17,12 +17,16 @@ type admitting struct {
 	*local.Provider
 	admits bool
 	lives  []time.Duration
+	// drain is how long until the provider drains, none at 0
+	drain time.Duration
 }
 
 func (a *admitting) Admits(_ provider.Size, life time.Duration) bool {
 	a.lives = append(a.lives, life)
-	return a.admits
+	return a.admits && (a.drain <= 0 || life <= a.drain)
 }
+
+func (a *admitting) DrainIn() (time.Duration, bool) { return a.drain, a.drain > 0 }
 
 // floored is a local provider whose every start, window and extension costs at least floor
 type floored struct {
@@ -80,6 +84,67 @@ func TestAdmitterAsksForTheWholeLife(t *testing.T) {
 		}
 		eq(t, a.lives, []time.Duration{c.want})
 	}
+}
+
+func TestMaxWindowEndsByDrain(t *testing.T) {
+	for _, c := range []struct {
+		drain, capped time.Duration
+		most          int
+		why           string
+	}{
+		{0, 0, 1430, "no drain leaves the lifetime limit"},
+		{50 * time.Minute, 0, 40, "45 minutes before the drain hold 4 steps"},
+		{45 * time.Minute, 0, 40, "a window may end at the drain less the slack"},
+		{44 * time.Minute, 0, 30, "a minute short drops a step"},
+		{5 * time.Minute, 0, 0, "a drain within the slack leaves no window"},
+		{time.Nanosecond, 0, 0, "a drain at hand leaves no window"},
+		{3 * time.Hour, 65 * time.Minute, 60, "a lifetime limit under the drain still caps"},
+	} {
+		a := &admitting{admits: true, drain: c.drain}
+		a.Provider = newLocal(t, "self", selfRate, time.Second)
+		var p provider.Provider = a
+		if c.capped > 0 {
+			p = capped{admitting: a, limit: c.capped}
+		}
+		e := engine(fakeHealth{}, p)
+		cs, err := e.Candidates(Inputs{Package: live(10), Rule: boatRule})
+		if c.most == 0 {
+			// No start of the package fits before the drain, so no landing is open
+			eq(t, errors.Is(err, ErrNoCandidate), true)
+			lands := e.Lands(Inputs{Package: live(10), Rule: boatRule})
+			cs = []Candidate{lands[0].Candidate}
+		} else if err != nil {
+			t.Fatalf("%s: %v", c.why, err)
+		}
+		if got := e.MaxWindow(cs, 10, 24*60); got != c.most {
+			t.Errorf("%s: MaxWindow %d, want %d", c.why, got, c.most)
+		}
+		// Every window advertised quotes available, the next step past it never
+		for w := 10; w <= c.most; w += 10 {
+			win, _ := live(10).Window(w)
+			if _, ok := e.Quote(Inputs{Package: win, Rule: boatRule}); !ok {
+				t.Errorf("%s: the advertised %d minutes quote unavailable", c.why, w)
+			}
+		}
+		if next, ok := live(10).Window(c.most + 10); ok {
+			if _, ok := e.Quote(Inputs{Package: next, Rule: boatRule}); ok {
+				t.Errorf("%s: %d minutes past the longest window quote available", c.why,
+					c.most+10)
+			}
+		}
+	}
+}
+
+// capped is an admitting provider whose lifetime limit is limit
+type capped struct {
+	*admitting
+	limit time.Duration
+}
+
+func (c capped) Capabilities() provider.Capabilities {
+	caps := c.admitting.Capabilities()
+	caps.MaxLifetime = c.limit
+	return caps
 }
 
 func TestFloorOnStart(t *testing.T) {

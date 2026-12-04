@@ -210,14 +210,18 @@ sessions 1 minute, egress 5 minutes, router-api up to 31 minutes, the SSH gatewa
 every new instance, and the old ones keep serving. A failed `check.sh` fails the deploy. To go
 back: `cd ~/bugnet-deploy/<old version> && sudo ./deploy.sh <old version> ./bin`.
 
-Before any change, `deploy.sh` compares the installed `/etc/bugnet/router.toml`'s `providers`
-with the bundle's. When the bundle drops one, it counts that provider's placements that are not
-`terminated` (those still placing on it included) with `psql` as `postgres` on the local
-socket, and stops naming the provider while any is live: without it in `providers` the router
-can neither reach nor end them (spec 8.2). Drain the provider first or fix forward. When nothing
-is dropped it runs no query and never calls router-api, so a rollback works during a router-api
-outage. A count that fails also stops the deploy. Only bundles from this change on carry the
-guard, so a rollback to an older bundle runs without it.
+Before any change, `deploy.sh` compares the bundle's `providers` with the installed
+`/etc/bugnet/router.toml`'s and the `providers=` line the last good deploy wrote to
+`/etc/bugnet/deployed`, taken together. A deploy that fails after it installs the settings leaves
+the old router-api placing on a provider the installed file no longer lists, so its retry still
+counts that provider. A missing file or line means the installed list alone. When the bundle drops
+one, it counts that provider's placements that are not `terminated` (those still placing on it
+included) with `psql` as `postgres` on the local socket, and stops naming the provider while any is
+live: without it in `providers` the router can neither reach nor end them (spec 8.2). Drain the
+provider first or fix forward. When nothing is dropped it runs no query and never calls router-api,
+so a rollback works during a router-api outage. A count that fails, or a `providers=` line with an
+entry no provider name could be, also stops the deploy. Only bundles from this change on carry the
+guard, so a rollback to an older bundle runs without it and writes no `providers=` line.
 
 While `self` is in `providers`, the deploy also needs `SELF_HEARTBEAT_URL` in `router.env` and
 the router's pair for the self daemon, which `deploy.sh mtls-host` installs from the `vps`

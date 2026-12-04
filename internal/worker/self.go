@@ -17,6 +17,7 @@ import (
 
 	"github.com/bugnet-sh/bugnet-router/internal/jobargs"
 	"github.com/bugnet-sh/bugnet-router/internal/provider"
+	"github.com/bugnet-sh/bugnet-router/internal/provider/self"
 	"github.com/bugnet-sh/bugnet-router/internal/saga"
 	"github.com/bugnet-sh/bugnet-router/internal/wallets"
 )
@@ -190,7 +191,8 @@ func (w *Worker) selfWindow(ctx context.Context) error {
 // goodReading reports whether the clocks agree as admission reads them and no cordon but a window
 func goodReading(r provider.HostReport) bool {
 	// A skew stops every start yet is no daemon problem line, so only this rule pages it
-	return r.Skew+r.Slack <= r.MaxSkew && (!r.Cordoned || r.CordonReason == windowCordon)
+	return self.ClockOf(r.Skew, r.Slack, r.MaxSkew) == self.ClockInStep &&
+		(!r.Cordoned || r.CordonReason == windowCordon)
 }
 
 // beat sends the heartbeat GET at most once in beatGap, never naming its address in a log

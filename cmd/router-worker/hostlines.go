@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/bugnet-sh/bugnet-router/internal/provider"
+	"github.com/bugnet-sh/bugnet-router/internal/provider/self"
 )
 
 // hostUnreachedAfter is how long a daemon may go unread before /monitor names it
@@ -44,13 +45,12 @@ func reportLines(name string, r provider.HostReport, since, now time.Time) []str
 		out = append(out, name+" "+oneLine(line))
 	}
 	// The server's clock may be the right one, so the skew is the router's line, not the daemon's
-	if r.Skew+r.Slack > r.MaxSkew {
-		line := fmt.Sprintf("%s clock skew %s", name, r.Skew.Round(time.Millisecond))
-		// Admission adds half the round trip to the skew, so a slow read names its round trip
-		if r.Slack > 0 {
-			line += fmt.Sprintf(", round trip %s", (2 * r.Slack).Round(time.Millisecond))
-		}
-		out = append(out, line)
+	switch self.ClockOf(r.Skew, r.Slack, r.MaxSkew) {
+	case self.ClockSkewed:
+		out = append(out, fmt.Sprintf("%s clock skew %s", name, r.Skew.Round(time.Millisecond)))
+	case self.ClockUnsure:
+		// A skew within the bound that a slow read carries past it stops starts all the same
+		out = append(out, name+" clock unsure")
 	}
 	return out
 }

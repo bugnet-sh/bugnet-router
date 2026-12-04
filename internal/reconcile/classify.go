@@ -239,6 +239,13 @@ func hf(st provider.Status, p Live, now time.Time, r Rules) Verdict {
 	return Verdict{Class: ClassSandboxExited}
 }
 
+// selfEnds are the 15 end reasons the daemon's records package names, each with a row in self
+var selfEnds = []string{
+	"destroyed", "lifetime", "guest_exit", "vmm_crash", "oom", "host_oom", "memory_reclaim",
+	"host_reboot", "daemon_lost", "create_failed", "disk_failed", "abuse_scan", "abuse_flood",
+	"abuse_mining", "abuse_spoof",
+}
+
 // selfOutageEnds are the daemon's end reasons that name Bugnet's own server, no reason among them
 var selfOutageEnds = []string{"host_reboot", "daemon_lost", "create_failed", "disk_failed", ""}
 
@@ -256,7 +263,7 @@ func self(st provider.Status, p Live, now time.Time, r Rules) Verdict {
 	outage := Verdict{Class: ClassProviderFailed, Outage: true}
 	switch k := st.KillReason; {
 	case k == "guest_exit":
-		// A guest reboot or panic ends the VMM with exit 0, and users are root
+		// A guest reboot, panic, power-off, halt or sysrq o exits the VMM with 0, in root's hands
 		return Verdict{Class: ClassSandboxExited}
 	case k == "lifetime" && beforeDeadline(p, endedAt(st, now)):
 		// The lifetime runs past the deadline, so the daemon's clock or record was wrong
