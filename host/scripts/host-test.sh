@@ -6,6 +6,7 @@
 # Here it builds the test binary for linux/amd64 and fetches the binaries of deploy/host/pins.conf
 # Each binary is checked against its pin, in the cache here and again on the host
 # One SSH connection carries the test binary, the package's folder and the binaries to the host
+# deploy/host goes with them as ../deploy-host beside the package, for tests that run its scripts
 # There the binaries go to /var/tmp/bugnet-host-test/bin, owned by root, named by BUGNET_HOST_BIN
 # The test binary runs as root with BUGNET_HOST_LIVE=1 in a copy of the package's folder
 # What it sent and installed is removed whether the tests pass or fail
@@ -128,7 +129,7 @@ fetch_kernel() {
 	run mv "$tmp/$kernel_asset" "$dir/vmlinux"
 }
 
-# build writes the test binary, a copy of the package's folder and the binaries into the stage
+# build writes the test binary, copies of the package's folder and deploy/host, and the binaries
 build() {
 	local dir=\<dir\>
 	if ((!dry)); then
@@ -140,6 +141,7 @@ build() {
 		die "$pkg has no tests to build"
 	fi
 	run cp -R "$dir" "$stage/pkg"
+	run cp -R "$here/../../deploy/host" "$stage/deploy-host"
 	run cp "$cache/firecracker-$fc_version/firecracker" "$cache/firecracker-$fc_version/jailer" \
 		"$cache/$kernel_tag/vmlinux" "$here/host-test.sh" "$stage/"
 	if ((dry)); then

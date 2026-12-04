@@ -202,6 +202,39 @@ func TestHostTableShape(t *testing.T) {
 		}
 	}
 
+	// what the host forwards to slot N counts in in_<N>, before the established accept passes it
+	inMap := block(t, src, "map vh_in")
+	if inMap[0] != "type ifname : counter" || len(inMap) != 512+3 {
+		t.Fatalf("vh_in starts %q and holds %d lines", inMap[0], len(inMap))
+	}
+	ports := block(t, src, "map src_ports")
+	if ports[0] != "type ipv4_addr : interval ipv4_addr . inet_service" || len(ports) != 512+4 {
+		t.Fatalf("src_ports starts %q and holds %d lines", ports[0], len(ports))
+	}
+	for n := range 512 {
+		sep := ","
+		if n == 511 {
+			sep = ""
+		}
+		if want := fmt.Sprintf(`"vh%d" : "in_%d"%s`, n, n, sep); inMap[n+2] != want {
+			t.Fatalf("vh_in element %d is %q, want %q", n, inMap[n+2], want)
+		}
+		if !strings.Contains(src, fmt.Sprintf("\n\tcounter in_%d { }\n", n)) {
+			t.Fatalf("no counter in_%d", n)
+		}
+		lo := 10000 + 108*n
+		want := fmt.Sprintf("%s : 62.210.129.131 . %d-%d%s", slotPeer(n), lo, lo+107, sep)
+		if ports[n+3] != want {
+			t.Fatalf("src_ports element %d is %q, want %q", n, ports[n+3], want)
+		}
+	}
+	count := index(forward, `iifname "eno1" oifname "vh*" counter name oifname map @vh_in`)
+	est := index(forward, `iifname "eno1" oifname "vh*" ct state established,related accept`)
+	if count < 0 || count > est {
+		t.Errorf("forward counts inbound packets at rule %d, the established accept is %d", count,
+			est)
+	}
+
 	out := block(t, src, "chain vm_out")
 	wantLines(t, "vm_out", out,
 		`oifname != "eno1" counter drop`,
@@ -223,8 +256,11 @@ func TestHostTableShape(t *testing.T) {
 		index(out, "limit rate over 60000/second burst 6000 packets counter drop"); i < j {
 		t.Error("established VM traffic skips the 300 Mbit/s and 60,000 pps cap")
 	}
+	// each slot leaves eno1 from its own source ports, so a port in a complaint names the slot
 	wantLines(t, "postrouting", block(t, src, "chain postrouting"),
-		"type nat hook postrouting priority srcnat; policy accept;")
+		"type nat hook postrouting priority srcnat; policy accept;",
+		`oifname "eno1" meta l4proto { tcp, udp } snat ip to ip saddr map @src_ports`,
+		`oifname "eno1" ip saddr 10.12.0.0/16 snat ip to 62.210.129.131`)
 }
 
 func stripComments(src string) string {

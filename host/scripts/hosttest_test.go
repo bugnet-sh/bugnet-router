@@ -107,6 +107,7 @@ func TestHostTestDryRunOrder(t *testing.T) {
 		"+ env GOWORK=off GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o " +
 			"<bugnet-host-test>/pkg.test ./internal/records",
 		"+ cp -R <dir> <bugnet-host-test>/pkg",
+		"/../../deploy/host <bugnet-host-test>/deploy-host",
 		"| ssh -o BatchMode=yes tester@192.0.2.10 host-test.sh --remote",
 		"+ lock /run/lock/bugnet-host-test.lock",
 		"+ sudo -n install -d -m 0755 -o root -g root /var/tmp/bugnet-host-test " +
