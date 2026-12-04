@@ -239,19 +239,13 @@ func hf(st provider.Status, p Live, now time.Time, r Rules) Verdict {
 	return Verdict{Class: ClassSandboxExited}
 }
 
-// selfEnds are the 15 end reasons the daemon's records package names, each with a row in self
-var selfEnds = []string{
-	"destroyed", "lifetime", "guest_exit", "vmm_crash", "oom", "host_oom", "memory_reclaim",
-	"host_reboot", "daemon_lost", "create_failed", "disk_failed", "abuse_scan", "abuse_flood",
-	"abuse_mining", "abuse_spoof",
-}
-
 // selfOutageEnds are the daemon's end reasons that name Bugnet's own server, no reason among them
 var selfOutageEnds = []string{"host_reboot", "daemon_lost", "create_failed", "disk_failed", ""}
 
 // selfDetectorEnds are the ends of the daemon's detector, fed by counters guest root cannot touch
 var selfDetectorEnds = []string{"abuse_scan", "abuse_flood", "abuse_mining", "abuse_spoof"}
 
+// self classes the daemon's 15 end reasons, which TestSelfEndsAreTheDaemons ties to its records
 func self(st provider.Status, p Live, now time.Time, r Rules) Verdict {
 	switch st.State {
 	case provider.StateDegraded:

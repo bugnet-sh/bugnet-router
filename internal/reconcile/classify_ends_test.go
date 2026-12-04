@@ -16,6 +16,13 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/store"
 )
 
+// selfEnds are the 15 end reasons the daemon's records package names, each with a row in self
+var selfEnds = []string{
+	"destroyed", "lifetime", "guest_exit", "vmm_crash", "oom", "host_oom", "memory_reclaim",
+	"host_reboot", "daemon_lost", "create_failed", "disk_failed", "abuse_scan", "abuse_flood",
+	"abuse_mining", "abuse_spoof",
+}
+
 // daemonEnds are the string constants named End* in the daemon's records package
 func daemonEnds(t *testing.T) []string {
 	t.Helper()

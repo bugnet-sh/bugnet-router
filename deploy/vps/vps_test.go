@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -601,6 +602,94 @@ deploy v3
 	if err == nil || !strings.Contains(out, "cannot read providers in") ||
 		strings.Contains(out, "preflight reached") {
 		t.Errorf("an untrusted line: err %v, want a refusal:\n%s", err, out)
+	}
+}
+
+// TestDeployGuardKeepsWhatAFailedDeployMayServe fails deploys past the roll and before it, and
+// checks the providers line names every list a router of theirs may serve until check.sh passes
+func TestDeployGuardKeepsWhatAFailedDeployMayServe(t *testing.T) {
+	stubs := maps.Clone(guardStubs)
+	// psql answers each provider's count from STUB_LIVE_<provider>, 0 when unset
+	stubs["psql"] = logCall + `sed 's/^/sql /' >>"$STUB_LOG"
+p=""
+for a in "$@"; do case $a in p=*) p=${a#p=} ;; esac; done
+v="STUB_LIVE_$p"
+echo "${!v:-0}"
+`
+	body := fullDeploy + `
+restart_worker() { [[ ${WORKER_FAILS:-0} == 0 ]] || die "router-worker never became ready"; }
+migrate() { [[ ${MIGRATE_FAILS:-0} == 0 ]] || die "router-api migrate failed"; }
+printf '#!/usr/bin/env bash\nexit "${CHECK_FAILS:-0}"\n' >"$opt/check.sh"
+printf 'providers = ["boat", "self"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat self\n' >"$deployed"
+printf 'providers = ["boat", "boxd"]\n' >"$here/config/router.toml"
+export WORKER_FAILS=1
+deploy v2
+export WORKER_FAILS=0
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+export MIGRATE_FAILS=1
+deploy v3
+export MIGRATE_FAILS=0 STUB_LIVE_boxd=1
+deploy v3
+export STUB_LIVE_boxd=0 CHECK_FAILS=1
+deploy v3
+export CHECK_FAILS=0
+deploy v3
+printf 'providers = ["boat", "self"]\n' >"$here/config/router.toml"
+export ROLL_FAILS=1
+deploy v4
+export ROLL_FAILS=0 STUB_LIVE_self=1
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v3
+`
+	out, log, err := deployScript(t, stubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	var ends []string
+	for l := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(l, "== ") {
+			ends = append(ends, l)
+		}
+	}
+	want := []string{
+		// router-api v2 serves boat and boxd, then router-worker fails
+		"== v2 ended 1: current=v1 previous=v0 providers=boat boxd self ",
+		// v3 fails at migrate after installing boat alone, router-api v2 still serving boxd
+		"== v3 ended 1: current=v1 previous=v0 providers=boat boxd self ",
+		// router-api v2 placed on boxd, so the retry refuses
+		"== v3 ended 1: current=v1 previous=v0 providers=boat boxd self ",
+		// v3 serves, but its check fails, so the line keeps every list
+		"== v3 ended 1: current=v3 previous=v1 providers=boat boxd self ",
+		"== v3 ended 0: current=v3 previous=v3 providers=boat ",
+		// v4 adds self and fails its roll, in which a new router-api may have served self
+		"== v4 ended 1: current=v3 previous=v3 providers=boat self ",
+		// going back to v3 counts self, which a router of v4 may have placed on
+		"== v3 ended 1: current=v3 previous=v3 providers=boat self ",
+	}
+	if !slices.Equal(ends, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(ends, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	for _, refusal := range []string{"drops provider boxd, which still has live placements: 1.",
+		"drops provider self, which still has live placements: 1."} {
+		if !strings.Contains(out, refusal) {
+			t.Errorf("no run said %q:\n%s", refusal, out)
+		}
+	}
+	runs := strings.Split(log, "== ")[1:]
+	if len(runs) != len(want) {
+		t.Fatalf("the log holds %d runs, want %d:\n%s", len(runs), len(want), log)
+	}
+	for i, counted := range [][]string{
+		{"self"}, {"boxd", "self"}, {"boxd"}, {"boxd", "self"}, {"boxd", "self"}, {}, {"self"},
+	} {
+		for _, p := range []string{"boat", "boxd", "self"} {
+			want := slices.Contains(counted, p)
+			if got := strings.Contains(runs[i], " p="+p+"\n"); got != want {
+				t.Errorf("run %d counted %s %v, want %v:\n%s", i+1, p, got, want, runs[i])
+			}
+		}
 	}
 }
 

@@ -971,8 +971,9 @@ steps:
 
 Every shipped bundle stays in `~/bugnet-deploy/<version>/` on the VPS, and
 `/etc/bugnet/deployed` holds `current=<v>`, `previous=<old>` and, from bundles that carry the
-provider guard, `providers=<the list deployed>`. Deploy the old bundle again; it rolls every unit
-and puts back that version's settings:
+provider guard, `providers=<every provider a router may serve>`: the last deploy that passed
+`check.sh` narrows it to its list, and a deploy that failed since leaves its own list added.
+Deploy the old bundle again; it rolls every unit and puts back that version's settings:
 
 ```sh
 cd ~/bugnet-deploy/<old> && sudo ./deploy.sh <old> ./bin

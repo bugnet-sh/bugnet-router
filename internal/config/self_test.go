@@ -252,6 +252,23 @@ func TestSelfRefusedWhereItCannotServe(t *testing.T) {
 			refuse: "[self]\nharden_no_gateway = false\n",
 			want:   "self.harden_no_gateway must stay true",
 		},
+		"harden allow gateway": {
+			pass:   "[self]\nharden_allow = [\"198.51.100.7\"]\n",
+			refuse: "[self]\nharden_allow = [\"198.51.100.7\", \"169.254.0.22\"]\n",
+			want:   "self.harden_allow entry 2 overlaps 169.254.0.0/16, where a VM reaches",
+		},
+		"harden allow everything": {
+			pass:   "[self]\nharden_allow = [\"198.51.100.0/24\", \"::/0\"]\n",
+			refuse: "[self]\nharden_allow = [\"0.0.0.0/0\"]\n",
+			want:   "self.harden_allow entry 1 overlaps 169.254.0.0/16",
+		},
+		"harden allow server": {
+			pass: "[self]\naddr = \"h1.example.net:7443\"\n" +
+				"harden_allow = [\"203.0.113.0/24\"]\n",
+			refuse: "[self]\naddr = \"203.0.113.10:7443\"\n" +
+				"harden_allow = [\"203.0.113.0/24\"]\n",
+			want: "self.harden_allow entry 1 overlaps 203.0.113.10/32",
+		},
 	})
 }
 
@@ -262,12 +279,12 @@ func TestSelfHardenRule(t *testing.T) {
 	}
 	// The VM's gateway is the host, so harden blocks it like any other address
 	eq(t, c.Hardening.Rules["self"], HardenRule{Required: true, Allow: []string{}, NoGateway: true})
-	c, err = LoadFile(writeFile(t, "[self]\nharden_allow = [\"169.254.0.22\"]\n"))
+	c, err = LoadFile(writeFile(t, "[self]\nharden_allow = [\"198.51.100.7\"]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	eq(t, c.Hardening.Rules["self"], HardenRule{
-		Required: true, Allow: []string{"169.254.0.22/32"}, NoGateway: true,
+		Required: true, Allow: []string{"198.51.100.7/32"}, NoGateway: true,
 	})
 }
 

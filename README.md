@@ -2238,7 +2238,7 @@ One connection carries every call, with a ping after 30 s idle.
 | `max_lifetime` | `24h7m` | The longest a placement may run with its extensions, 24 hours of paid time, the 5-minute slack and 2 minutes of boot |
 | `max_concurrent`, `creates_per_second`, `ops_per_second` | 512, 2, 20 | The count cap, the create bucket and the user operation bucket; the daemon's memory admission is the real gate |
 | `ready_timeout` | `60s` | As every provider's |
-| `harden_required`, `harden_no_gateway`, `harden_allow` | true, true, none | The VM's gateway is the host, so harden blocks it too |
+| `harden_required`, `harden_no_gateway`, `harden_allow` | true, true, none | The VM's gateway is the host, so harden blocks it too, and `harden_allow` takes nothing in `169.254.0.0/16` or at `addr`'s address |
 | `cert_dir` | `/var/lib/bugnet-certs/self-h1` | The gate relay's pair `bugnet-certs` keeps, `fullchain.pem` and `key.pem`, which `router-worker` sends the daemon |
 
 `[images.self] version` is the image whose templates the daemon restores. It takes no `ref` or
@@ -2278,8 +2278,9 @@ may list `self`. Every sandbox gets the Bugnet CA, and harden blocks every deny 
 too, behind the host's own rules. The settings refuse `self` where it cannot serve: in
 `ssh.providers` (no SSH until its live SSH rows pass), in `hooks.providers` (the daemon sends no
 webhooks), in a `[[pools.pool]]` or `reserve.speculative_providers` (a VM made before payment holds
-memory the server sells to paid starts), and with `self.harden_required` or
-`self.harden_no_gateway` false.
+memory the server sells to paid starts), with `self.harden_required` or `self.harden_no_gateway`
+false, and with a `self.harden_allow` entry that overlaps `169.254.0.0/16`, where a VM's gateway
+sits, or the address `self.addr` names, since harden accepts every allowed range before any block.
 
 The daemon's refusals map to these codes:
 

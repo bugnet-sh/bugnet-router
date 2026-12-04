@@ -274,7 +274,7 @@ type HostReport struct {
 	Skew time.Duration
 	// Slack is how far off Skew may be, half the round trip of the reading
 	Slack time.Duration
-	// MaxSkew is the most Skew plus Slack the provider starts sandboxes under
+	// MaxSkew is the most Skew plus Slack the provider starts sandboxes under, a Slack below 0 as 0
 	MaxSkew time.Duration
 }
 
