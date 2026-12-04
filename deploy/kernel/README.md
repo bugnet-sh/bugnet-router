@@ -158,3 +158,20 @@ loglevel=1 8250.nr_uarts=0 init_on_free=1 init=/sbin/lab-init`:
 | VMGenID | the `vmgenid` ACPI driver holds `VMGENCTR:00` |
 | `/proc/modules` | absent |
 | The lab's old kernel, Firecracker CI 6.1.155 | `nft` exit 3 (no netlink), no `/dev/net/tun` |
+
+`kernel-6.1.193-2` on the self server, 2026-12-04, against `kernel-6.1.193-1` as a control. Each
+VM is a 1 vCPU, 512 MiB template restored under the jailer with `--new-pid-ns`, waited on by a
+subreaper, with boot arguments `reboot=k panic=1 pci=off quiet loglevel=1 8250.nr_uarts=0
+clocksource=kvm-clock init=/sbin/lab-init`. Times run from the guest command to the VMM's end:
+
+| Guest command | `kernel-6.1.193-2` | `kernel-6.1.193-1` |
+|---|---|---|
+| `reboot -f` | exit 0 in 28 ms | exit 0 in 34 ms |
+| `poweroff -f` | exit 0 in 27 ms | no exit in 15 s, the VMM alive |
+| `halt -f` | exit 0 in 27 ms | no exit in 15 s, the VMM alive |
+| `echo o > /proc/sysrq-trigger` | exit 0 in 26 ms | no exit in 15 s, the VMM alive |
+| `echo c > /proc/sysrq-trigger`, a panic | exit 0 in 1.02 s | exit 0 in 1.02 s |
+
+With `kernel-6.1.193-2` the template booted cold to the agent in 272 ms, and each restored VM
+answered before its command. Firecracker logged `Vmm is stopping` and `exit_code=0` for every
+row with exit 0. Host signals ended both kernels' VMMs alike.
