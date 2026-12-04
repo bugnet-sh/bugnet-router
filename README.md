@@ -589,7 +589,7 @@ features that read them land one by one, and until then the settings only load a
 | `[hardening]` | The mail ports and the private, link-local and metadata ranges `bugnet-run harden` blocks outbound, and the mining pool list |
 | `[limits_poll]` | How often each provider's limits and account standing are read, the slots placements leave for probes, and the missed polls before `/monitor` reports old limits |
 | `[bench]` | The estimate over which `bench start` needs `--yes`, and the most runs one benchmark may ask for |
-| `[abuse]` | How provider signals are classed: the class of E2B's `admin` kill, of a Boat sandbox degraded past `degraded_grace` and of a Lium `dispute_block` (`lium_dispute_block`), the word lists matched in Boat's stop text, Koyeb's instance events and an HF Job's status message (`hf_platform_words`), the hourly `provider_failed` alert, the correlation guard (`correlated_max` ends in `correlated_window`) and the `late_window` in which a provider's abuse signal still blocks the payers of an ended placement |
+| `[abuse]` | How provider signals are classed: the class of E2B's `admin` kill, of a Boat sandbox degraded past `degraded_grace` and of a Lium `dispute_block` (`lium_dispute_block`), the `self` rows (`self_degraded`, `self_abuse`, `self_crash_outage`), the word lists matched in Boat's stop text, Koyeb's instance events and an HF Job's status message (`hf_platform_words`), the hourly `provider_failed` alert, the correlation guard (`correlated_max` ends in `correlated_window`) and the `late_window` in which a provider's abuse signal still blocks the payers of an ended placement |
 | `[reconcile]` | `ready_grace` (a listing may lag a fresh create), `max_per_sweep` (reconcile jobs one sweep inserts per provider), `lifetime_drift`, `recount_every`, `foreign_every`, `foreign_alert_after`, `known_deployments`, `cost_daily_at` and `cost_alert_fraction` |
 | `[health]` | How often each provider gets a canary, the probe workers, the size a canary takes, the window and bounds that mark a provider `down` or `slow`, and when `/monitor` reports a provider down |
 
@@ -2517,6 +2517,18 @@ and the outage count leave an `alerted` signal out, since it ended nothing.
   `ready` placement (with the alert), and an `ERROR` whose message holds a word of
   `abuse.hf_platform_words` (empty by default) are `provider_failed`. Any other `ERROR` or end,
   `completed` among them, is `sandbox_exited`, since PID 1 exits at root's hand.
+- `self` reads the daemon's end reason. `guest_exit` (a guest reboot or panic) is
+  `sandbox_exited`, and so is `lifetime` unless the VM ended before the deadline, by the router's
+  clock or by the reading's `Since`. Then it is `provider_failed` with `Outage`, as are
+  `host_reboot`, `daemon_lost`, `create_failed`, `disk_failed`, a gone VM with no reason and a
+  `destroyed` VM of a `ready` placement (with the alert). `memory_reclaim` and `host_oom` add
+  `FullRefund`. `vmm_crash` and `oom` are `provider_failed`, with `Outage` only under
+  `abuse.self_crash_outage` (default false), since a guest can cause both. The detector's
+  `abuse_scan`, `abuse_flood`, `abuse_mining` and `abuse_spoof` take `abuse.self_abuse` (default
+  `control_lost`), and a VM degraded past `degraded_grace` takes `abuse.self_degraded` (default
+  `provider_failed`). A reason the router does not know is `provider_failed`. `Outage` marks
+  Bugnet's own server as the cause and `FullRefund` asks for every order back. Only `self` rows set
+  them.
 - A verdict with `CheckAccount` (a Lium stop, `insufficient_balance` or `dispute_block`, HF's four
   account cancel reasons), like any `abuse` verdict, inserts `account_check{provider}` at once,
   also when the placement is already terminating. The account checker then records the block.
