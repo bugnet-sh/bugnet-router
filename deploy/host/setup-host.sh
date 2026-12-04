@@ -7,8 +7,9 @@
 #   sudo ./setup-host.sh [--dry-run] --after-lab   closes the lab for good
 #   sudo ./setup-host.sh [--dry-run] --pool        the sdb thin pool, once the daemon is shipped
 #
-# A change to the host table or to ufw first arms bugnet-host-nft-revert.timer, which puts the old
-# rules back after 5 minutes unless a fresh SSH login works and stops it first (ruling R4)
+# A run that changes the host rules or ufw first saves the rule files and the live rules (ruling R4)
+# It then arms bugnet-host-nft-revert.timer, before it writes anything else
+# The timer puts them back after 5 minutes unless a fresh SSH login works and stops it first
 # --dry-run prints each change instead of making it
 # BUGNET_HOST_ROOT moves every file the script reads under a test folder, with --dry-run only
 set -euo pipefail
@@ -19,6 +20,7 @@ etc=/etc/bugnet-host
 nftdir=$etc/nftables
 state=/var/lib/bugnet-host
 marker=$state/lab-open
+save=$state/nft-revert
 current=/opt/bugnet/host/current
 revert=bugnet-host-nft-revert
 core_cgroup=0::/system.slice/bugnet-host.service/
@@ -26,11 +28,17 @@ lab_taps='labtap*'
 mining_src=${BUGNET_MINING_POOLS:-$here/../vps/config/mining-pools.txt}
 daemon_units=(bugnet-host.service bugnet-host-relay.socket bugnet-host-relay.service
 	bugnet-host-logs.service)
-mounts=('run-bugnet\x2dhost-templates.mount' 'run-bugnet\x2dhost-jail.mount')
+mounts=('run-bugnet\x2dhost-jail.mount')
+old_templates='run-bugnet\x2dhost-templates.mount'
+# The files the revert puts back, mining.nft so that its removal is undone too
+managed=(/etc/nftables.conf "$nftdir/bugnet_host.nft" "$nftdir/mining.nft" "$nftdir/lab.nft"
+	"$marker")
 
 dry=0
 mode=setup
 root=
+lab=0
+pending=0
 armed=0
 reboot=0
 apt_updated=0
@@ -94,6 +102,21 @@ put() {
 	mv -f "$tmp" "$path"
 }
 
+# unchanged tells whether a file already holds stdin
+unchanged() {
+	local want have
+	want=$(
+		cat
+		printf x
+	)
+	[[ -f $root$1 ]] || return 1
+	have=$(
+		cat "$root$1"
+		printf x
+	)
+	[[ $have == "$want" ]]
+}
+
 # drop removes a file that exists, and sets put_changed
 drop() {
 	put_changed=0
@@ -144,17 +167,20 @@ lab_is_open() {
 	[[ -f $root$marker ]]
 }
 
+# ufw_active reads all of ufw's status, so grep never cuts its pipe short
+ufw_active() {
+	ufw status 2>/dev/null | grep '^Status: active' >/dev/null
+}
+
 # stray_firecracker prints the pids of firecracker processes outside the core's cgroup
 stray_firecracker() {
 	ps -ww -eo pid=,comm=,cgroup= 2>/dev/null | awk -v core="$core_cgroup" '
 		$2 == "firecracker" && index($NF, core) != 1 { printf "%s%s", sep, $1; sep = " " }'
 }
 
-#### The host table
-
-# mining_nft prints the host table's mining set from mining-pools.txt, at most 10,000 ranges
-mining_nft() {
-	local line i n=0 ips=() re='^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$'
+# check_mining_list fails unless mining-pools.txt holds IPv4 addresses or ranges, at most 10,000
+check_mining_list() {
+	local line n=0 re='^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$'
 	[[ -f $mining_src ]] || die "$mining_src is missing"
 	while IFS= read -r line || [[ -n $line ]]; do
 		line=${line%%#*}
@@ -163,20 +189,12 @@ mining_nft() {
 			continue
 		fi
 		[[ $line =~ $re ]] || die "$mining_src holds $line, which is no IPv4 address or range"
-		ips+=("$line")
+		n=$((n + 1))
 	done <"$mining_src"
-	n=${#ips[@]}
-	((n <= 10000)) || die "$mining_src holds $n ranges, the host table takes at most 10,000"
-	printf '# Written by setup-host.sh from mining-pools.txt, the mining set of the host table\n'
-	if ((n == 0)); then
-		return 0
-	fi
-	printf 'add element inet bugnet_host mining {\n'
-	for ((i = 0; i < n - 1; i++)); do
-		printf '\t%s,\n' "${ips[i]}"
-	done
-	printf '\t%s\n}\n' "${ips[n - 1]}"
+	((n <= 10000)) || die "$mining_src holds $n ranges, the slots take at most 10,000"
 }
+
+#### The host table
 
 # lab_nft prints the rules that let the lab's taps through the host table
 lab_nft() {
@@ -189,11 +207,19 @@ lab_nft() {
 	printf '%s postrouting iifname "%s" oifname "eno1" %s masquerade\n' "$add" "$lab_taps" "$v4"
 }
 
+# wanted_rules prints the rules the host table should hold, the lab's too while it is open
+wanted_rules() {
+	cat "$here/bugnet_host.nft"
+	if ((lab)); then
+		lab_nft
+	fi
+}
+
 # nftables_conf prints /etc/nftables.conf, with the lab's rules while the lab is open
 nftables_conf() {
 	printf '#!/usr/sbin/nft -f\n'
-	printf '# Written by setup-host.sh, the self host table and its mining set\n'
-	printf 'include "%s"\n' "$nftdir/bugnet_host.nft" "$nftdir/mining.nft"
+	printf '# Written by setup-host.sh, the self host table\n'
+	printf 'include "%s"\n' "$nftdir/bugnet_host.nft"
 	if (($1)); then
 		printf 'include "%s"\n' "$nftdir/lab.nft"
 	fi
@@ -211,12 +237,12 @@ table_listing() {
 	done
 }
 
-# expected_listing loads /etc/nftables.conf into a scratch netns and lists it the same way
-expected_listing() {
+# scratch_listing loads a rules file into a scratch netns and lists its host table there
+scratch_listing() {
 	local out rc=0
 	scratch=bnhost-check-$$
 	ip netns add "$scratch" || return 1
-	if ip netns exec "$scratch" nft -f /etc/nftables.conf; then
+	if ip netns exec "$scratch" nft -f "$1"; then
 		out=$(table_listing "ip netns exec $scratch") || rc=1
 	else
 		rc=1
@@ -227,90 +253,146 @@ expected_listing() {
 	printf '%s\n' "$out"
 }
 
-# table_is_current tells whether the live host table is what /etc/nftables.conf loads
-table_is_current() {
+# live_matches tells whether the live host table lists as the wanted rules do
+live_matches() {
 	local live want
-	if ((EUID != 0)); then
+	if ((EUID != 0)) && [[ -z $root ]]; then
 		say "the live table needs root to read, taken as current"
 		return 0
 	fi
 	live=$(table_listing "") || return 1
-	want=$(expected_listing) || die "/etc/nftables.conf does not load in a scratch netns"
+	want=$(scratch_listing /dev/stdin < <(wanted_rules)) ||
+		die "the new host rules do not load in a scratch netns"
 	[[ $live == "$want" ]]
 }
 
-revert_script() {
-	cat <<EOF
-#!/bin/bash
-# Puts back the host rules saved by setup-host.sh when no fresh SSH login stopped the timer
-nft delete table inet bugnet_host 2>/dev/null
-if [ -s $state/nft-saved.nft ]; then nft -f $state/nft-saved.nft; fi
-if [ -f $state/nft-saved-ufw ]; then ufw --force enable; fi
-logger -t setup-host.sh "host rules reverted, no fresh SSH login stopped $revert.timer"
-EOF
+# boot_matches tells whether the live host table lists as /etc/nftables.conf does
+boot_matches() {
+	local live want
+	live=$(table_listing "") || return 1
+	want=$(scratch_listing "$root/etc/nftables.conf") || return 1
+	[[ $live == "$want" ]]
 }
 
-# arm_revert saves the live rules and starts a timer that puts them back in 5 minutes (ruling R4)
-arm_revert() {
-	if ((armed)); then
+# rules_pending tells whether a rule file, the live host table or ufw is not yet as wanted
+rules_pending() {
+	if ! unchanged "$nftdir/bugnet_host.nft" <"$here/bugnet_host.nft" ||
+		! unchanged /etc/nftables.conf < <(nftables_conf "$lab") ||
+		[[ -e $root$nftdir/mining.nft ]]; then
 		return 0
 	fi
-	if active "$revert.timer"; then
-		die "$revert.timer of an earlier run is armed, log in again over SSH and stop it first"
+	if ((lab)); then
+		if ! unchanged "$nftdir/lab.nft" < <(lab_nft); then
+			return 0
+		fi
+	elif [[ -e $root$nftdir/lab.nft ]]; then
+		return 0
 	fi
-	if nft list table inet bugnet_host >/dev/null 2>&1; then
-		put "$state/nft-saved.nft" 0600 root:root < <(nft -s list table inet bugnet_host)
-	else
-		drop "$state/nft-saved.nft"
+	if [[ $mode == setup ]] && ufw_active; then
+		return 0
 	fi
-	if ufw status 2>/dev/null | grep -q '^Status: active'; then
-		put "$state/nft-saved-ufw" 0600 root:root < <(printf 'ufw was active\n')
-	else
-		drop "$state/nft-saved-ufw"
-	fi
-	put "$state/nft-revert.sh" 0700 root:root < <(revert_script)
-	run systemd-run --unit="$revert" --collect --on-active=300 --timer-property=AccuracySec=1s \
-		/bin/bash "$state/nft-revert.sh"
-	armed=1
+	! live_matches
 }
 
-# install_rules writes the table files and /etc/nftables.conf once they load in the kernel
+revert_script() {
+	local f
+	printf '%s\n' '#!/bin/bash' \
+		'# Puts back the host rules setup-host.sh saved when no fresh SSH login stopped the timer' \
+		"save=$save"
+	for f in "${managed[@]}"; do
+		# shellcheck disable=SC2016 # $save expands when the revert runs
+		printf 'if [ -f "$save/%s" ]; then mkdir -p %s && cp -p "$save/%s" %s; ' \
+			"${f##*/}" "${f%/*}" "${f##*/}" "$f"
+		printf 'else rm -f %s; fi\n' "$f"
+	done
+	# shellcheck disable=SC2016 # $save expands when the revert runs
+	printf '%s\n' 'nft delete table inet bugnet_host 2>/dev/null' \
+		'if [ -s "$save/ruleset.nft" ]; then nft -f "$save/ruleset.nft"; fi' \
+		'if [ -f "$save/ufw-active" ]; then ufw --force enable; fi' \
+		"logger -t setup-host.sh \"host rules reverted, no fresh SSH login stopped $revert.timer\""
+}
+
+# save_rules keeps the files the revert puts back, the live host table and whether ufw is on
+save_rules() {
+	local f
+	if [[ -e $root$save ]]; then
+		run rm -rf "$save"
+	fi
+	run install -d -m 0700 -o root -g root "$save"
+	for f in "${managed[@]}"; do
+		if [[ -f $root$f ]]; then
+			run cp -p "$f" "$save/${f##*/}"
+		fi
+	done
+	if nft list table inet bugnet_host >/dev/null 2>&1; then
+		put "$save/ruleset.nft" 0600 root:root < <(nft -s list table inet bugnet_host)
+	fi
+	if ufw_active; then
+		put "$save/ufw-active" 0600 root:root < <(printf 'ufw was active\n')
+	fi
+	put "$save/revert.sh" 0700 root:root < <(revert_script)
+}
+
+start_revert() {
+	run systemd-run --unit="$revert" --collect --on-active=300 --timer-property=AccuracySec=1s \
+		/bin/bash "$save/revert.sh"
+}
+
+# arm_revert saves the rules and starts the timer that puts them back in 5 minutes (ruling R4)
+# Once armed it starts the timer again when it fired or was stopped before the rules changed
+arm_revert() {
+	local f
+	if ((armed)); then
+		if ((!dry)) && ! active "$revert.timer"; then
+			say "$revert.timer is no longer armed, so it starts again before the rules change"
+			start_revert
+		fi
+		return 0
+	fi
+	save_rules
+	start_revert
+	armed=1
+	say "the host rules will change, $revert.timer puts the old ones back in 5 minutes"
+	# An older setup-host.sh kept its revert files in the state folder itself
+	for f in nft-saved.nft nft-saved-ufw nft-revert.sh; do
+		drop "$state/$f"
+	done
+}
+
+# plan_rules checks the wanted rules and arms the revert when anything is going to change
+plan_rules() {
+	if ((!dry)) && ! nft -c -f <(wanted_rules); then
+		die "the new host rules do not load, nothing changed"
+	fi
+	if rules_pending; then
+		pending=1
+		arm_revert
+	fi
+}
+
+# install_rules writes the table files and /etc/nftables.conf, with the revert armed first
 install_rules() {
-	local lab=$1 table mining labrules tmp
-	table=$(cat "$here/bugnet_host.nft")
-	mining=$(mining_nft)
-	labrules=$(lab_nft)
-	if ((!dry)); then
-		tmp=$(mktemp)
-		printf '%s\n' "$table" "$mining" >"$tmp"
-		if ((lab)); then
-			printf '%s\n' "$labrules" >>"$tmp"
-		fi
-		if ! nft -c -f "$tmp"; then
-			rm -f "$tmp"
-			die "the new host rules do not load, nothing changed"
-		fi
-		rm -f "$tmp"
+	if ((pending)); then
+		arm_revert
 	fi
 	files_changed=0
-	put "$nftdir/bugnet_host.nft" 0644 root:root < <(printf '%s\n' "$table")
-	files_changed=$((files_changed | put_changed))
-	put "$nftdir/mining.nft" 0644 root:root < <(printf '%s\n' "$mining")
+	put "$nftdir/bugnet_host.nft" 0644 root:root <"$here/bugnet_host.nft"
 	files_changed=$((files_changed | put_changed))
 	if ((lab)); then
-		put "$nftdir/lab.nft" 0644 root:root < <(printf '%s\n' "$labrules")
-		files_changed=$((files_changed | put_changed))
+		put "$nftdir/lab.nft" 0644 root:root < <(lab_nft)
 	else
 		drop "$nftdir/lab.nft"
-		files_changed=$((files_changed | put_changed))
 	fi
+	files_changed=$((files_changed | put_changed))
+	drop "$nftdir/mining.nft"
+	files_changed=$((files_changed | put_changed))
 	put /etc/nftables.conf 0755 root:root < <(nftables_conf "$lab")
 	files_changed=$((files_changed | put_changed))
 }
 
-# load_rules loads /etc/nftables.conf when the live table differs, with a revert armed first
+# load_rules loads /etc/nftables.conf when the live table is not as wanted, with the revert armed
 load_rules() {
-	if ((!files_changed)) && table_is_current; then
+	if ((!files_changed)) && live_matches; then
 		return 0
 	fi
 	arm_revert
@@ -319,13 +401,15 @@ load_rules() {
 	else
 		run systemctl start nftables.service
 	fi
-	if ((!dry)) && ! table_is_current; then
-		die "the live host table differs from /etc/nftables.conf after the load"
+	if ((dry)); then
+		return 0
 	fi
+	boot_matches || die "the live host table differs from /etc/nftables.conf after the load"
+	say "the new host rules are loaded, prove a fresh SSH login now, then stop $revert.timer"
 }
 
 ufw_off() {
-	if ufw status 2>/dev/null | grep -q '^Status: active'; then
+	if ufw_active; then
 		arm_revert
 		run ufw --force disable
 	fi
@@ -361,14 +445,21 @@ step_chrony() {
 	fi
 }
 
+# step_state makes the state folders, templates among them on the root disk (ruling R5)
 step_state() {
 	if ! getent group bugnet-host >/dev/null; then
 		run groupadd --system bugnet-host
 	fi
 	dir "$state" 0750 root:bugnet-host
 	dir "$state/keys" 0700 root:root
+	dir "$state/templates" 0700 root:root
 	dir "$etc" 0755 root:root
 	dir "$nftdir" 0755 root:root
+}
+
+# step_mining installs the mining-pool list each VM's slot rules drop (S4)
+step_mining() {
+	put "$etc/mining-pools.txt" 0644 root:root <"$mining_src"
 }
 
 smart_hook() {
@@ -402,12 +493,7 @@ step_needrestart() {
 }
 
 step_firewall() {
-	local lab=0
-	apt_install nftables
-	if lab_is_open; then
-		lab=1
-	fi
-	install_rules "$lab"
+	install_rules
 	if ! enabled nftables.service; then
 		run systemctl enable nftables.service
 	fi
@@ -550,6 +636,17 @@ step_units() {
 			remount+=("$u")
 		fi
 	done
+	# Templates live on the root disk (ruling R5), so a templates tmpfs comes down for good
+	if [[ -f $root/etc/systemd/system/$old_templates ]]; then
+		run systemctl disable --now "$old_templates"
+		drop "/etc/systemd/system/$old_templates"
+		changed=1
+	elif findmnt -n --mountpoint /run/bugnet-host/templates >/dev/null 2>&1; then
+		run umount /run/bugnet-host/templates
+	fi
+	if [[ -d $root/run/bugnet-host/templates ]]; then
+		run rmdir --ignore-fail-on-non-empty /run/bugnet-host/templates
+	fi
 	if ((changed)); then
 		run systemctl daemon-reload
 	fi
@@ -570,11 +667,19 @@ step_upgrades() {
 
 #### The modes
 
+# setup checks its inputs and arms the revert before the first step writes anything
 setup() {
+	check_mining_list
+	apt_install nftables
+	if lab_is_open; then
+		lab=1
+	fi
+	plan_rules
 	step_kernel
 	step_swap
 	step_chrony
 	step_state
+	step_mining
 	step_smart
 	step_needrestart
 	step_firewall
@@ -586,24 +691,39 @@ setup() {
 	step_upgrades
 }
 
+# lab_open is safe to run again, also after a reboot of the lab period (S1)
 lab_open() {
 	[[ -f $root$nftdir/bugnet_host.nft ]] ||
 		die "the host table is not installed, run setup-host.sh first"
-	install_rules 1
+	lab=1
+	plan_rules
+	install_rules
 	load_rules
-	put "$marker" 0644 root:root < <(printf 'open, setup-host.sh --after-lab closes it\n')
+	if ! lab_is_open; then
+		put "$marker" 0644 root:root < <(printf 'open, setup-host.sh --after-lab closes it\n')
+	fi
 	say "the lab is open, taps named $lab_taps pass the host table until --after-lab"
 }
 
+# lab_close keeps /opt/lab/img and /opt/lab/results and removes the lab's tools and settings
 lab_close() {
 	local pids g
 	pids=$(stray_firecracker)
 	[[ -z $pids ]] ||
 		die "firecracker $pids runs outside bugnet-host, stop it with /opt/lab/scripts/stopvms.sh"
-	install_rules 0
+	lab=0
+	plan_rules
+	install_rules
 	load_rules
 	if [[ -e $root/opt/lab/bin ]]; then
 		run rm -rf /opt/lab/bin
+	fi
+	if [[ -e $root/opt/lab/dl/firecracker ]]; then
+		run rm -rf /opt/lab/dl/firecracker
+	fi
+	if [[ -e $root/etc/sysctl.d/90-lab.conf ]]; then
+		run rm -f /etc/sysctl.d/90-lab.conf
+		run systemctl restart systemd-sysctl.service
 	fi
 	for g in kvm lxd; do
 		if id -nG bugnet 2>/dev/null | tr ' ' '\n' | grep -qx "$g"; then
@@ -655,6 +775,9 @@ root=${BUGNET_HOST_ROOT:-}
 ((dry)) || ((EUID == 0)) || die "run it as root, with sudo"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
 trap cleanup EXIT
+if [[ $mode != pool ]] && active "$revert.timer"; then
+	die "$revert.timer of an earlier run is armed, log in again over SSH and stop it first"
+fi
 
 case $mode in
 setup) setup ;;

@@ -8,7 +8,9 @@
 # It prints one ok, skip or fail line per item
 # The pool reads skip until /var/lib/bugnet-host/thin.json exists, and the daemon units until
 # /opt/bugnet/host/current exists, both made by ship-host.sh --first
-# lab-removed and bugnet-groups read skip while /var/lib/bugnet-host/lab-open exists (ruling R1)
+# lab-removed, bugnet-groups and host-table read skip while the lab-open marker exists (ruling R1)
+# Once /opt/bugnet/host/current exists an open lab fails them instead (ruling R18)
+# Every installed file it compares needs its shipped copy beside this script, else the item fails
 # BUGNET_HOST_ROOT moves every file the script reads under a test folder
 set -uo pipefail
 
@@ -16,15 +18,17 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=${BUGNET_HOST_ROOT:-}
 state=/var/lib/bugnet-host
 marker=$state/lab-open
-nftdir=/etc/bugnet-host/nftables
+etc=/etc/bugnet-host
+nftdir=$etc/nftables
 current=/opt/bugnet/host/current
 revert=bugnet-host-nft-revert
 core_cgroup=0::/system.slice/bugnet-host.service/
 units=(bugnet-host.service bugnet-host-relay.socket bugnet-host-relay.service
-	bugnet-host-logs.service 'run-bugnet\x2dhost-templates.mount' 'run-bugnet\x2dhost-jail.mount')
+	bugnet-host-logs.service 'run-bugnet\x2dhost-jail.mount')
+old_templates='run-bugnet\x2dhost-templates.mount'
 items=(kernel swap chrony smartd needrestart ufw-off nftables host-table nft-revert sysctls ksm
-	thp kvm-halt-poll watchdog users uid-ranges state-dirs mount-templates mount-jail unit-files
-	units pool ipv6-listeners firecracker-outside-core bugnet-groups lab-removed
+	thp kvm-halt-poll watchdog users uid-ranges state-dirs templates-dir mount-jail mining-pools
+	unit-files units pool ipv6-listeners firecracker-outside-core bugnet-groups lab-removed
 	unattended-upgrades)
 failed=0
 scratch=
@@ -56,9 +60,30 @@ lab_is_open() {
 	[[ -f $root$marker ]]
 }
 
-# shipped_differs tells whether an installed file differs from its copy beside this script
-shipped_differs() {
-	[[ -f $here/$1 ]] && ! cmp -s "$here/$1" "$root$2"
+daemon_shipped() {
+	[[ -e $root$current || -L $root$current ]]
+}
+
+# lab_skip reads skip for an open lab until the daemon is shipped, and fail from then on
+lab_skip() {
+	if daemon_shipped; then
+		fail "$1" "the lab is still open and $current exists, run setup-host.sh --after-lab"
+	else
+		skip "$1" "$2"
+	fi
+}
+
+# shipped_mismatch prints why an installed file is not its shipped copy, a missing one included
+shipped_mismatch() {
+	if [[ ! -f $here/$1 ]]; then
+		printf 'the shipped copy %s is missing' "$here/$1"
+	elif [[ ! -f $root$2 ]]; then
+		printf '%s is missing' "$2"
+	elif ! cmp -s "$here/$1" "$root$2"; then
+		printf '%s differs from the shipped %s' "$2" "$1"
+	else
+		return 1
+	fi
 }
 
 # table_listing prints the host table as the core hashes it, its rules and every static set
@@ -73,12 +98,12 @@ table_listing() {
 	done
 }
 
-# expected_listing loads /etc/nftables.conf into a scratch netns and lists it the same way
-expected_listing() {
+# scratch_listing loads a rules file into a scratch netns and lists its host table there
+scratch_listing() {
 	local out rc=0
 	scratch=bnhost-check-$$
 	ip netns add "$scratch" || return 1
-	if ip netns exec "$scratch" nft -f /etc/nftables.conf; then
+	if ip netns exec "$scratch" nft -f "$1"; then
 		out=$(table_listing "ip netns exec $scratch") || rc=1
 	else
 		rc=1
@@ -166,8 +191,9 @@ check_ufw_off() {
 	fi
 }
 
+# check_nftables wants the host table included, and the lab's rules exactly while it is open
 check_nftables() {
-	local f conf=$root/etc/nftables.conf
+	local have want="$nftdir/bugnet_host.nft"
 	if ! systemctl is-enabled -q nftables.service; then
 		fail nftables "nftables.service is not enabled"
 		return
@@ -175,33 +201,38 @@ check_nftables() {
 		fail nftables "nftables.service is not active"
 		return
 	fi
-	for f in bugnet_host mining; do
-		if ! grep -Fqx "include \"$nftdir/$f.nft\"" "$conf" 2>/dev/null; then
-			fail nftables "/etc/nftables.conf does not include $f.nft"
-			return
-		fi
-	done
-	if lab_is_open && ! grep -Fqx "include \"$nftdir/lab.nft\"" "$conf"; then
-		fail nftables "the lab is open but /etc/nftables.conf leaves its rules out"
-	elif ! lab_is_open && grep -Fq lab.nft "$conf"; then
-		fail nftables "the lab is closed but /etc/nftables.conf loads its rules"
+	if lab_is_open; then
+		want="$want $nftdir/lab.nft"
+	fi
+	have=$(sed -n 's/^include "\(.*\)"$/\1/p' "$root/etc/nftables.conf" 2>/dev/null | tr '\n' ' ')
+	have=${have% }
+	if [[ $have != "$want" ]]; then
+		fail nftables "/etc/nftables.conf includes ${have:-nothing}, want $want"
 	else
 		ok nftables
 	fi
 }
 
+# check_host_table compares the live and the boot listing with the shipped rules' own listing
 check_host_table() {
-	local live want
-	if shipped_differs bugnet_host.nft "$nftdir/bugnet_host.nft"; then
-		fail host-table "$nftdir/bugnet_host.nft differs from the shipped file"
+	local why live want boot
+	if lab_is_open; then
+		lab_skip host-table "the lab is open, its labtap rules sit in the table until --after-lab"
 		return
 	fi
-	if ! live=$(table_listing ""); then
+	if why=$(shipped_mismatch bugnet_host.nft "$nftdir/bugnet_host.nft"); then
+		fail host-table "$why"
+	elif ! live=$(table_listing ""); then
 		fail host-table "table inet bugnet_host is not loaded"
-	elif ! want=$(expected_listing); then
-		fail host-table "/etc/nftables.conf does not load in a scratch netns"
+	elif ! want=$(scratch_listing "$here/bugnet_host.nft"); then
+		fail host-table "the shipped bugnet_host.nft does not load in a scratch netns"
 	elif [[ $live != "$want" ]]; then
-		fail host-table "live $(hash_of "$live"), /etc/nftables.conf loads $(hash_of "$want")"
+		fail host-table "live $(hash_of "$live"), the shipped rules list $(hash_of "$want")"
+	elif ! boot=$(scratch_listing "$root/etc/nftables.conf"); then
+		fail host-table "/etc/nftables.conf does not load in a scratch netns"
+	elif [[ $boot != "$want" ]]; then
+		fail host-table "/etc/nftables.conf lists $(hash_of "$boot"), the shipped rules \
+$(hash_of "$want")"
 	else
 		ok host-table "sha256 $(hash_of "$live")"
 	fi
@@ -216,12 +247,9 @@ check_nft_revert() {
 }
 
 check_sysctls() {
-	local conf=$root/etc/sysctl.d/90-bugnet-host.conf line key want have f bad='' n=0
-	if [[ ! -f $conf ]]; then
-		fail sysctls "/etc/sysctl.d/90-bugnet-host.conf is missing"
-		return
-	elif shipped_differs sysctl.conf /etc/sysctl.d/90-bugnet-host.conf; then
-		fail sysctls "/etc/sysctl.d/90-bugnet-host.conf differs from the shipped sysctl.conf"
+	local conf=$root/etc/sysctl.d/90-bugnet-host.conf why line key want have f bad='' n=0
+	if why=$(shipped_mismatch sysctl.conf /etc/sysctl.d/90-bugnet-host.conf); then
+		fail sysctls "$why"
 		return
 	fi
 	while IFS= read -r line; do
@@ -375,22 +403,44 @@ check_mount() {
 	ok "$item" "$opts"
 }
 
-check_mount_templates() {
-	check_mount mount-templates /run/bugnet-host/templates \
-		"nosuid nodev noexec mode=700 size=3145728k" ""
+# check_templates_dir wants templates on the root disk and no templates tmpfs (ruling R5)
+check_templates_dir() {
+	local d=$state/templates got where
+	got=$(stat -c '%a %U:%G' "$root$d" 2>/dev/null)
+	where=$(findmnt -n -o TARGET,SOURCE,FSTYPE --target "$root$d" 2>/dev/null | tr -s ' ')
+	if [[ $got != '700 root:root' ]]; then
+		fail templates-dir "$d is ${got:-missing}, want 700 root:root"
+	elif [[ ${where%% *} != / ]]; then
+		fail templates-dir "$d is on ${where:-an unknown mount}, want the root filesystem"
+	elif findmnt -n --mountpoint /run/bugnet-host/templates >/dev/null 2>&1; then
+		fail templates-dir "the templates tmpfs is still mounted on /run/bugnet-host/templates"
+	elif [[ -e $root/etc/systemd/system/$old_templates ]]; then
+		fail templates-dir "/etc/systemd/system/$old_templates is still installed"
+	else
+		ok templates-dir "$d on $where"
+	fi
 }
 
 check_mount_jail() {
 	check_mount mount-jail /run/bugnet-host/jail "nosuid mode=711 size=12582912k" "nodev noexec"
 }
 
+# check_mining_pools wants the list each VM's slot rules drop, as shipped (S4)
+check_mining_pools() {
+	local why n
+	if why=$(shipped_mismatch ../vps/config/mining-pools.txt "$etc/mining-pools.txt"); then
+		fail mining-pools "$why"
+		return
+	fi
+	n=$(grep -cvE '^[[:space:]]*(#|$)' "$root$etc/mining-pools.txt")
+	ok mining-pools "$n ranges"
+}
+
 check_unit_files() {
-	local u bad=
+	local u why bad=
 	for u in "${units[@]}"; do
-		if [[ ! -f $root/etc/systemd/system/$u ]]; then
-			bad="$bad $u is missing;"
-		elif shipped_differs "systemd/$u" "/etc/systemd/system/$u"; then
-			bad="$bad $u differs from the shipped file;"
+		if why=$(shipped_mismatch "systemd/$u" "/etc/systemd/system/$u"); then
+			bad="$bad $why;"
 		fi
 	done
 	if [[ -n $bad ]]; then
@@ -402,7 +452,7 @@ check_unit_files() {
 
 check_units() {
 	local u bad=
-	if [[ ! -e $root$current ]]; then
+	if ! daemon_shipped; then
 		skip units "$current does not exist until ship-host.sh --first"
 		return
 	fi
@@ -461,7 +511,7 @@ check_firecracker_outside_core() {
 check_bugnet_groups() {
 	local g bad=
 	if lab_is_open; then
-		skip bugnet-groups "the lab is open, --after-lab takes bugnet out of kvm and lxd"
+		lab_skip bugnet-groups "the lab is open, --after-lab takes bugnet out of kvm and lxd"
 		return
 	fi
 	for g in kvm lxd; do
@@ -476,15 +526,20 @@ check_bugnet_groups() {
 	fi
 }
 
+# check_lab_removed wants the lab's tools and settings gone, its images and results may stay
 check_lab_removed() {
+	local p left=
 	if lab_is_open; then
-		skip lab-removed "the lab is open, setup-host.sh --after-lab removes it"
+		lab_skip lab-removed "the lab is open, setup-host.sh --after-lab removes it"
 		return
 	fi
-	if [[ -e $root/opt/lab/bin ]]; then
-		fail lab-removed "/opt/lab/bin still exists"
-	elif [[ -e $root$nftdir/lab.nft ]]; then
-		fail lab-removed "$nftdir/lab.nft still exists"
+	for p in /opt/lab/bin /opt/lab/dl/firecracker /etc/sysctl.d/90-lab.conf "$nftdir/lab.nft"; do
+		if [[ -e $root$p ]]; then
+			left="$left $p"
+		fi
+	done
+	if [[ -n $left ]]; then
+		fail lab-removed "${left# } still there"
 	else
 		ok lab-removed
 	fi

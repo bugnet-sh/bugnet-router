@@ -103,13 +103,20 @@ func TestSysctlValues(t *testing.T) {
 		"net.ipv4.conf.all.rp_filter":     "1",
 		"net.ipv4.conf.default.rp_filter": "1",
 		"net.ipv4.conf.*.rp_filter":       "1",
+		"kernel.pid_max":                  "4194304",
+		"kernel.threads-max":              "4194304",
+		"vm.max_map_count":                "1048576",
+		"fs.file-max":                     "8388608",
+		"fs.nr_open":                      "8388608",
+		"fs.inotify.max_user_instances":   "65535",
+		"net.core.somaxconn":              "65535",
 	} {
 		if got[k] != v {
 			t.Errorf("%s is %q, want %q", k, got[k], v)
 		}
 	}
-	if len(got) != 8 {
-		t.Errorf("sysctl.conf sets %d keys, want 8: %v", len(got), got)
+	if len(got) != 15 {
+		t.Errorf("sysctl.conf sets %d keys, want 15: %v", len(got), got)
 	}
 }
 
@@ -153,8 +160,16 @@ func TestHostTableShape(t *testing.T) {
 	if last := input[len(input)-1]; last != "counter drop" {
 		t.Errorf("input ends with %q, want counter drop", last)
 	}
+	vh, ssh := index(input, `iifname "vh*" counter drop`), index(input, "tcp dport 22 accept")
+	if vh < 0 || vh > ssh {
+		t.Errorf("the vh* drop is rule %d and the TCP 22 accept rule %d, so a VM reaches host SSH",
+			vh, ssh)
+	}
 	wantLines(t, "dev_sources", block(t, src, "set dev_sources"), "type ipv4_addr",
-		"flags timeout")
+		"flags timeout", "timeout 24h")
+	if strings.Contains(stripComments(src), "mining") {
+		t.Error("the host table holds a mining set, which the slots carry instead (S4)")
+	}
 
 	forward := block(t, src, "chain forward")
 	if forward[0] != "type filter hook forward priority filter; policy drop;" ||
@@ -195,7 +210,6 @@ func TestHostTableShape(t *testing.T) {
 		"ip daddr @deny counter drop",
 		"ip daddr { 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 } counter drop",
 		"tcp dport { 25, 465, 587 } counter reject with tcp reset",
-		"ip daddr @mining counter drop",
 	)
 	deny := strings.Join(strings.Fields(strings.Join(block(t, src, "set deny"), " ")), " ")
 	if deny != "type ipv4_addr flags interval elements = { 10.0.0.0/8, 100.64.0.0/10, "+
@@ -257,6 +271,9 @@ func TestRelayUnitSandbox(t *testing.T) {
 		wantLines(t, tc.unit, lines, "User="+tc.user, "NoNewPrivileges=yes",
 			"SystemCallFilter=@system-service", "ProtectSystem=strict", "ProtectHome=yes",
 			"PrivateDevices=yes", "MemoryMax="+tc.mem, "CapabilityBoundingSet=")
+		if tc.user == "bnlogs" {
+			wantLines(t, tc.unit, lines, "ReadWritePaths=/var/lib/bugnet-host/logs")
+		}
 		for _, l := range lines {
 			if strings.HasPrefix(l, "CapabilityBoundingSet=") && l != "CapabilityBoundingSet=" {
 				t.Errorf("%s grants capabilities: %q", tc.unit, l)
@@ -278,15 +295,10 @@ func TestRelayUnitSandbox(t *testing.T) {
 	}
 }
 
-func TestTmpfsMounts(t *testing.T) {
-	for _, tc := range []struct{ unit, where, opts string }{
-		{`run-bugnet\x2dhost-templates.mount`, "/run/bugnet-host/templates",
-			"nosuid,nodev,noexec,mode=0700,size=3G"},
-		{`run-bugnet\x2dhost-jail.mount`, "/run/bugnet-host/jail", "nosuid,mode=0711,size=12G"},
-	} {
-		wantLines(t, tc.unit, unitLines(t, "systemd/"+tc.unit), "What=tmpfs", "Type=tmpfs",
-			"Where="+tc.where, "Options="+tc.opts)
-	}
+func TestJailMount(t *testing.T) {
+	unit := `run-bugnet\x2dhost-jail.mount`
+	wantLines(t, unit, unitLines(t, "systemd/"+unit), "What=tmpfs", "Type=tmpfs",
+		"Where=/run/bugnet-host/jail", "Options=nosuid,mode=0711,size=12G")
 }
 
 // stubs for a fresh host that has run nothing of setup-host.sh
@@ -308,8 +320,50 @@ var freshHost = map[string]string{
 
 // commands a dry run must never start
 var forbidden = []string{"apt-get", "swapoff", "useradd", "groupadd", "usermod", "gpasswd",
-	"modprobe", "systemd-run", "systemd-tmpfiles", "install", "rm", "mv", "cp", "mkdir", "chmod",
-	"chown", "ln", "tee", "touch", "mount", "umount", "logger", "bugnet-hostctl"}
+	"modprobe", "systemd-run", "systemd-tmpfiles", "install", "rm", "rmdir", "mv", "cp", "mkdir",
+	"chmod", "chown", "ln", "tee", "touch", "mount", "umount", "logger", "bugnet-hostctl"}
+
+// nftFake lists a table as the text loaded into it, the live one being the file $NFT_LIVE names
+// A scratch netns lists what its nft -f loaded, with includes read under the fake root
+var nftFake = map[string]string{
+	"ip": `case "$1 $2" in
+"netns add" | "netns del") exit 0 ;;
+"netns exec") shift 3; export NFT_SCRATCH=1; exec "$@" ;;
+esac
+log; exit 1`,
+	"nft": `scratch="$STUB_LOG.scratch"
+expand() {
+	if grep -q '^include ' "$1"; then
+		sed -n 's/^include "\(.*\)"$/\1/p' "$1" | while read -r f; do
+			cat "$BUGNET_HOST_ROOT$f"
+		done
+	else
+		cat "$1"
+	fi
+}
+case "$1" in
+-f)
+	if [ -n "$NFT_SCRATCH" ]; then
+		[ -z "$NFT_LOADS" ] || echo "$2" >>"$NFT_LOADS"
+		cat "$2" >"$scratch.in" && expand "$scratch.in" >"$scratch"; exit $?
+	fi
+	log; exit 0 ;;
+list | -s)
+	if [ -n "$NFT_SCRATCH" ]; then cat "$scratch"; else cat "$NFT_LIVE"; fi ;;
+*) log; exit 1 ;;
+esac`,
+}
+
+// with merges maps of stubs or fixture files, later maps winning
+func with(maps ...map[string]string) map[string]string {
+	out := map[string]string{}
+	for _, m := range maps {
+		for k, v := range m {
+			out[k] = v
+		}
+	}
+	return out
+}
 
 var (
 	baseOnce  sync.Once
@@ -325,10 +379,11 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// writeStubs writes each stub as a shell script that can log its call to $STUB_LOG
+// writeStubs writes each stub as a shell script whose log call logs its name and arguments
 func writeStubs(dir string, body map[string]string) error {
 	for name, b := range body {
-		sh := "#!/bin/sh\nlog() { echo \"$(basename \"$0\") $*\" >> \"$STUB_LOG\"; }\n" + b + "\n"
+		sh := "#!/bin/sh\nargs=\"$*\"\n" +
+			"log() { echo \"${0##*/} $args\" >> \"$STUB_LOG\"; }\n" + b + "\n"
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(sh), 0o755); err != nil {
 			return err
 		}
@@ -349,7 +404,7 @@ func stubPath(t *testing.T, over map[string]string) string {
 			body[k] = v
 		}
 		for _, k := range forbidden {
-			body[k] = `echo "FORBIDDEN $(basename "$0") $*" >> "$STUB_LOG"; exit 0`
+			body[k] = `echo "FORBIDDEN ${0##*/} $*" >> "$STUB_LOG"; exit 0`
 		}
 		baseErr = writeStubs(baseStubs, body)
 	})
@@ -520,11 +575,8 @@ func TestSetupLeavesPoolAndUnits(t *testing.T) {
 			t.Errorf("the dry run does not install %s", u)
 		}
 	}
-	for _, m := range []string{`run-bugnet\x2dhost-templates.mount`,
-		`run-bugnet\x2dhost-jail.mount`} {
-		if !has(lines(out), "+ systemctl enable --now "+m) {
-			t.Errorf("the dry run does not mount %s:\n%s", m, out)
-		}
+	if !has(lines(out), `+ systemctl enable --now run-bugnet\x2dhost-jail.mount`) {
+		t.Errorf("the dry run does not mount the jail tmpfs:\n%s", out)
 	}
 
 	if out, err := script(t, fixture(t, nil), nil, "setup-host.sh", "--dry-run", "--pool"); err ==
@@ -544,14 +596,80 @@ func TestSetupLeavesPoolAndUnits(t *testing.T) {
 	}
 }
 
-func TestMiningSetFile(t *testing.T) {
-	out := dryRun(t, fixture(t, nil), nil)
-	got := afterWrite(out, "/etc/bugnet-host/nftables/mining.nft")
-	if !strings.Contains(got, "add element inet bugnet_host mining {\n\t203.0.113.9/32,\n"+
-		"\t198.51.100.0/24\n}") {
-		t.Errorf("mining.nft is\n%s", got)
+func TestTemplatesOnRootDisk(t *testing.T) {
+	old := `run-bugnet\x2dhost-templates.mount`
+	if _, err := os.Stat("systemd/" + old); err == nil {
+		t.Errorf("systemd/%s still ships a templates tmpfs (ruling R5)", old)
 	}
-	bad := filepath.Join(t.TempDir(), "pools.txt")
+	for _, l := range unitLines(t, "systemd/bugnet-host.service") {
+		if strings.Contains(l, "/run/bugnet-host/templates") {
+			t.Errorf("bugnet-host.service still needs the templates tmpfs: %q", l)
+		}
+	}
+	out := dryRun(t, fixture(t, nil), nil)
+	if !has(lines(out), "+ install -d -m 0700 -o root -g root /var/lib/bugnet-host/templates") {
+		t.Errorf("the dry run makes no templates directory on the root disk:\n%s", out)
+	}
+	if strings.Contains(out, old) {
+		t.Errorf("a fresh host gets the templates tmpfs:\n%s", out)
+	}
+
+	mounted := fixture(t, map[string]string{"etc/systemd/system/" + old: "[Mount]\n",
+		"run/bugnet-host/templates/": ""})
+	ls := lines(dryRun(t, mounted, nil))
+	for _, want := range []string{"+ systemctl disable --now " + old,
+		"+ rm -f /etc/systemd/system/" + old, "+ systemctl daemon-reload",
+		"+ rmdir --ignore-fail-on-non-empty /run/bugnet-host/templates"} {
+		if !has(ls, want) {
+			t.Errorf("a host with the templates tmpfs does not %q:\n%s", want,
+				strings.Join(ls, "\n"))
+		}
+	}
+	if index(ls, "+ systemctl disable --now "+old) > index(ls, "+ rm -f /etc/systemd/system/"+old) {
+		t.Error("the unit file goes before the tmpfs is unmounted")
+	}
+
+	for _, tc := range []struct {
+		stat, mounted, want string
+		pass                bool
+	}{
+		{"700 root:root", "", "ok templates-dir", true},
+		{"755 root:root", "", "fail templates-dir: ", false},
+		{"700 root:root", "tmpfs", "fail templates-dir: ", false},
+	} {
+		over := map[string]string{
+			"stat": `echo "` + tc.stat + `"`,
+			"findmnt": `case "$*" in *--mountpoint*) [ -n "` + tc.mounted + `" ] && ` +
+				`echo "` + tc.mounted + `" && exit 0; exit 1 ;; esac; echo "/ /dev/sda4 ext4"`,
+		}
+		out, err := checkHost(t, fixture(t, nil), over, "templates-dir")
+		if (err == nil) != tc.pass || !strings.Contains(out, tc.want) {
+			t.Errorf("stat %q, mounted %q: passed %v, want %v and %q:\n%s", tc.stat, tc.mounted,
+				err == nil, tc.pass, tc.want, out)
+		}
+	}
+}
+
+func TestMiningPoolsFile(t *testing.T) {
+	list := "# test list\n203.0.113.9/32\n198.51.100.0/24\n"
+	out := dryRun(t, fixture(t, nil), nil)
+	if got := afterWrite(out, "/etc/bugnet-host/mining-pools.txt"); got+"\n" != list {
+		t.Errorf("mining-pools.txt is not the list as shipped:\n%s", got)
+	}
+	if strings.Contains(out, "+ write /etc/bugnet-host/nftables/mining.nft") {
+		t.Errorf("the dry run still writes a mining set for the host table:\n%s", out)
+	}
+	if conf := afterWrite(out, "/etc/nftables.conf"); strings.Contains(conf, "mining") {
+		t.Errorf("/etc/nftables.conf still includes a mining set:\n%s", conf)
+	}
+	left := fixture(t, map[string]string{"etc/bugnet-host/nftables/mining.nft": "add element\n"})
+	if out = dryRun(t, left, nil); !has(lines(out),
+		"+ rm -f /etc/bugnet-host/nftables/mining.nft") {
+		t.Errorf("an installed mining.nft stays:\n%s", out)
+	}
+
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "pools.txt")
 	if err := os.WriteFile(bad, []byte("203.0.113.9/32\nexample.com\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -559,6 +677,213 @@ func TestMiningSetFile(t *testing.T) {
 		"setup-host.sh", "--dry-run")
 	if err == nil || !strings.Contains(out, "example.com") {
 		t.Errorf("a list with a host name passed (%v):\n%s", err, out)
+	}
+	var big strings.Builder
+	for i := 0; i <= 10000; i++ {
+		fmt.Fprintf(&big, "10.%d.%d.0/24\n", i/256, i%256)
+	}
+	many := filepath.Join(dir, "many.txt")
+	if err := os.WriteFile(many, []byte(big.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err = script(t, fixture(t, nil), map[string]string{"env:BUGNET_MINING_POOLS": many},
+		"setup-host.sh", "--dry-run")
+	if err == nil || !strings.Contains(out, "10001") {
+		t.Errorf("a list of 10,001 ranges passed (%v):\n%s", err, out)
+	}
+
+	shipped := read(t, "../vps/config/mining-pools.txt")
+	for _, tc := range []struct {
+		installed, want string
+		pass            bool
+	}{
+		{shipped, "ok mining-pools", true},
+		{shipped + "192.0.2.1/32\n", "fail mining-pools: ", false},
+	} {
+		root := fixture(t, map[string]string{"etc/bugnet-host/mining-pools.txt": tc.installed})
+		out, err := checkHost(t, root, nil, "mining-pools")
+		if (err == nil) != tc.pass || !strings.Contains(out, tc.want) {
+			t.Errorf("check-host mining-pools passed %v, want %v and %q:\n%s", err == nil,
+				tc.pass, tc.want, out)
+		}
+	}
+}
+
+// setupFiles returns the rule files setup-host.sh installs, lab rules and marker when open
+func setupFiles(t *testing.T, open bool) map[string]string {
+	t.Helper()
+	table := read(t, "bugnet_host.nft")
+	files := map[string]string{"etc/bugnet-host/nftables/bugnet_host.nft": table}
+	var args []string
+	if open {
+		args = []string{"--lab"}
+	}
+	out := dryRun(t, fixture(t, files), nil, args...)
+	files["etc/nftables.conf"] = afterWrite(out, "/etc/nftables.conf") + "\n"
+	if open {
+		files["etc/bugnet-host/nftables/lab.nft"] = afterWrite(out,
+			"/etc/bugnet-host/nftables/lab.nft") + "\n"
+		files["var/lib/bugnet-host/lab-open"] = afterWrite(out, "/var/lib/bugnet-host/lab-open") +
+			"\n"
+	}
+	return files
+}
+
+// liveTable writes the text a live host table lists as under nftFake
+func liveTable(t *testing.T, parts ...string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "live.nft")
+	if err := os.WriteFile(p, []byte(strings.Join(parts, "")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// armed returns the dry run's change lines up to the revert timer, and fails without one
+func armed(t *testing.T, name, out string) []string {
+	t.Helper()
+	var before []string
+	for _, l := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(l, "+ ") {
+			continue
+		}
+		if strings.HasPrefix(l, "+ systemd-run --unit=bugnet-host-nft-revert --collect "+
+			"--on-active=300 --timer-property=AccuracySec=1s /bin/bash "+
+			"/var/lib/bugnet-host/nft-revert/revert.sh") {
+			return before
+		}
+		before = append(before, l)
+	}
+	t.Errorf("%s changes the host rules with no revert armed:\n%s", name, out)
+	return nil
+}
+
+func TestRevertArmedFirst(t *testing.T) {
+	closed := setupFiles(t, false)
+	open := setupFiles(t, true)
+	quiet := map[string]string{"ufw": `log; [ "$1" = status ] && echo "Status: inactive"; exit 0`}
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		over  map[string]string
+		args  []string
+		after string
+	}{
+		{"the plain run", nil, nil, nil, "+ write /etc/bugnet-host/nftables/bugnet_host.nft "},
+		{"--lab", with(closed), quiet, []string{"--lab"},
+			"+ write /etc/bugnet-host/nftables/lab.nft "},
+		{"--after-lab", with(open, map[string]string{"opt/lab/bin/": ""}), quiet,
+			[]string{"--after-lab"}, "+ rm -f /etc/bugnet-host/nftables/lab.nft"},
+		{"ufw_off", with(closed), with(nftFake, map[string]string{
+			"env:NFT_LIVE": liveTable(t, read(t, "bugnet_host.nft"))}), nil,
+			"+ ufw --force disable"},
+	} {
+		out := dryRun(t, fixture(t, tc.files), tc.over, tc.args...)
+		for _, l := range armed(t, tc.name, out) {
+			saving := strings.Contains(l, " /var/lib/bugnet-host/nft-revert")
+			nftPkg := l == "+ apt-get update -q" || l == "+ apt-get install -y nftables"
+			if !saving && !nftPkg {
+				t.Errorf("%s changes the host before the revert is armed: %q", tc.name, l)
+			}
+		}
+		if !strings.Contains(out, tc.after) {
+			t.Errorf("%s does not %q:\n%s", tc.name, tc.after, out)
+		}
+		if n := strings.Count(out, "+ systemd-run "); n != 1 {
+			t.Errorf("%s arms %d revert timers, want 1", tc.name, n)
+		}
+	}
+
+	busy := map[string]string{"systemctl": `log; case "$*" in ` +
+		`*bugnet-host-nft-revert.timer*) exit 0 ;; esac; ` +
+		`case "$1" in is-enabled) exit 1 ;; is-active) exit 3 ;; esac; exit 0`}
+	for _, args := range [][]string{nil, {"--lab"}, {"--after-lab"}} {
+		files := with(closed)
+		if len(args) > 0 && args[0] == "--after-lab" {
+			files = with(open)
+		}
+		out, err := script(t, fixture(t, files), busy,
+			append([]string{"setup-host.sh", "--dry-run"}, args...)...)
+		if err == nil || !strings.Contains(out, "earlier run is armed") {
+			t.Errorf("%v ran with an earlier revert armed (%v):\n%s", args, err, out)
+		}
+		if m := regexp.MustCompile(`(?m)^\+ .*$`).FindString(out); m != "" {
+			t.Errorf("%v refused only after %q", args, m)
+		}
+	}
+}
+
+func TestRevertRestoresFiles(t *testing.T) {
+	files := with(setupFiles(t, true),
+		map[string]string{"etc/bugnet-host/nftables/mining.nft": "x\n"})
+	out := dryRun(t, fixture(t, files), with(nftFake, map[string]string{
+		"env:NFT_LIVE": liveTable(t, "table inet bugnet_host {\n}\n")}), "--after-lab")
+	saved := "/var/lib/bugnet-host/nft-revert/"
+	for _, f := range []string{"/etc/nftables.conf", "/etc/bugnet-host/nftables/bugnet_host.nft",
+		"/etc/bugnet-host/nftables/mining.nft", "/etc/bugnet-host/nftables/lab.nft",
+		"/var/lib/bugnet-host/lab-open"} {
+		if want := "+ cp -p " + f + " " + saved + filepath.Base(f); !has(lines(out), want) {
+			t.Errorf("--after-lab does not save %s before it changes:\n%s", f, out)
+		}
+	}
+	if afterWrite(out, saved+"ruleset.nft") != "table inet bugnet_host {\n}" {
+		t.Errorf("the live ruleset is not saved:\n%s", out)
+	}
+	revert := afterWrite(out, saved+"revert.sh")
+	if !strings.HasPrefix(revert, "#!/bin/bash\n") {
+		t.Fatalf("no revert script:\n%s", out)
+	}
+
+	// The revert runs against stubs with a save holding all but lab.nft and the marker
+	save := t.TempDir()
+	for name, body := range map[string]string{"nftables.conf": "conf\n",
+		"bugnet_host.nft": "table\n", "mining.nft": "mining\n", "ruleset.nft": "rules\n",
+		"ufw-active": "ufw was active\n"} {
+		if err := os.WriteFile(filepath.Join(save, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	re := regexp.MustCompile(`(?m)^save=/var/lib/bugnet-host/nft-revert$`)
+	if !re.MatchString(revert) {
+		t.Fatalf("the revert script names no save folder:\n%s", revert)
+	}
+	revert = re.ReplaceAllString(revert, "save="+save)
+	path := filepath.Join(t.TempDir(), "revert.sh")
+	if err := os.WriteFile(path, []byte(revert+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stubs := t.TempDir()
+	body := map[string]string{}
+	for _, c := range []string{"mkdir", "cp", "rm", "nft", "ufw", "logger"} {
+		body[c] = "log"
+	}
+	if err := writeStubs(stubs, body); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(t.TempDir(), "revert.log")
+	cmd := exec.Command("bash", path)
+	cmd.Env = append(os.Environ(), "PATH="+stubs, "STUB_LOG="+logFile)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the revert script failed: %v\n%s", err, b)
+	}
+	calls := lines(read(t, logFile))
+	order := []string{
+		"cp -p " + save + "/nftables.conf /etc/nftables.conf",
+		"cp -p " + save + "/bugnet_host.nft /etc/bugnet-host/nftables/bugnet_host.nft",
+		"cp -p " + save + "/mining.nft /etc/bugnet-host/nftables/mining.nft",
+		"rm -f /etc/bugnet-host/nftables/lab.nft",
+		"rm -f /var/lib/bugnet-host/lab-open",
+		"nft delete table inet bugnet_host",
+		"nft -f " + save + "/ruleset.nft",
+		"ufw --force enable",
+	}
+	last := -1
+	for _, want := range order {
+		i := index(calls, want)
+		if i < 0 || i < last {
+			t.Errorf("the revert does not %q in order:\n%s", want, strings.Join(calls, "\n"))
+		}
+		last = i
 	}
 }
 
@@ -586,25 +911,35 @@ func TestLabRulesComeAndGo(t *testing.T) {
 		MatchString(out) || !strings.Contains(out, "+ write /var/lib/bugnet-host/lab-open ") {
 		t.Errorf("--lab loads nothing or leaves no marker:\n%s", out)
 	}
-	if !has(lines(out), "+ systemd-run --unit=bugnet-host-nft-revert --collect --on-active=300 "+
-		"--timer-property=AccuracySec=1s /bin/bash /var/lib/bugnet-host/nft-revert.sh") {
-		t.Errorf("--lab changes input rules with no revert armed:\n%s", out)
-	}
 
 	open := map[string]string{
 		"etc/bugnet-host/nftables/bugnet_host.nft": table,
 		"etc/bugnet-host/nftables/lab.nft":         lab + "\n",
 		"etc/nftables.conf":                        conf + "\n",
+		"etc/sysctl.d/90-lab.conf":                 "vm.max_map_count = 4194304\n",
 		"var/lib/bugnet-host/lab-open":             "open\n",
 		"opt/lab/bin/":                             "",
+		"opt/lab/dl/firecracker/":                  "",
+		"opt/lab/img/":                             "",
+		"opt/lab/results/":                         "",
 	}
 	out = dryRun(t, fixture(t, open), nil, "--after-lab")
 	for _, want := range []string{"+ rm -f /etc/bugnet-host/nftables/lab.nft",
-		"+ rm -rf /opt/lab/bin", "+ gpasswd -d bugnet kvm", "+ gpasswd -d bugnet lxd",
+		"+ rm -rf /opt/lab/bin", "+ rm -rf /opt/lab/dl/firecracker",
+		"+ rm -f /etc/sysctl.d/90-lab.conf", "+ systemctl restart systemd-sysctl.service",
+		"+ gpasswd -d bugnet kvm", "+ gpasswd -d bugnet lxd",
 		"+ rm -f /var/lib/bugnet-host/lab-open"} {
 		if !has(lines(out), want) {
 			t.Errorf("--after-lab does not %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "/opt/lab/img") || strings.Contains(out, "/opt/lab/results") {
+		t.Errorf("--after-lab touches the lab's images or results:\n%s", out)
+	}
+	ls := lines(out)
+	if index(ls, "+ rm -f /etc/sysctl.d/90-lab.conf") >
+		index(ls, "+ systemctl restart systemd-sysctl.service") {
+		t.Error("the sysctls are applied again before 90-lab.conf goes")
 	}
 	conf = afterWrite(out, "/etc/nftables.conf")
 	if !strings.Contains(conf, `include "/etc/bugnet-host/nftables/bugnet_host.nft"`) ||
@@ -620,6 +955,37 @@ func TestLabRulesComeAndGo(t *testing.T) {
 	out, err := script(t, fixture(t, open), stray, "setup-host.sh", "--dry-run", "--after-lab")
 	if err == nil || !strings.Contains(out, "77") {
 		t.Errorf("--after-lab passed with a lab VM still running (%v):\n%s", err, out)
+	}
+}
+
+func TestLabRerunIdempotent(t *testing.T) {
+	open := setupFiles(t, true)
+	table := read(t, "bugnet_host.nft")
+	lab := open["etc/bugnet-host/nftables/lab.nft"]
+	for _, tc := range []struct {
+		name, live string
+		load       bool
+	}{
+		{"a second --lab", table + lab, false},
+		{"--lab after a boot that lost the lab rules", table, true},
+	} {
+		out := dryRun(t, fixture(t, open), with(nftFake, map[string]string{
+			"env:NFT_LIVE": liveTable(t, tc.live)}), "--lab")
+		changes := regexp.MustCompile(`(?m)^\+ .*$`).FindAllString(out, -1)
+		if !tc.load && len(changes) > 0 {
+			t.Errorf("%s changes the host:\n%s", tc.name, out)
+		}
+		if !tc.load {
+			continue
+		}
+		armed(t, tc.name, out)
+		if !regexp.MustCompile(`(?m)^\+ systemctl (start|reload) nftables\.service$`).
+			MatchString(out) {
+			t.Errorf("%s does not load the rules again:\n%s", tc.name, out)
+		}
+		if strings.Contains(out, "+ write /etc/") || strings.Contains(out, "+ rm ") {
+			t.Errorf("%s rewrites rule files that are right:\n%s", tc.name, out)
+		}
 	}
 }
 
@@ -656,7 +1022,7 @@ func TestCheckHostFailsOnStrayFirecracker(t *testing.T) {
 }
 
 func TestCheckHostSkips(t *testing.T) {
-	items := []string{"pool", "units", "lab-removed", "bugnet-groups"}
+	items := []string{"pool", "units", "lab-removed", "bugnet-groups", "host-table"}
 	lab := fixture(t, map[string]string{"var/lib/bugnet-host/lab-open": "open\n",
 		"opt/lab/bin/": ""})
 	out, err := checkHost(t, lab, nil, items...)
@@ -669,18 +1035,159 @@ func TestCheckHostSkips(t *testing.T) {
 		}
 	}
 
-	closed := fixture(t, map[string]string{"opt/lab/bin/": ""})
-	out, err = checkHost(t, closed, nil, "lab-removed", "bugnet-groups")
-	if err == nil || !strings.Contains(out, "fail lab-removed: ") ||
-		!strings.Contains(out, "fail bugnet-groups: ") {
-		t.Errorf("a closed lab with its binaries and groups left passed:\n%s", out)
+	shipped := fixture(t, map[string]string{"var/lib/bugnet-host/lab-open": "open\n",
+		"opt/lab/bin/": "", "opt/bugnet/host/current/": ""})
+	out, err = checkHost(t, shipped, nil, "lab-removed", "bugnet-groups", "host-table")
+	for _, it := range []string{"lab-removed", "bugnet-groups", "host-table"} {
+		if err == nil || !strings.Contains(out, "fail "+it+": ") {
+			t.Errorf("%s still skips for an open lab once the daemon is shipped:\n%s", it, out)
+		}
+	}
+
+	for _, left := range []string{"opt/lab/bin/", "opt/lab/dl/firecracker/",
+		"etc/sysctl.d/90-lab.conf", "etc/bugnet-host/nftables/lab.nft"} {
+		out, err = checkHost(t, fixture(t, map[string]string{left: ""}), nil, "lab-removed")
+		if err == nil || !strings.Contains(out, "fail lab-removed: ") ||
+			!strings.Contains(out, strings.TrimSuffix(left, "/")) {
+			t.Errorf("a closed lab with %s left passed:\n%s", left, out)
+		}
+	}
+	out, err = checkHost(t, fixture(t, map[string]string{"opt/lab/bin/": ""}), nil,
+		"bugnet-groups")
+	if err == nil || !strings.Contains(out, "fail bugnet-groups: ") {
+		t.Errorf("a closed lab with bugnet in kvm and lxd passed:\n%s", out)
 	}
 	clean := map[string]string{"id": `echo "bugnet adm sudo"`}
-	out, err = checkHost(t, fixture(t, nil), clean, "lab-removed", "bugnet-groups")
+	kept := fixture(t, map[string]string{"opt/lab/img/": "", "opt/lab/results/": ""})
+	out, err = checkHost(t, kept, clean, "lab-removed", "bugnet-groups")
 	if err != nil || !strings.Contains(out, "ok lab-removed") ||
 		!strings.Contains(out, "ok bugnet-groups") {
 		t.Errorf("a removed lab does not read ok (%v):\n%s", err, out)
 	}
+}
+
+func TestCheckHostNeedsShippedCopies(t *testing.T) {
+	alone := filepath.Join(t.TempDir(), "check-host.sh")
+	if err := os.WriteFile(alone, []byte(read(t, "check-host.sh")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pools := read(t, "../vps/config/mining-pools.txt")
+	root := fixture(t, map[string]string{
+		"etc/sysctl.d/90-bugnet-host.conf":                 read(t, "sysctl.conf"),
+		"etc/bugnet-host/nftables/bugnet_host.nft":         read(t, "bugnet_host.nft"),
+		"etc/bugnet-host/mining-pools.txt":                 pools,
+		"etc/systemd/system/bugnet-host.service":           "",
+		"etc/systemd/system/bugnet-host-relay.socket":      "",
+		"etc/systemd/system/bugnet-host-relay.service":     "",
+		"etc/systemd/system/bugnet-host-logs.service":      "",
+		`etc/systemd/system/run-bugnet\x2dhost-jail.mount`: "",
+	})
+	out, err := script(t, root, nil, alone, "sysctls", "unit-files", "host-table", "mining-pools")
+	if err == nil {
+		t.Errorf("check-host passed with no shipped copies beside it:\n%s", out)
+	}
+	for _, it := range []string{"sysctls", "unit-files", "host-table", "mining-pools"} {
+		if !regexp.MustCompile(`(?m)^fail ` + it + `: .*shipped .*missing`).MatchString(out) {
+			t.Errorf("%s does not fail on a missing shipped copy:\n%s", it, out)
+		}
+	}
+}
+
+func TestCheckHostTable(t *testing.T) {
+	table := read(t, "bugnet_host.nft")
+	conf := "include \"/etc/bugnet-host/nftables/bugnet_host.nft\"\n"
+	changed := strings.Replace(table, "tcp dport 22 accept", "tcp dport 2222 accept", 1)
+	for _, tc := range []struct {
+		name, installed, conf, live, want string
+	}{
+		{"the shipped table", table, conf, table, "ok host-table: sha256 "},
+		{"a live table with one rule changed", table, conf, changed, "fail host-table: live "},
+		{"a boot config that loads another table", table,
+			"include \"/etc/bugnet-host/nftables/other.nft\"\n", table,
+			"fail host-table: /etc/nftables.conf "},
+		{"an installed table file that differs", changed, conf, table,
+			"fail host-table: /etc/bugnet-host/nftables/bugnet_host.nft differs"},
+		{"no live table", table, conf, "", "fail host-table: table inet bugnet_host is not"},
+	} {
+		root := fixture(t, map[string]string{
+			"etc/bugnet-host/nftables/bugnet_host.nft": tc.installed,
+			"etc/bugnet-host/nftables/other.nft":       changed,
+			"etc/nftables.conf":                        tc.conf,
+		})
+		live := filepath.Join(t.TempDir(), "absent.nft")
+		if tc.live != "" {
+			live = liveTable(t, tc.live)
+		}
+		loads := filepath.Join(t.TempDir(), "loads")
+		out, err := checkHost(t, root, with(nftFake, map[string]string{"env:NFT_LIVE": live,
+			"env:NFT_LOADS": loads}), "host-table")
+		if (err == nil) != strings.HasPrefix(tc.want, "ok") || !strings.Contains(out, tc.want) {
+			t.Errorf("%s: want %q:\n%s", tc.name, tc.want, out)
+		}
+		if !strings.HasPrefix(tc.want, "ok") {
+			continue
+		}
+		wd, _ := os.Getwd()
+		if got := lines(read(t, loads)); index(got, filepath.Join(wd, "bugnet_host.nft")) < 0 {
+			t.Errorf("%s: the reference is not the shipped file loaded in a scratch netns: %q",
+				tc.name, got)
+		}
+	}
+}
+
+// TestCheckHostTableLive runs on the self host as root, where nft and netns are real
+func TestCheckHostTableLive(t *testing.T) {
+	if os.Getenv("BUGNET_HOST_LIVE") != "1" {
+		t.Skip("set BUGNET_HOST_LIVE=1 and run it as root on the self host")
+	}
+	if os.Geteuid() != 0 {
+		t.Fatal("the live test needs root")
+	}
+	run := func(args ...string) (string, error) {
+		b, err := exec.Command(args[0], args[1:]...).CombinedOutput()
+		return string(b), err
+	}
+	sum := regexp.MustCompile(`(?m)^ok host-table: sha256 ([0-9a-f]{64})$`)
+	out, err := run("bash", "check-host.sh", "host-table")
+	host := sum.FindStringSubmatch(out)
+	if err != nil || host == nil {
+		t.Fatalf("the installed table does not agree with the shipped one (%v):\n%s", err, out)
+	}
+	t.Logf("host: %s", strings.TrimSpace(out))
+
+	ns := fmt.Sprintf("bnhost-live-%d", os.Getpid())
+	if out, err := run("ip", "netns", "add", ns); err != nil {
+		t.Fatalf("ip netns add: %v\n%s", err, out)
+	}
+	t.Cleanup(func() { _, _ = run("ip", "netns", "del", ns) })
+	in := func(args ...string) (string, error) {
+		return run(append([]string{"ip", "netns", "exec", ns}, args...)...)
+	}
+	if out, err := in("nft", "-f", "bugnet_host.nft"); err != nil {
+		t.Fatalf("the shipped table does not load: %v\n%s", err, out)
+	}
+	out, err = in("bash", "check-host.sh", "host-table")
+	if m := sum.FindStringSubmatch(out); err != nil || m == nil || m[1] != host[1] {
+		t.Fatalf("the shipped table in a netns reads otherwise than the host (%v):\n%s", err, out)
+	}
+	t.Logf("netns: %s", strings.TrimSpace(out))
+	if out, err := in("nft", "add", "element", "inet", "bugnet_host", "dev_sources",
+		"{ 192.0.2.7 timeout 2m }"); err != nil {
+		t.Fatalf("nft add element: %v\n%s", err, out)
+	}
+	out, err = in("bash", "check-host.sh", "host-table")
+	if m := sum.FindStringSubmatch(out); err != nil || m == nil || m[1] != host[1] {
+		t.Errorf("a dev_sources entry changes the reading (%v):\n%s", err, out)
+	}
+	if out, err := in("nft", "insert", "rule", "inet", "bugnet_host", "input", "tcp", "dport",
+		"2222", "accept"); err != nil {
+		t.Fatalf("nft insert rule: %v\n%s", err, out)
+	}
+	out, err = in("bash", "check-host.sh", "host-table")
+	if err == nil || !strings.Contains(out, "fail host-table: live ") {
+		t.Errorf("one changed rule still reads ok (%v):\n%s", err, out)
+	}
+	t.Logf("changed: %s", strings.TrimSpace(out))
 }
 
 func TestWatchdogDriverLoadsAtBoot(t *testing.T) {

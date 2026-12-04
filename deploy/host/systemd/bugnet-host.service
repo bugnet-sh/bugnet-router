@@ -6,7 +6,7 @@ Documentation=file:///opt/bugnet/host/current
 Requires=nftables.service
 After=nftables.service network-online.target chrony.service
 Wants=network-online.target
-RequiresMountsFor=/run/bugnet-host/templates /run/bugnet-host/jail /var/lib/bugnet-host
+RequiresMountsFor=/run/bugnet-host/jail /var/lib/bugnet-host
 
 [Service]
 ExecStart=/opt/bugnet/host/current/bugnet-host core -config /etc/bugnet-host/host.toml
