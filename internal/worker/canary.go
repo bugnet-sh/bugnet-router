@@ -70,7 +70,7 @@ func gpuOnly(prov provider.Provider) bool {
 	return len(sizes) > 0
 }
 
-// CanaryStartFree reports whether name gets canaries now, its canary's start costing nothing
+// CanaryStartFree reports whether name gets canaries now, its canary's start free and fitting
 func (w *Worker) CanaryStartFree(name string) bool {
 	prov, ok := w.registry.Get(name)
 	if !ok {

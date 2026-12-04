@@ -35,7 +35,7 @@ type Candidate struct {
 	Provider   provider.Provider
 	Size       provider.Size
 	CostMicros int64 // the billed time in whole billing increments plus any start fee
-	// PriceMicros is what a run costs the user here, a fixed package's price or the marked up cost
+	// PriceMicros is what a run costs the user here, a fixed package's price or priceOf its cost
 	PriceMicros int64
 	// Warm means a pool member is claimed before any create is tried
 	Warm bool
@@ -206,7 +206,7 @@ func (e *Engine) Quote(in Inputs) (Candidate, bool) {
 	return best, false
 }
 
-// ExtensionPrice is ext's fixed price, else its minutes on c's server marked up without a fee
+// ExtensionPrice is ext's fixed price, else its minutes on c's server priced by priceOf, no fee
 func (c Candidate) ExtensionPrice(ext catalog.Package, r pricing.Rule) (int64, error) {
 	// A zero Candidate is the quote of a start no server lands
 	if c.Provider == nil {
@@ -216,7 +216,17 @@ func (c Candidate) ExtensionPrice(ext catalog.Package, r pricing.Rule) (int64, e
 		return ext.PriceMicros, nil
 	}
 	run := time.Duration(ext.Minutes) * time.Minute
-	return r.Price(CostMicros(c.HourlyMicros, run, c.Provider.BillingIncrement())), nil
+	cost := CostMicros(c.HourlyMicros, run, c.Provider.BillingIncrement())
+	return priceOf(c.Provider, r, cost), nil
+}
+
+// priceOf is cost marked up by r, raised to p's least price per order where it has one
+func priceOf(p provider.Provider, r pricing.Rule, cost int64) int64 {
+	price := r.Price(cost)
+	if m, ok := provider.As[provider.MinPricer](p); ok {
+		price = max(price, m.MinPriceMicros())
+	}
+	return price
 }
 
 // ExtensionPrice is pkg's price on the named server as a Candidate there prices it, a per-node
@@ -324,9 +334,12 @@ func (e *Engine) fit(p provider.Provider, in Inputs) (Candidate, bool, bool) {
 		return Candidate{}, false, false
 	}
 	fee, open := feeOf(p, size, hourly)
+	if a, ok := provider.As[provider.Admitter](p); ok {
+		open = open && a.Admits(size, need)
+	}
 	cost := CostMicros(hourly, billed, p.BillingIncrement()) + fee
 	c := Candidate{
-		Provider: p, Size: size, CostMicros: cost, PriceMicros: in.Rule.Price(cost),
+		Provider: p, Size: size, CostMicros: cost, PriceMicros: priceOf(p, in.Rule, cost),
 		HourlyMicros: hourly, StartFeeMicros: fee,
 	}
 	if pk.FixedPrice {

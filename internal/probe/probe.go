@@ -95,10 +95,10 @@ func New(d Deps) *Probe {
 }
 
 // Run stores and returns one sample. A canary reports false, and writes nothing, when the provider
-// has no free slot, no create token or a paused create, or when it would pay for a start. A
-// benchmark probe waits a few seconds for a create token and writes a capacity or rate_limited
-// sample for a full or paused provider, so every run of a benchmark is counted. It reports false
-// when it would pay for a start without AllowPaid.
+// has no free slot, no create token or a paused create, refuses the size now, or when it would pay
+// for a start. A benchmark probe waits a few seconds for a create token and writes a capacity or
+// rate_limited sample for a full or paused provider, so every run of a benchmark is counted. It
+// reports false when it would pay for a start without AllowPaid.
 func (p *Probe) Run(ctx context.Context, s Spec) (store.StartSample, bool, error) {
 	prov, ok := p.d.Registry.Get(s.Provider)
 	if !ok {
@@ -108,6 +108,10 @@ func (p *Probe) Run(ctx context.Context, s Spec) (store.StartSample, bool, error
 		return store.StartSample{}, false, nil
 	}
 	bench := s.Kind == store.SampleBench
+	if bench && !fits(prov, s.Size) {
+		// A server that refuses the size now is full, a capacity sample like a slot it lacks
+		return p.refused(ctx, s, store.OutcomeCapacity)
+	}
 	if (!bench || !s.AllowPaid) && !StartFree(prov, s.Size) {
 		return store.StartSample{}, false, nil
 	}
@@ -180,14 +184,23 @@ func (p *Probe) refused(
 	return m, true, nil
 }
 
-// StartFree reports whether the next start of size costs nothing
+// StartFree reports whether the next start of size costs nothing and fits for a probe's Lifetime
 func StartFree(prov provider.Provider, size provider.Size) bool {
+	if !fits(prov, size) {
+		return false
+	}
 	c, ok := provider.As[provider.StartCoster](prov)
 	if !ok {
 		return true
 	}
 	fee, ok := c.StartCostMicros(size)
 	return ok && fee == 0
+}
+
+// fits reports whether prov takes a start of size that lives a probe's Lifetime now
+func fits(prov provider.Provider, size provider.Size) bool {
+	a, ok := provider.As[provider.Admitter](prov)
+	return !ok || a.Admits(size, Lifetime)
 }
 
 // release frees the probe's slot even when the probe's own context is gone

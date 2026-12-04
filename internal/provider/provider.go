@@ -248,6 +248,16 @@ type StartCoster interface {
 	StartCostMicros(size Size) (int64, bool)
 }
 
+// Admitter is a provider that knows whether a start of size fits now and may live for life
+type Admitter interface {
+	Admits(size Size, life time.Duration) bool
+}
+
+// MinPricer is a provider whose every start, window and extension costs at least a floor
+type MinPricer interface {
+	MinPriceMicros() int64
+}
+
 // NodePricer is a provider whose nodes each cost a price of their own under a cap per size, so
 // HourlyCostMicros is a live quote and a create rents no node above the order's cap
 type NodePricer interface {
