@@ -64,6 +64,7 @@ type rig struct {
 	agents  *fakeAgents
 	facts   *fakeFacts
 	disks   *fakeDisks
+	jails   *fakeJails
 }
 
 // prodConfig is host.toml, from the checkout or host-test's deploy-host, its folders the test's
@@ -123,10 +124,11 @@ func newRigWith(t *testing.T, cfg hostcfg.Config) *rig {
 	r.facts = &fakeFacts{r: r, release: window.Release{Latest: "v1.18.0", SeenAt: t0},
 		shipped: "v1.18.0", boot: "boot-1"}
 	r.disks = &fakeDisks{r: r, next: 100}
+	r.jails = &fakeJails{r: r, dir: t.TempDir()}
 	r.deps = CoreDeps{
 		Cfg: cfg, Records: store, Gate: admit.NewGate(cfg.Admission),
 		Disks: r.disks, Memory: &fakeMemory{r: r}, Cgroups: r.cgroups, Templates: r.tpls,
-		Host: r.host, Jails: &fakeJails{r: r, dir: t.TempDir()}, Waiters: r.waiters,
+		Host: r.host, Jails: r.jails, Waiters: r.waiters,
 		VMMs: r.vmms, Slots: r.slots, Agents: r.agents,
 		Detector:  abuse.New(cfg.Detector),
 		Heartbeat: records.NewHeartbeat(filepath.Join(dir, "heartbeat")),
@@ -444,6 +446,9 @@ func (f *fakeTemplates) Get(version, size string) (memory.Template, uint32, bool
 type fakeJails struct {
 	r   *rig
 	dir string
+	mu  sync.Mutex
+	// reopened are the pipes Reopen gave an adopting core
+	reopened []*os.File
 }
 
 func (j *fakeJails) Make(_ jail.Spec) error {
@@ -484,7 +489,17 @@ func (j *fakeJails) Logs(_ *os.File, _ int) ([2]*os.File, error) {
 	return out, nil
 }
 
-func (j *fakeJails) Reopen(d *os.File) ([2]*os.File, error) { return j.Logs(d, 1) }
+func (j *fakeJails) Reopen(d *os.File) ([2]*os.File, error) {
+	fifos, err := j.Logs(d, 1)
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, f := range fifos {
+		if f != nil {
+			j.reopened = append(j.reopened, f)
+		}
+	}
+	return fifos, err
+}
 
 func (j *fakeJails) Remove(_ jail.Spec, _ *os.File) error {
 	_ = j.r.step("remove jail")
@@ -617,9 +632,11 @@ func (f *fakeVMM) SetBalloon(ctx context.Context, mib int) error {
 }
 
 type fakeSlots struct {
-	r        *rig
-	mu       sync.Mutex
-	readErr  error
+	r       *rig
+	mu      sync.Mutex
+	readErr error
+	// stuck makes every netns teardown fail, as a netns a process still holds
+	stuck    bool
 	counters map[int]netslot.Counters
 	inbound  map[int]uint64
 	allowed  []netip.Addr
@@ -643,9 +660,22 @@ func (s *fakeSlots) Setup(sl netslot.Slot, _ netslot.Policy) error {
 }
 
 func (s *fakeSlots) Teardown(_ netslot.Slot) error {
+	s.mu.Lock()
+	stuck := s.stuck
+	s.mu.Unlock()
+	if stuck {
+		_ = s.r.step("netns stuck")
+		return errors.New("netns: device or resource busy")
+	}
 	_ = s.r.step("netns removed")
 	s.r.add("netns", -1)
 	return nil
+}
+
+func (s *fakeSlots) setStuck(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stuck = on
 }
 
 func (s *fakeSlots) Read(sl netslot.Slot) (netslot.Counters, error) {

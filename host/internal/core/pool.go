@@ -210,6 +210,7 @@ func (c *Core) dropSlot(sl *slot) {
 	err := c.teardownSlot(sl)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.noteLocked("teardown "+sl.name, err)
 	if err != nil {
 		c.leftovers = append(c.leftovers, sl)
 		return

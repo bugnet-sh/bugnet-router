@@ -493,3 +493,34 @@ func TestPooledCreateLive(t *testing.T) {
 		t.Errorf("%d slot numbers stay held", n)
 	}
 }
+
+func TestATickHealsARunningVMHeldPaused(t *testing.T) {
+	c, cfg := liveCore(t, true, "canary")
+	rec := liveCreate(t, c, cfg, "canary")
+	v := c.live(rec.ID)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// Firecracker answers a resume of a running VM, which a record that says paused rests on
+	if err := v.slot.vmm.Resume(ctx); err != nil {
+		t.Fatalf("a resume of a running VM: %v", err)
+	}
+	// the core holds it paused while it runs, as after a crash between the record and the pause
+	c.mu.Lock()
+	v.paused, v.rec.Paused, v.pausedAt = true, true, time.Now()
+	c.mu.Unlock()
+	start := time.Now()
+	c.tick(v)
+	if took := time.Since(start); took < cfg.Admission.IdleTickRun {
+		t.Errorf("the tick ended in %v, before its run, its resume failed", took)
+	}
+	t.Logf("the tick of a running VM held paused left it paused %v", c.paused(rec.ID))
+	if err := c.Wake(ctx, rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if c.paused(rec.ID) {
+		t.Fatal("the VM is held paused after a wake")
+	}
+	if _, err := run(ctx, c, rec, "cat", "/proc/uptime"); err != nil {
+		t.Errorf("the healed VM runs nothing: %v", err)
+	}
+}

@@ -69,6 +69,11 @@ func (c *Core) Problems() []string {
 func (c *Core) note(what string, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.noteLocked(what, err)
+}
+
+// noteLocked is note under c.mu
+func (c *Core) noteLocked(what string, err error) {
 	if err == nil {
 		delete(c.notes, what)
 		return
@@ -89,7 +94,7 @@ func (c *Core) dropNotesLocked(live map[string]bool) {
 			// a record left to recovery stays a line until recovery ended it
 			keep = live == nil || live[id]
 		case strings.HasPrefix(what, "tombstone "):
-			keep = c.tombs[id] != nil
+			keep = c.tombs[id] != nil || c.vms[id] != nil
 		default:
 			keep = c.vms[id] != nil
 		}

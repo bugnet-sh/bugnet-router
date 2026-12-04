@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/cgroup"
@@ -64,7 +65,9 @@ func (c *Core) end(v *vm, reason string, evidence json.RawMessage, at time.Time)
 	}
 	torn := true
 	if sl != nil {
-		if err := c.teardownSlot(sl); err != nil {
+		err := c.teardownSlot(sl)
+		c.note("teardown "+sl.name, err)
+		if err != nil {
 			errs, torn = append(errs, err), false
 		}
 	}
@@ -73,31 +76,42 @@ func (c *Core) end(v *vm, reason string, evidence json.RawMessage, at time.Time)
 			errs = append(errs, err)
 			c.mu.Lock()
 			c.pendingDisks = append(c.pendingDisks, v.thin)
+			c.noteLocked(fmt.Sprintf("volume %d", v.thin), err)
 			c.mu.Unlock()
 		}
 	}
 	c.mu.Lock()
-	if sl != nil {
+	// only a slot torn down is freed, until then whois names the VM for its traffic
+	if sl != nil && torn {
 		v.rec.SlotFreedAt = c.now().UTC()
-		if torn {
-			delete(c.held, sl.n)
-		} else {
-			// the number stays held until a sweep finishes the teardown
-			c.leftovers = append(c.leftovers, sl)
-		}
 	}
+	v.torn = torn
+	// the VM reads as its tombstone until the disk holds its end, its slot number held as long
 	delete(c.vms, v.id)
 	delete(c.inflight, v.id)
+	c.tombs[v.id] = v
 	c.mu.Unlock()
 	v.readyOnce.Do(func() { close(v.ready) })
-	if err := c.save(v); err != nil {
+	if err := c.settle(v); err != nil {
 		errs = append(errs, err)
-		// the sweep writes it until the disk takes it, meanwhile reads answer it
-		c.mu.Lock()
-		c.tombs[v.id] = v
-		c.mu.Unlock()
 	}
 	return errors.Join(errs...)
+}
+
+// settle writes an ended VM's tombstone, then frees its slot number once torn down and on disk
+func (c *Core) settle(v *vm) error {
+	err := c.save(v)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil || !v.torn || c.tombs[v.id] != v {
+		return err
+	}
+	// the number is free only once the disk says the slot was freed, so recovery never takes it
+	if v.slot != nil {
+		delete(c.held, v.slot.n)
+	}
+	delete(c.tombs, v.id)
+	return nil
 }
 
 // watch ends the VM once its Firecracker's pidfd reads, by what its waiter wrote (spec 3.11)

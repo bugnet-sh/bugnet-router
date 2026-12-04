@@ -52,6 +52,20 @@ func (c *Core) ServeLogs(ctx context.Context, path string, drainUID int) error {
 			_ = conn.Close()
 			continue
 		}
+		// a drain that stalled is taken back only stallWait on, so a stall costs creates rarely
+		c.logMu.Lock()
+		wait := time.Until(c.stalledAt.Add(c.stallWait))
+		c.logMu.Unlock()
+		if wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+				_ = conn.Close()
+				return nil
+			}
+		}
 		c.logMu.Lock()
 		if c.drain != nil {
 			_ = c.drain.Close()
@@ -98,6 +112,9 @@ func (c *Core) passLogs(id string, sl *slot) {
 	}
 	if err != nil {
 		// a new drain gets every live VM's pipes again when it connects
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			c.stalledAt = time.Now()
+		}
 		_ = c.drain.Close()
 		c.drain = nil
 	}

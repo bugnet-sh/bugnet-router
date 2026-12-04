@@ -139,16 +139,21 @@ type vm struct {
 	inbound  uint64
 	lastPing time.Time
 	// heard is when the core last knew the agent well, a ping or a resume, silence counts from it
-	heard     time.Time
-	cpu       time.Duration
-	cpuAt     time.Time
-	counters  netslot.Counters
-	countAt   time.Time
-	ending    bool
-	measured  bool
+	heard    time.Time
+	cpu      time.Duration
+	cpuAt    time.Time
+	counters netslot.Counters
+	countAt  time.Time
+	ending   bool
+	measured bool
+	// escapedBy is the end reason an escape asked for while the VM was in its create
 	escapedBy string
 	// flips counts the pauses and resumes the core made, a ping across one proves no silence
 	flips uint64
+	// unsaved is true while the disk lacks the record as the core holds it, a sweep writes it
+	unsaved bool
+	// torn is true once an ended VM's slot is torn down, its number freed when the disk says so
+	torn bool
 }
 
 // Core implements Lifecycle, it keeps the VMs, their slots, admission and the sweeps
@@ -200,6 +205,10 @@ type Core struct {
 	drain *net.UnixConn
 	// passWait bounds one pass to the drain, a drain that stops reading is dropped
 	passWait time.Duration
+	// stalledAt is when the core last dropped a drain at its deadline
+	stalledAt time.Time
+	// stallWait is how long after a stall the core takes no new drain, so stalls stay rare
+	stallWait time.Duration
 
 	bg      sync.WaitGroup
 	closing chan struct{}
@@ -222,7 +231,7 @@ func NewCore(d CoreDeps) *Core {
 		d.Gate = admit.NewGate(d.Cfg.Admission)
 	}
 	c := &Core{d: d, cfg: d.Cfg, statusWait: 5 * time.Second, readyWait: 10 * time.Second,
-		passWait: time.Second, testSleep: testSleep,
+		passWait: time.Second, stallWait: 10 * time.Second, testSleep: testSleep,
 		notes: map[string]string{},
 		vms:   map[string]*vm{}, inflight: map[string]int64{}, held: map[int]bool{},
 		pool: map[string][]*slot{}, building: map[string]int{}, cordons: map[string]string{},
@@ -319,6 +328,11 @@ func (c *Core) Adopt(r records.Record) error {
 		c.mu.Unlock()
 		cancel()
 		_ = dir.Close()
+		for _, f := range sl.fifos {
+			if f != nil {
+				_ = f.Close()
+			}
+		}
 		return fmt.Errorf("VM %s or slot %d is held already", r.ID, r.Slot)
 	}
 	c.vms[r.ID], c.held[r.Slot] = v, true
@@ -386,25 +400,34 @@ func (c *Core) live(id string) *vm {
 	return c.vms[id]
 }
 
-// stored reads a record, an ending VM or a tombstone the disk has not taken answering as ended
+// heldLocked answers the record of a VM the core holds or an ended one the disk has not settled
+func (c *Core) heldLocked(id string) (records.Record, bool) {
+	v := c.tombs[id]
+	if v == nil {
+		v = c.vms[id]
+	}
+	if v == nil {
+		return records.Record{}, false
+	}
+	rec := v.rec
+	if !v.ending && rec.State != records.StateGone {
+		rec.LastPing, rec.Paused = v.lastPing, v.paused
+	}
+	return rec, true
+}
+
+// stored reads a record, the core's own copy first, since the disk may lag a write it refused
 func (c *Core) stored(id string) (records.Record, bool, error) {
 	c.mu.Lock()
-	v := c.tombs[id]
-	if live := c.vms[id]; v == nil && live != nil && live.ending {
-		v = live
-	}
-	var rec records.Record
-	if v != nil {
-		rec = v.rec
-	}
+	rec, ok := c.heldLocked(id)
 	c.mu.Unlock()
-	if v != nil {
+	if ok {
 		return rec, true, nil
 	}
 	return c.d.Records.Get(id)
 }
 
-// allRecords reads every record, each tombstone the disk has not taken over its older record
+// allRecords reads every record, the core's own copy over the disk's for each VM it holds
 func (c *Core) allRecords() ([]records.Record, error) {
 	all, err := c.d.Records.All()
 	if err != nil {
@@ -413,29 +436,19 @@ func (c *Core) allRecords() ([]records.Record, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i, r := range all {
-		if v := c.tombs[r.ID]; v != nil {
-			all[i] = v.rec
+		if rec, ok := c.heldLocked(r.ID); ok {
+			all[i] = rec
 		}
 	}
 	return all, nil
 }
 
-// Get reads a VM's record, with the last ping and pause of one the core holds
+// Get reads a VM's record, as the core holds it, with the last ping and pause of a live one
 func (c *Core) Get(_ Caller, id string) (records.Record, error) {
 	rec, ok, err := c.stored(id)
 	if err != nil {
 		return records.Record{}, err
 	}
-	c.mu.Lock()
-	if v := c.vms[id]; v != nil && !v.ending {
-		if !ok {
-			rec, ok = v.rec, true
-		}
-		if rec.State != records.StateGone {
-			rec.LastPing, rec.Paused = v.lastPing, v.paused
-		}
-	}
-	c.mu.Unlock()
 	if !ok {
 		return records.Record{}, notFound()
 	}
@@ -537,7 +550,17 @@ func (c *Core) save(v *vm) error {
 	c.mu.Lock()
 	rec := v.rec
 	c.mu.Unlock()
-	return c.d.Records.Put(rec)
+	err := c.d.Records.Put(rec)
+	what := "record "
+	if rec.State == records.StateGone {
+		what = "tombstone "
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// a write the disk refused stays owed, the sweep writes the record until the disk takes it
+	v.unsaved = err != nil
+	c.noteLocked(what+v.id, err)
+	return err
 }
 
 // Touch counts a call or a relay request as the VM's activity, which holds off its pause
@@ -636,22 +659,30 @@ func (c *Core) OpenGate(ctx context.Context, _ Caller, id string, port int) (str
 
 // Route answers the relay's route to a VM with a token, waking it first as any request does
 func (c *Core) Route(id string) (routes.Route, bool) {
+	routable := func(v *vm) bool {
+		return v != nil && c.vms[id] == v && !v.ending && v.rec.State != records.StateCreating &&
+			v.rec.RouteTokenHash != "" && v.slot != nil
+	}
 	c.mu.Lock()
 	v := c.vms[id]
-	if v == nil || v.ending || v.rec.State == records.StateCreating ||
-		v.rec.RouteTokenHash == "" || v.slot == nil {
-		c.mu.Unlock()
+	ok := routable(v)
+	c.mu.Unlock()
+	if !ok {
 		return routes.Route{}, false
 	}
-	r := routes.Route{ID: id, Slot: v.slot.n, Addr: v.slot.net.G, Port: v.rec.GatePort,
-		TokenHash: v.rec.RouteTokenHash}
-	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), wakeWait)
 	defer cancel()
 	if err := c.Wake(ctx, id); err != nil {
 		return routes.Route{}, false
 	}
-	return r, true
+	// the route is read after the wake, so a VM that ended while the wake waited answers none
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !routable(v) {
+		return routes.Route{}, false
+	}
+	return routes.Route{ID: id, Slot: v.slot.n, Addr: v.slot.net.G, Port: v.rec.GatePort,
+		TokenHash: v.rec.RouteTokenHash}, true
 }
 
 // Cordon refuses new creates for the operator's reason until Uncordon
@@ -664,7 +695,7 @@ func (c *Core) Cordon(reason string) {
 	c.cordons[cordonOperator] = reason
 }
 
-// Uncordon clears the cordons an operator judges, a failed disk's while it still reads failed
+// Uncordon clears the operator's and the escape cordons, and a failed disk's once it reads healthy
 func (c *Core) Uncordon() {
 	failed, _, _, _ := c.diskState()
 	c.mu.Lock()
@@ -727,8 +758,16 @@ func (c *Core) EscapeSuspected(id string, cause error) {
 	c.cordons[cordonEscape] = "escape suspected"
 	c.escapes = append(c.escapes, fmt.Sprintf("escape suspected: VM %s: %v", id, cause))
 	v := c.vms[id]
+	creating := v != nil && !v.ending && v.rec.State == records.StateCreating
+	if creating {
+		// a VM in its create is ended by the create itself, which owns what it made so far
+		v.escapedBy = records.EndVMMCrash
+	}
 	c.mu.Unlock()
-	if v != nil {
+	switch {
+	case creating:
+		v.cancel()
+	case v != nil:
 		_ = c.end(v, records.EndVMMCrash, nil, time.Time{})
 	}
 }

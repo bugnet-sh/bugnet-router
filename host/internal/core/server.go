@@ -477,19 +477,25 @@ func (s *Server) Host(ctx context.Context, req *connect.Request[hostv1.HostReque
 	return connect.NewResponse(out), nil
 }
 
-// live counts the caller's own VMs that are not gone
+// live counts the caller's own VMs that are not gone, as the core holds them
 func (s *Server) live(c Caller) (uint32, error) {
-	all, err := s.d.Records.All()
-	if err != nil {
-		return 0, err
-	}
 	var n uint32
-	for _, r := range all {
-		if owns(c, r) && r.State != records.StateGone {
-			n++
+	page := ""
+	for {
+		rs, next, err := s.d.VMs.List(c, nil, page, maxPage)
+		if err != nil {
+			return 0, err
 		}
+		for _, r := range rs {
+			if owns(c, r) && r.State != records.StateGone {
+				n++
+			}
+		}
+		if next == "" {
+			return n, nil
+		}
+		page = next
 	}
-	return n, nil
 }
 
 // PutGateCertificate replaces the relay's certificate and key, never logging either

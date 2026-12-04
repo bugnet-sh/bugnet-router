@@ -44,7 +44,13 @@ func (c *Core) Create(ctx context.Context, cl Caller,
 	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), createWait)
 	defer cancel()
 	if err := c.build(bctx, v, a); err != nil {
-		_ = c.end(v, records.EndCreateFailed, nil, time.Time{})
+		c.mu.Lock()
+		reason := records.EndCreateFailed
+		if v.escapedBy != "" {
+			reason = v.escapedBy
+		}
+		c.mu.Unlock()
+		_ = c.end(v, reason, nil, time.Time{})
 		return records.Record{}, Refuse(hostv1.RefusalCode_REFUSAL_CODE_CREATE_FAILED,
 			"the create of %s failed: %v", id, err)
 	}
@@ -238,6 +244,11 @@ func (c *Core) build(ctx context.Context, v *vm, a admitted) error {
 	}
 	now = c.now()
 	c.mu.Lock()
+	if v.ending || v.escapedBy != "" {
+		// an escape during the create ends the VM through the create's own end
+		c.mu.Unlock()
+		return fmt.Errorf("VM %s was ended during its create", v.id)
+	}
 	life := v.rec.ExpiresAt.Sub(v.rec.CreatedAt)
 	expires := now.Add(life)
 	// the life counts from now, unless that passes the drain_by its admission held to

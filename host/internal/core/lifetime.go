@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -55,6 +56,7 @@ func (c *Core) Sweep() {
 	c.watchNetwork(now)
 	c.idle(now)
 	c.ping(now)
+	c.retrySaves()
 	c.prune(now)
 	c.retryLeftovers()
 	c.retryTombs()
@@ -160,23 +162,49 @@ func (c *Core) prune(now time.Time) {
 	}
 }
 
-// retryTombs writes each tombstone the disk did not take at the VM's end
+// retrySaves writes each live VM's record the disk refused, so no lost write stands
+func (c *Core) retrySaves() {
+	c.mu.Lock()
+	var vs []*vm
+	for _, v := range c.vms {
+		// a create's record is the create's to write, a refused one gives the admission back
+		if v.unsaved && !v.ending && v.rec.State != records.StateCreating {
+			vs = append(vs, v)
+		}
+	}
+	c.mu.Unlock()
+	for _, v := range vs {
+		_ = c.save(v)
+	}
+}
+
+// retryTombs finishes each ended VM's teardown and tombstone, freeing its number once both are done
 func (c *Core) retryTombs() {
 	c.mu.Lock()
 	vs := slices.Collect(maps.Values(c.tombs))
 	c.mu.Unlock()
 	for _, v := range vs {
-		err := c.save(v)
-		c.note("tombstone "+v.id, err)
-		if err == nil {
+		c.mu.Lock()
+		sl, torn, unsaved := v.slot, v.torn, v.unsaved
+		c.mu.Unlock()
+		if sl != nil && !torn {
+			err := c.teardownSlot(sl)
+			c.note("teardown "+sl.name, err)
+			if err != nil {
+				if unsaved {
+					_ = c.save(v)
+				}
+				continue
+			}
 			c.mu.Lock()
-			delete(c.tombs, v.id)
+			v.torn, v.rec.SlotFreedAt = true, c.now().UTC()
 			c.mu.Unlock()
 		}
+		_ = c.settle(v)
 	}
 }
 
-// retryLeftovers finishes the teardowns and disk deletes an end could not
+// retryLeftovers finishes the pooled slots' teardowns and the disk deletes an end could not
 func (c *Core) retryLeftovers() {
 	c.mu.Lock()
 	slots, disks := c.leftovers, c.pendingDisks
@@ -186,10 +214,12 @@ func (c *Core) retryLeftovers() {
 		c.dropSlot(sl)
 	}
 	for _, id := range disks {
-		if err := c.d.Disks.Delete(id); err != nil {
-			c.mu.Lock()
+		err := c.d.Disks.Delete(id)
+		c.mu.Lock()
+		c.noteLocked(fmt.Sprintf("volume %d", id), err)
+		if err != nil {
 			c.pendingDisks = append(c.pendingDisks, id)
-			c.mu.Unlock()
 		}
+		c.mu.Unlock()
 	}
 }

@@ -86,18 +86,50 @@ func (c *Core) pause(v *vm, since time.Time) {
 		_ = vm.SetBalloon(ctx, 0)
 		return
 	}
+	// the record says paused first, so a crash between leaves a running VM a tick resumes (3.2)
+	c.mu.Lock()
+	if v.ending {
+		c.mu.Unlock()
+		return
+	}
+	v.rec.Paused = true
+	c.mu.Unlock()
+	if err := c.save(v); err != nil {
+		c.unpause(ctx, v, vm, false)
+		return
+	}
 	// the baseline comes before the pause, so a packet in between wakes the VM, never waits
 	in := c.inboundOf(v)
 	if err := vm.Pause(ctx); err != nil {
-		_ = vm.SetBalloon(ctx, 0)
+		c.unpause(ctx, v, vm, true)
 		return
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v.ending {
+		return
+	}
 	v.paused, v.pausedAt, v.inbound = true, c.now(), in
-	v.rec.Paused = true
 	v.flips++
+}
+
+// unpause takes back a pause that did not happen, so the VM runs as its record says
+func (c *Core) unpause(ctx context.Context, v *vm, api VMM, tried bool) {
+	if tried {
+		// a pause call that failed may still have taken, a resume makes sure the VM runs
+		_ = api.Resume(ctx)
+	}
+	_ = api.SetBalloon(ctx, 0)
+	c.mu.Lock()
+	if v.ending {
+		c.mu.Unlock()
+		return
+	}
+	v.rec.Paused = false
 	c.mu.Unlock()
-	_ = c.save(v)
+	if tried {
+		_ = c.save(v)
+	}
 }
 
 // inboundOf reads the slot's inbound packet counter, the baseline a packet wakes the VM over
@@ -191,6 +223,10 @@ func (c *Core) tick(v *vm) {
 	// a real wake deflates and counts as activity
 	_ = vm.SetBalloon(ctx, 0)
 	c.mu.Lock()
+	if v.ending {
+		c.mu.Unlock()
+		return
+	}
 	v.paused, v.rec.Paused, v.active, v.heard = false, false, c.now(), c.now()
 	c.mu.Unlock()
 	_ = c.save(v)
