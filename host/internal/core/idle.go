@@ -6,8 +6,7 @@ import (
 	"time"
 )
 
-// balloonShare is how much of an idle guest's memory its balloon asks back before the pause
-// Task 3a inflated 1,536 of 2,048 MiB in 1 to 3 s, deflate_on_oom keeps a guest that needs it
+// balloonShare of an idle guest's memory goes to its balloon before the pause (Task 3a)
 const balloonShare = 3.0 / 4
 
 // share is CPU time over a span as a part of one vCPU
@@ -19,7 +18,6 @@ func share(cpu, span time.Duration) float64 {
 }
 
 // idle pauses each VM with no call, request or packet for idle_after and guest CPU under 2%
-// Guest CPU at or over 2% counts as activity, so a busy VM pauses only once it went quiet
 func (c *Core) idle(now time.Time) {
 	var wg sync.WaitGroup
 	for _, v := range c.running() {
@@ -30,6 +28,7 @@ func (c *Core) idle(now time.Time) {
 			continue
 		}
 		known := !v.cpuAt.IsZero()
+		// guest CPU at or over 2% counts as activity, so a busy VM pauses once it went quiet
 		busy := known && share(cpu-v.cpu, now.Sub(v.cpuAt)) >= idleShare
 		v.cpu, v.cpuAt = cpu, now
 		if busy {
@@ -61,7 +60,6 @@ func (c *Core) wait(v *vm, d time.Duration) {
 }
 
 // pause fills the balloon while the VM still runs, waits balloon_wait, then pauses it (3.10)
-// A wake while the balloon fills deflates it again and leaves the VM running
 func (c *Core) pause(v *vm, since time.Time) {
 	v.ops.Lock()
 	defer v.ops.Unlock()
@@ -78,28 +76,28 @@ func (c *Core) pause(v *vm, since time.Time) {
 	}
 	vm := v.slot.vmm
 	ctx := v.ctx
-	if err := vm.SetBalloon(ctx, int(float64(v.size.MemoryMiB)*balloonShare)); err != nil {
-		c.note("balloon", err)
-	}
+	c.note("balloon "+v.id, vm.SetBalloon(ctx, int(float64(v.size.MemoryMiB)*balloonShare)))
 	c.wait(v, c.cfg.Admission.BalloonWait)
 	c.mu.Lock()
 	woken := v.ending || v.active.After(since)
 	c.mu.Unlock()
+	// a wake while the balloon filled deflates it again and leaves the VM running
 	if woken {
 		_ = vm.SetBalloon(ctx, 0)
 		return
 	}
+	// the baseline comes before the pause, so a packet in between wakes the VM, never waits
+	in := c.inboundOf(v)
 	if err := vm.Pause(ctx); err != nil {
 		_ = vm.SetBalloon(ctx, 0)
 		return
 	}
-	in := c.inboundOf(v)
 	c.mu.Lock()
 	v.paused, v.pausedAt, v.inbound = true, c.now(), in
 	v.rec.Paused = true
-	rec := v.rec
+	v.flips++
 	c.mu.Unlock()
-	_ = c.d.Records.Put(rec)
+	_ = c.save(v)
 }
 
 // inboundOf reads the slot's inbound packet counter, the baseline a packet wakes the VM over
@@ -137,7 +135,7 @@ func (c *Core) Second() {
 			wg.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), wakeWait)
 				defer cancel()
-				_ = c.Wake(ctx, v.rec.ID)
+				_ = c.Wake(ctx, v.id)
 			})
 		case tick:
 			wg.Go(func() { c.tick(v) })
@@ -146,8 +144,7 @@ func (c *Core) Second() {
 	wg.Wait()
 }
 
-// tick runs a paused VM for idle_tick_run without deflating, so its timers fire (spec 3.10)
-// Guest CPU at or over 2% in that time is a real wake, else the VM pauses again
+// tick runs a paused VM idle_tick_run without deflating, guest CPU at 2% a real wake (3.10)
 func (c *Core) tick(v *vm) {
 	v.ops.Lock()
 	defer v.ops.Unlock()
@@ -171,7 +168,9 @@ func (c *Core) tick(v *vm) {
 	}
 	start := c.now()
 	c.mu.Lock()
-	v.paused = false
+	// silence counts from the tick's resume, the guest could not answer while paused
+	v.paused, v.heard = false, start
+	v.flips++
 	c.mu.Unlock()
 	c.wait(v, c.cfg.Admission.IdleTickRun)
 	after, err := c.d.Cgroups.CPU(v.slot.scope)
@@ -179,9 +178,12 @@ func (c *Core) tick(v *vm) {
 	woken := v.ending || v.active.After(start)
 	c.mu.Unlock()
 	if err == nil && !woken && share(after-before, c.cfg.Admission.IdleTickRun) < idleShare {
+		// the tick's own replies are no wake, so the baseline is taken again before the pause
+		in := c.inboundOf(v)
 		if vm.Pause(ctx) == nil {
 			c.mu.Lock()
-			v.paused, v.pausedAt = true, c.now()
+			v.paused, v.pausedAt, v.inbound = true, c.now(), in
+			v.flips++
 			c.mu.Unlock()
 			return
 		}
@@ -190,7 +192,6 @@ func (c *Core) tick(v *vm) {
 	_ = vm.SetBalloon(ctx, 0)
 	c.mu.Lock()
 	v.paused, v.rec.Paused, v.active, v.heard = false, false, c.now(), c.now()
-	rec := v.rec
 	c.mu.Unlock()
-	_ = c.d.Records.Put(rec)
+	_ = c.save(v)
 }

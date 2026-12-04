@@ -16,6 +16,10 @@ func TestDigKeepsDataAndPunchesZeros(t *testing.T) {
 		t.Fatal(err)
 	}
 	held, err := dig(p)
+	if err != nil && os.Getenv("BUGNET_HOST_LIVE") == "1" {
+		// the server's template folder is ext4, which punches holes (R5)
+		t.Fatalf("dig on the server: %v", err)
+	}
 	if err != nil {
 		t.Skipf("the filesystem punches no holes: %v", err)
 	}

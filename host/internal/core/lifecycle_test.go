@@ -6,7 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -23,6 +25,7 @@ import (
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/cgroup"
 	"github.com/bugnet-sh/bugnet-router/host/internal/disk"
+	"github.com/bugnet-sh/bugnet-router/host/internal/envelope"
 	"github.com/bugnet-sh/bugnet-router/host/internal/netslot"
 	"github.com/bugnet-sh/bugnet-router/host/internal/records"
 	"github.com/bugnet-sh/bugnet-router/host/internal/waiter"
@@ -876,6 +879,18 @@ func TestProblemLines(t *testing.T) {
 			if lines := r.core.Problems(); !hasLine(lines, c.want) {
 				t.Errorf("no line %q in %v", c.want, lines)
 			}
+			// each condition is one line, the host table's within the cordon's
+			if name == "host table" {
+				n := 0
+				for _, l := range r.core.Problems() {
+					if strings.Contains(l, "host table") {
+						n++
+					}
+				}
+				if n != 1 {
+					t.Errorf("the host table shows on %d lines: %v", n, r.core.Problems())
+				}
+			}
 		})
 	}
 }
@@ -934,7 +949,10 @@ func TestLogsSocketPassesPipes(t *testing.T) {
 	if err := os.MkdirAll(logs, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []string{rec.ID, rec.ID + ".metrics"} {
+	// a drain that died mid-rotation leaves its temp files beside the logs
+	other := records.VMID(SelfClient, "main", "other")
+	for _, n := range []string{rec.ID, rec.ID + ".metrics", rec.ID + ".new",
+		rec.ID + ".metrics.new", other} {
 		if err := os.WriteFile(filepath.Join(logs, n), []byte("x"), 0o640); err != nil {
 			t.Fatal(err)
 		}
@@ -947,6 +965,9 @@ func TestLogsSocketPassesPipes(t *testing.T) {
 	r.core.Sweep()
 	if left, _ := filepath.Glob(filepath.Join(logs, rec.ID+"*")); len(left) != 0 {
 		t.Errorf("the pruned VM's logs stay: %v", left)
+	}
+	if _, err := os.Stat(filepath.Join(logs, other)); err != nil {
+		t.Errorf("the prune took another VM's log: %v", err)
 	}
 }
 
@@ -961,11 +982,7 @@ func TestNewCoreAdoptsLiveVMs(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.core.Close()
-	r.waiters.mu.Lock()
-	r.waiters.next = rec.PID - 1
-	r.waiters.mu.Unlock()
-	b := NewCore(r.deps)
-	t.Cleanup(b.Close)
+	b := r.newCore()
 	if got, err := b.Get(r.prod(), rec.ID); err != nil || got.State != records.StateRunning {
 		t.Fatalf("the new core reads %+v, %v", got, err)
 	}
@@ -1038,4 +1055,798 @@ func readPass(t *testing.T, c *net.UnixConn) (string, int) {
 func netslotG(n int) netip.Addr {
 	_, g := netslot.Addr(n)
 	return g
+}
+
+// gatedAgents holds pings at a gate, as a ping waiting on the semaphore and its helper's start
+type gatedAgents struct {
+	inner   AgentCaller
+	mu      sync.Mutex
+	gate    chan struct{}
+	reached chan struct{}
+	fail    bool
+}
+
+func (g *gatedAgents) Call(ctx context.Context, rec records.Record, req agentwire.Request,
+	in io.Reader, out func(envelope.Envelope) error) (envelope.End, error) {
+	g.mu.Lock()
+	gate, reached, fail := g.gate, g.reached, g.fail
+	g.mu.Unlock()
+	if req.Call == agentwire.CallPing && gate != nil {
+		close(reached)
+		<-gate
+	}
+	if req.Call == agentwire.CallPing && fail {
+		return envelope.End{}, errors.New("no answer from a paused guest")
+	}
+	return g.inner.Call(ctx, rec, req, in, out)
+}
+
+// hold makes the next ping wait at a new gate and then fail
+func (g *gatedAgents) hold() (gate, reached chan struct{}) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.gate, g.reached, g.fail = make(chan struct{}), make(chan struct{}), true
+	return g.gate, g.reached
+}
+
+func (g *gatedAgents) set(fail bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.gate, g.reached, g.fail = nil, nil, fail
+}
+
+func TestPingAcrossAnIdleTickIsNoEvidence(t *testing.T) {
+	setup := func(t *testing.T) (*rig, *gatedAgents, records.Record) {
+		r := newRig(t)
+		g := &gatedAgents{inner: r.agents}
+		r.deps.Agents = g
+		r.core.Close()
+		r.core = r.newCore()
+		rec := pausedVM(t, r)
+		// paused ten minutes, its last good answer long before
+		for range 20 {
+			r.advance(30 * time.Second)
+			r.core.Second()
+		}
+		if !r.core.paused(rec.ID) {
+			t.Fatal("the VM did not stay paused through its quiet ticks")
+		}
+		r.advance(30 * time.Second)
+		return r, g, rec
+	}
+	stillRunning := func(t *testing.T, r *rig, id string) {
+		t.Helper()
+		if got := r.record(id); got.State != records.StateRunning {
+			t.Errorf("a healthy idle VM reads %s", got.State)
+		}
+		// no later sweep pings a paused VM, so a wrong state would stand
+		for range 20 {
+			r.advance(10 * time.Second)
+			r.core.Sweep()
+		}
+		if got := r.record(id); got.State != records.StateRunning {
+			t.Errorf("a healthy idle VM reads %s 200 s on", got.State)
+		}
+	}
+	t.Run("ping answered after the tick paused again", func(t *testing.T) {
+		r, g, rec := setup(t)
+		pinged := make(chan struct{})
+		r.mu.Lock()
+		r.onSleep = func() {
+			// the sweep lists the VM while the tick runs it, its call lands after the pause
+			_, reached := g.hold()
+			go func() { r.core.ping(r.clock()); close(pinged) }()
+			<-reached
+		}
+		r.mu.Unlock()
+		r.core.Second()
+		r.mu.Lock()
+		r.onSleep = nil
+		r.mu.Unlock()
+		if !r.core.paused(rec.ID) {
+			t.Fatal("the quiet tick did not pause again")
+		}
+		g.mu.Lock()
+		close(g.gate)
+		g.mu.Unlock()
+		<-pinged
+		g.set(false)
+		stillRunning(t, r, rec.ID)
+	})
+	t.Run("ping failed inside the tick", func(t *testing.T) {
+		r, g, rec := setup(t)
+		g.set(true)
+		r.mu.Lock()
+		r.onSleep = func() { r.core.ping(r.clock()) }
+		r.mu.Unlock()
+		r.core.Second()
+		r.mu.Lock()
+		r.onSleep = nil
+		r.mu.Unlock()
+		g.set(false)
+		stillRunning(t, r, rec.ID)
+	})
+	t.Run("a running VM silent 30 s still turns degraded", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+		r.agents.mu.Lock()
+		r.agents.silent = true
+		r.agents.mu.Unlock()
+		r.advance(20 * time.Second)
+		r.core.Sweep()
+		if got := r.record(rec.ID); got.State != records.StateRunning {
+			t.Fatalf("20 s of silence reads %s", got.State)
+		}
+		r.advance(11 * time.Second)
+		r.core.Sweep()
+		if got := r.record(rec.ID); got.State != records.StateDegraded {
+			t.Errorf("31 s of silence reads %s, want degraded", got.State)
+		}
+	})
+}
+
+// serveLogs runs the core's logs socket for the test and answers its path
+func serveLogs(t *testing.T, r *rig) string {
+	t.Helper()
+	// a short folder, a socket path holds about 100 bytes
+	dir, err := os.MkdirTemp("", "logs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "l.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- r.core.ServeLogs(ctx, sock, os.Getuid()) }()
+	t.Cleanup(func() {
+		cancel()
+		<-served
+		_ = os.RemoveAll(dir)
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(sock); err == nil {
+			return sock
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the logs socket never listened")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// dialDrain connects to the logs socket and waits until the core took the connection
+func dialDrain(t *testing.T, r *rig, sock string) *net.UnixConn {
+	t.Helper()
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.core.logMu.Lock()
+		took := r.core.drain != nil
+		r.core.logMu.Unlock()
+		if took {
+			return conn.(*net.UnixConn)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the core never took the drain")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestStalledDrainNeverHoldsACreate(t *testing.T) {
+	r := newRig(t)
+	r.core.passWait = 200 * time.Millisecond
+	sock := serveLogs(t, r)
+	keep := r.create(r.prod(), "keep", "canary", time.Hour)
+	// a drain that connects and never reads, as one stuck on its disk or taken by a guest
+	stuck := dialDrain(t, r, sock)
+	for range 2 {
+		_, _ = readPass(t, stuck)
+	}
+	// a small buffer fills in a few passes, the default one in some hundred
+	r.core.logMu.Lock()
+	_ = r.core.drain.SetWriteBuffer(8 << 10)
+	r.core.logMu.Unlock()
+	dropped, waited := false, false
+	for i := 0; i < 5000 && !dropped; i++ {
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			rec, err := r.core.Create(context.Background(), r.prod(),
+				req(fmt.Sprintf("k%d", i), "canary", time.Hour))
+			if err == nil {
+				err = r.core.Destroy(context.Background(), r.prod(), rec.ID,
+					records.EndDestroyed)
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("create %d: %v", i, err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("create %d hangs on a drain that stopped reading", i)
+		}
+		took := time.Since(start)
+		if took > r.core.passWait+time.Second {
+			t.Errorf("create %d took %v with the drain stalled", i, took)
+		}
+		waited = waited || took >= r.core.passWait
+		r.core.logMu.Lock()
+		dropped = r.core.drain == nil
+		r.core.logMu.Unlock()
+	}
+	if !dropped || !waited {
+		t.Fatalf("dropped %v after a pass that waited %v, want the drain dropped at its deadline",
+			dropped, waited)
+	}
+	// a drain that connects again gets every live VM's pipes
+	fresh := dialDrain(t, r, sock)
+	for range 2 {
+		if id, _ := readPass(t, fresh); id != keep.ID {
+			t.Errorf("the new drain got %s, want %s", id, keep.ID)
+		}
+	}
+}
+
+func TestDrainReconnectRacesEnds(t *testing.T) {
+	r := newRig(t)
+	sock := serveLogs(t, r)
+	var recs []records.Record
+	for i := range 40 {
+		recs = append(recs, r.create(r.prod(), fmt.Sprintf("k%d", i), "canary", time.Hour))
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 20 {
+			c, err := net.Dial("unix", sock)
+			if err != nil {
+				continue
+			}
+			go func() { _, _ = io.Copy(io.Discard, c) }()
+			time.Sleep(time.Millisecond)
+			_ = c.Close()
+		}
+	})
+	for _, rec := range recs {
+		wg.Go(func() {
+			if err := r.core.Destroy(context.Background(), r.prod(), rec.ID,
+				records.EndDestroyed); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if left := r.left(); len(left) != 0 {
+		t.Errorf("the ends left %v", left)
+	}
+}
+
+// waitPool waits until no slot build runs and answers the pooled slots by size
+func waitPool(t *testing.T, c *Core) map[string][]*slot {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		c.mu.Lock()
+		building := 0
+		for _, n := range c.building {
+			building += n
+		}
+		pool := map[string][]*slot{}
+		for k, ss := range c.pool {
+			pool[k] = slices.Clone(ss)
+		}
+		c.mu.Unlock()
+		if building == 0 {
+			return pool
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the pool's builds never ended")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// emptyPool tears down every pooled slot, as a test leaves the host
+func (c *Core) emptyPool() {
+	c.mu.Lock()
+	var all []*slot
+	for k, ss := range c.pool {
+		all = append(all, ss...)
+		delete(c.pool, k)
+	}
+	c.mu.Unlock()
+	for _, sl := range all {
+		c.dropSlot(sl)
+	}
+}
+
+func TestPooledCreate(t *testing.T) {
+	r := newRig(t)
+	sizes := len(r.cfg.Sizes)
+	if r.cfg.Pool.SlotsPerSize != 1 {
+		t.Fatalf("host.toml pools %d slots a size, the test reads 1", r.cfg.Pool.SlotsPerSize)
+	}
+	r.core.FillPool()
+	pool := waitPool(t, r.core)
+	if n := r.core.slotsHeld(); n != sizes || r.left()["netns"] != sizes {
+		t.Fatalf("a filled pool holds %d slots and %v, want one of each of %d sizes", n,
+			r.left(), sizes)
+	}
+	// a create takes the size's pooled slot and builds none on its path
+	pooled := pool["2x2"][0]
+	r.clearLog()
+	rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+	steps := r.steps()
+	for _, s := range []string{"netns", "jail", "waiter", "open jail", "log pipes",
+		"configure logs"} {
+		if slices.Contains(steps, s) {
+			t.Errorf("a pooled create ran %s: %v", s, steps)
+		}
+	}
+	if !subsequence(steps, []string{"snapshot disk", "disk node", "memory S", "load", "limits",
+		"resume", "identity", "ping"}) {
+		t.Errorf("a pooled create did %v", steps)
+	}
+	if rec.Slot != pooled.n || rec.State != records.StateRunning {
+		t.Errorf("the create took slot %d and reads %s, want the pooled %d running", rec.Slot,
+			rec.State, pooled.n)
+	}
+	if _, err := os.Stat(r.store.ExitPath(rec.ID)); err != nil {
+		t.Errorf("the slot's status file is not the VM's: %v", err)
+	}
+	if _, err := os.Stat(r.store.SlotExitPath(pooled.name)); !os.IsNotExist(err) {
+		t.Errorf("the slot's own status file stays: %v", err)
+	}
+	// the next fill builds the size's slot again
+	r.core.FillPool()
+	if pool = waitPool(t, r.core); len(pool["2x2"]) != 1 || r.core.slotsHeld() != sizes+1 {
+		t.Errorf("the refill left %d 2x2 slots and %d held", len(pool["2x2"]),
+			r.core.slotsHeld())
+	}
+
+	// a pooled slot whose Firecracker ended is dropped off the create path
+	dead := pool["canary"][0]
+	r.waiters.end(dead.pid)
+	other := r.create(r.prod(), "k2", "canary", time.Hour)
+	if other.Slot == dead.n {
+		t.Errorf("the create took the dead slot %d", dead.n)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.core.mu.Lock()
+		held := r.core.held[dead.n]
+		r.core.mu.Unlock()
+		if !held {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the dead pooled slot %d stays held", dead.n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// a failed create on a pooled slot frees its number with the rest
+	failing := pool["2x4"][0]
+	before := r.left()["netns"]
+	r.fail = "load"
+	if _, err := r.core.Create(context.Background(), r.prod(),
+		req("k3", "2x4", time.Hour)); codeOf(err) != hostv1.RefusalCode_REFUSAL_CODE_CREATE_FAILED {
+		t.Fatalf("a failed pooled create answered %v", err)
+	}
+	r.fail = ""
+	r.core.mu.Lock()
+	held := r.core.held[failing.n]
+	r.core.mu.Unlock()
+	if held || r.left()["netns"] != before-1 {
+		t.Errorf("a failed pooled create holds slot %d %v, netns %d from %d", failing.n, held,
+			r.left()["netns"], before)
+	}
+
+	// a create whose record never reached the disk gives its pooled slot back
+	spare := pool["4x8"][0]
+	id := records.VMID(SelfClient, "main", "k4")
+	flight := r.core.Reading().InFlightMiB
+	a, err := r.core.admit(r.prod(), id, req("k4", "4x8", time.Hour))
+	if err != nil || a.slot != spare {
+		t.Fatalf("admit took %v, %v, want the pooled 4x8 slot", a.slot, err)
+	}
+	r.core.unadmit(a.vm, a.slot, a.n)
+	if pool = waitPool(t, r.core); len(pool["4x8"]) != 1 || pool["4x8"][0] != spare ||
+		r.core.live(id) != nil || r.core.Reading().InFlightMiB != flight {
+		t.Errorf("unadmit left the 4x8 pool %v, the VM %v", pool["4x8"], r.core.live(id))
+	}
+}
+
+func TestPoolNeverTakesTheLastSlot(t *testing.T) {
+	cfg := prodConfig(t)
+	cfg.Admission.MaxVMs = 3
+	r := newRigWith(t, cfg)
+	r.core.FillPool()
+	waitPool(t, r.core)
+	if n := r.core.slotsHeld(); n != 2 {
+		t.Fatalf("the pool holds %d of 3 slots, want 2", n)
+	}
+	// the last number is a create's
+	r.create(r.prod(), "k1", "4x12", time.Hour)
+	_, err := r.core.Create(context.Background(), r.prod(), req("k2", "4x12", time.Hour))
+	if codeOf(err) != hostv1.RefusalCode_REFUSAL_CODE_NO_ROOM {
+		t.Errorf("a create with every slot held answered %v", err)
+	}
+	// a cordoned host builds no slot
+	c := newRig(t)
+	c.core.Cordon("test")
+	c.clearLog()
+	c.core.FillPool()
+	waitPool(t, c.core)
+	if n := c.core.slotsHeld(); n != 0 || slices.Contains(c.steps(), "netns") {
+		t.Errorf("a cordoned host built %d slots: %v", n, c.steps())
+	}
+}
+
+// breakStore makes every record write fail, even as root, until the answered func mends it
+func breakStore(t *testing.T, r *rig, id string) func() {
+	t.Helper()
+	tmp := filepath.Join(filepath.Dir(filepath.Dir(r.store.ExitPath(id))), "vms.tmp")
+	if err := os.Rename(tmp, tmp+".aside"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmp, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Remove(tmp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp+".aside", tmp); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestEndWritesItsTombstoneFirstAndKeepsIt(t *testing.T) {
+	t.Run("the reason is on disk before the kill", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+		var atKill records.Record
+		r.mu.Lock()
+		r.onStep = func(name string) {
+			if name == "kill" && atKill.ID == "" {
+				atKill, _, _ = r.store.Get(rec.ID)
+			}
+		}
+		r.mu.Unlock()
+		if err := r.core.Destroy(context.Background(), r.prod(), rec.ID,
+			records.EndDestroyed); err != nil {
+			t.Fatal(err)
+		}
+		if atKill.State != records.StateGone || atKill.EndReason != records.EndDestroyed {
+			t.Errorf("at the kill the disk read %s %s, want gone destroyed", atKill.State,
+				atKill.EndReason)
+		}
+		if got := r.record(rec.ID); got.SlotFreedAt.IsZero() {
+			t.Error("the final tombstone lacks when the slot was freed")
+		}
+	})
+	t.Run("a write racing the end never lands after the tombstone", func(t *testing.T) {
+		r := newRig(t)
+		for i := range 100 {
+			rec := r.create(r.prod(), fmt.Sprintf("k%d", i), "canary", time.Hour)
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			wg.Go(func() {
+				<-start
+				_ = r.core.SetLifetime(r.prod(), rec.ID, r.clock().Add(2*time.Hour))
+			})
+			wg.Go(func() {
+				<-start
+				_, _ = r.core.OpenGate(context.Background(), r.prod(), rec.ID, 29417)
+			})
+			wg.Go(func() {
+				<-start
+				if err := r.core.Destroy(context.Background(), r.prod(), rec.ID,
+					records.EndDestroyed); err != nil {
+					t.Error(err)
+				}
+			})
+			close(start)
+			wg.Wait()
+			if got := r.record(rec.ID); got.State != records.StateGone {
+				t.Fatalf("after its destroy VM %d reads %s on disk", i, got.State)
+			}
+		}
+	})
+	t.Run("a tombstone the disk refused is written by the sweep", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+		mend := breakStore(t, r, rec.ID)
+		if err := r.core.Destroy(context.Background(), r.prod(), rec.ID,
+			records.EndDestroyed); err == nil {
+			t.Fatal("a destroy whose tombstone failed answered nil")
+		}
+		if left := r.left(); len(left) != 0 {
+			t.Errorf("the end left %v", left)
+		}
+		got, err := r.core.Get(r.prod(), rec.ID)
+		if err != nil || got.State != records.StateGone || got.EndReason != records.EndDestroyed {
+			t.Errorf("Get answers %s %s %v, want the tombstone", got.State, got.EndReason, err)
+		}
+		if err := r.core.Destroy(context.Background(), r.prod(), rec.ID,
+			records.EndDestroyed); err != nil {
+			t.Errorf("a second destroy answered %v", err)
+		}
+		if again := r.create(r.prod(), "k1", "2x2", time.Hour); again.State != records.StateGone {
+			t.Errorf("a repeat create answered %s", again.State)
+		}
+		if list, _, err := r.core.List(r.prod(), nil, "", 10); err != nil || len(list) != 0 {
+			t.Errorf("List holds %d records, %v", len(list), err)
+		}
+		r.core.Sweep()
+		if !hasLine(r.core.Problems(), "tombstone "+rec.ID) {
+			t.Errorf("no line for the unwritten tombstone: %v", r.core.Problems())
+		}
+		mend()
+		r.core.Sweep()
+		if disk := r.record(rec.ID); disk.State != records.StateGone ||
+			disk.EndReason != records.EndDestroyed || disk.SlotFreedAt.IsZero() {
+			t.Errorf("after the sweep the disk reads %+v", disk)
+		}
+		r.core.Sweep()
+		if hasLine(r.core.Problems(), "tombstone") {
+			t.Errorf("the line stays once written: %v", r.core.Problems())
+		}
+	})
+}
+
+func TestAFailedWriteKeepsNoChange(t *testing.T) {
+	r := newRig(t)
+	rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+	tok, err := r.core.OpenGate(context.Background(), r.prod(), rec.ID, 29417)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := base64.RawURLEncoding.DecodeString(tok)
+	sum := sha256.Sum256(raw)
+	mend := breakStore(t, r, rec.ID)
+	if err := r.core.SetLifetime(r.prod(), rec.ID, r.clock().Add(3*time.Hour)); err == nil {
+		t.Fatal("SetLifetime answered nil with the store broken")
+	}
+	if _, err := r.core.OpenGate(context.Background(), r.prod(), rec.ID, 8080); err == nil {
+		t.Fatal("OpenGate answered nil with the store broken")
+	}
+	mend()
+	route, ok := r.core.Route(rec.ID)
+	if !ok || route.TokenHash != hex.EncodeToString(sum[:]) || route.Port != 29417 {
+		t.Errorf("the relay wants %+v, not the token the router holds", route)
+	}
+	r.advance(time.Hour)
+	r.core.Sweep()
+	if got := r.record(rec.ID); got.State != records.StateGone ||
+		got.EndReason != records.EndLifetime {
+		t.Errorf("past the expiry the router knows the VM reads %s %s", got.State,
+			got.EndReason)
+	}
+}
+
+func TestPausedVMsKeepTheirPacketBaseline(t *testing.T) {
+	t.Run("the tick's own replies wake nothing", func(t *testing.T) {
+		r := newRig(t)
+		rec := pausedVM(t, r)
+		r.advance(30 * time.Second)
+		r.mu.Lock()
+		r.onSleep = func() {
+			r.slots.mu.Lock()
+			r.slots.inbound[rec.Slot]++
+			r.slots.mu.Unlock()
+		}
+		r.mu.Unlock()
+		r.core.Second()
+		r.mu.Lock()
+		r.onSleep = nil
+		r.mu.Unlock()
+		if !r.core.paused(rec.ID) {
+			t.Fatalf("the quiet tick did not pause again: %v", r.steps())
+		}
+		r.advance(time.Second)
+		r.clearLog()
+		r.core.Second()
+		if got := r.steps(); slices.Contains(got, "balloon 0") || !r.core.paused(rec.ID) {
+			t.Errorf("a second with no new packet woke the VM: %v", got)
+		}
+	})
+	t.Run("a packet during the pause wakes the VM", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+		r.core.Sweep()
+		r.advance(61 * time.Second)
+		r.mu.Lock()
+		r.onStep = func(name string) {
+			if name == "pause" {
+				r.slots.mu.Lock()
+				r.slots.inbound[rec.Slot]++
+				r.slots.mu.Unlock()
+			}
+		}
+		r.mu.Unlock()
+		r.core.Sweep()
+		r.mu.Lock()
+		r.onStep = nil
+		r.mu.Unlock()
+		r.clearLog()
+		r.core.Second()
+		if r.core.paused(rec.ID) {
+			t.Errorf("a packet that came as the VM paused never woke it: %v", r.steps())
+		}
+	})
+	t.Run("an adopted paused VM waits for a packet", func(t *testing.T) {
+		r := newRig(t)
+		rec := pausedVM(t, r)
+		r.slots.mu.Lock()
+		r.slots.inbound[rec.Slot] = 500
+		r.slots.mu.Unlock()
+		r.core.Close()
+		c2 := r.newCore()
+		if !c2.paused(rec.ID) {
+			t.Fatal("the adopted VM is not held paused")
+		}
+		r.clearLog()
+		r.advance(time.Second)
+		c2.Second()
+		if got := r.steps(); slices.Contains(got, "balloon 0") || !c2.paused(rec.ID) {
+			t.Errorf("the first second after the restart woke the VM with no packet: %v", got)
+		}
+	})
+}
+
+func TestNoAdmissionBeforeTheFirstReading(t *testing.T) {
+	r := newRig(t)
+	r.core.Close()
+	c := NewCore(r.deps)
+	t.Cleanup(c.Close)
+	_, err := c.Create(context.Background(), r.prod(), req("k1", "canary", time.Hour))
+	if codeOf(err) != hostv1.RefusalCode_REFUSAL_CODE_NO_ROOM {
+		t.Errorf("a create before the first sweep answered %v", err)
+	}
+	h := c.Host(r.prod(), testVersion)
+	for _, s := range h.Sizes {
+		if s.Admits {
+			t.Errorf("size %s admits before the first sweep", s.Name)
+		}
+	}
+	c.Sweep()
+	if _, err := c.Create(context.Background(), r.prod(),
+		req("k1", "canary", time.Hour)); err != nil {
+		t.Errorf("a create after the first sweep answered %v", err)
+	}
+}
+
+func TestReclaimIgnoresAnUnreadableGroup(t *testing.T) {
+	r := newRig(t)
+	a := r.create(r.prod(), "a", "canary", time.Hour)
+	r.create(r.prod(), "b", "canary", time.Hour)
+	// one VM's group reads no use, admission refuses, reclaim still sees MemAvailable
+	r.cgroups.mu.Lock()
+	r.cgroups.useErr[r.core.scopeOf(a.ID).Group().Path] = errors.New("memory.stat unreadable")
+	r.cgroups.mu.Unlock()
+	r.host.set(900, 0)
+	r.core.Sweep()
+	if _, err := r.core.Create(context.Background(), r.prod(),
+		req("c", "canary", time.Hour)); codeOf(err) != hostv1.RefusalCode_REFUSAL_CODE_NO_ROOM {
+		t.Errorf("a create with a VM's use unread answered %v", err)
+	}
+	r.core.ReclaimStep()
+	ended := 0
+	all, _ := r.store.All()
+	for _, rec := range all {
+		if rec.EndReason == records.EndMemoryReclaim {
+			ended++
+		}
+	}
+	if ended != 1 {
+		t.Errorf("reclaim under 1,024 MiB with one group unread ended %d VMs, want 1", ended)
+	}
+}
+
+func TestCoreLinesClear(t *testing.T) {
+	r := newRig(t)
+	rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+	r.slots.mu.Lock()
+	r.slots.readErr = errors.New("counters unreadable")
+	r.slots.mu.Unlock()
+	r.fail = "balloon 1536"
+	r.core.Sweep()
+	r.advance(61 * time.Second)
+	r.core.Sweep()
+	for _, want := range []string{"core counters " + rec.ID, "core balloon " + rec.ID} {
+		if !hasLine(r.core.Problems(), want) {
+			t.Errorf("no line %q in %v", want, r.core.Problems())
+		}
+	}
+	// the counters read again, and the VM's end takes its balloon line
+	r.fail = ""
+	r.slots.mu.Lock()
+	r.slots.readErr = nil
+	r.slots.mu.Unlock()
+	if err := r.core.Destroy(context.Background(), r.prod(), rec.ID,
+		records.EndDestroyed); err != nil {
+		t.Fatal(err)
+	}
+	r.core.Sweep()
+	if lines := r.core.Problems(); hasLine(lines, "core") {
+		t.Errorf("lines of an ended VM stay: %v", lines)
+	}
+	// a record left to recovery is a line until recovery ended it
+	other := r.create(r.prod(), "k2", "canary", time.Hour)
+	stale := r.record(other.ID)
+	stale.HostBootID = "boot-0"
+	if err := r.store.Put(stale); err != nil {
+		t.Fatal(err)
+	}
+	r.core.Close()
+	b := r.newCore()
+	b.Sweep()
+	if !hasLine(b.Problems(), "core adopt "+other.ID) {
+		t.Errorf("no line for the record left to recovery: %v", b.Problems())
+	}
+	stale.State, stale.EndReason, stale.EndedAt = records.StateGone, records.EndDaemonLost,
+		r.clock()
+	if err := r.store.Put(stale); err != nil {
+		t.Fatal(err)
+	}
+	b.Sweep()
+	if hasLine(b.Problems(), "adopt") {
+		t.Errorf("the line stays once recovery ended the record: %v", b.Problems())
+	}
+}
+
+func TestUncordonKeepsAFailedDiskCordoned(t *testing.T) {
+	r := newRig(t)
+	r.facts.mu.Lock()
+	r.facts.ioError = "I/O error, dev sdb, sector 8"
+	r.facts.mu.Unlock()
+	r.core.Sweep()
+	r.core.Uncordon()
+	if h := r.core.Host(r.prod(), testVersion); !h.Cordoned {
+		t.Error("an uncordon cleared the cordon of a disk that still reads failed")
+	}
+	_, err := r.core.Create(context.Background(), r.prod(), req("k1", "canary", time.Hour))
+	if codeOf(err) != hostv1.RefusalCode_REFUSAL_CODE_CORDONED {
+		t.Errorf("a create on a failed disk answered %v", err)
+	}
+	r.facts.mu.Lock()
+	r.facts.ioError = ""
+	r.facts.mu.Unlock()
+	r.core.Uncordon()
+	if h := r.core.Host(r.prod(), testVersion); h.Cordoned {
+		t.Errorf("a mended disk stays cordoned: %s", h.CordonReason)
+	}
+}
+
+func TestCreateNeverExpiresPastDrainBy(t *testing.T) {
+	r := newRig(t)
+	drain := t0.Add(time.Hour)
+	r.core.SetOperatorDrainBy(drain)
+	// the create takes two minutes, its life fits drain_by from its admission alone
+	r.mu.Lock()
+	r.onStep = func(name string) {
+		if name == "identity" {
+			r.advance(2 * time.Minute)
+		}
+	}
+	r.mu.Unlock()
+	rec := r.create(r.prod(), "k1", "2x2", time.Hour-time.Minute)
+	if rec.ExpiresAt.After(drain) {
+		t.Errorf("a VM admitted to fit drain_by %v expires %v", drain, rec.ExpiresAt)
+	}
+	// with no drain_by the life counts from the end of the create
+	r.core.SetOperatorDrainBy(time.Time{})
+	other := r.create(r.prod(), "k2", "2x2", time.Hour)
+	if !other.ExpiresAt.Equal(other.CreatedAt.Add(time.Hour)) {
+		t.Errorf("created %v expires %v", other.CreatedAt, other.ExpiresAt)
+	}
 }

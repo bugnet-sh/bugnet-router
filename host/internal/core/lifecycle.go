@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -108,6 +109,8 @@ func (s *slot) vmmLeaf() *cgroup.Group {
 
 // vm is one VM the core holds, from its admission until its end
 type vm struct {
+	// id is the record's id, which never changes, so it is read with no lock
+	id   string
 	rec  records.Record
 	size hostcfg.Size
 	slot *slot
@@ -124,6 +127,8 @@ type vm struct {
 	timer     *time.Timer
 	// ops lets one pause, tick, wake or end act on the VMM at a time
 	ops sync.Mutex
+	// putMu makes one writer of the record at a time, each writing the record as it is then
+	putMu sync.Mutex
 	// wake cuts a balloon wait or an idle tick short
 	wake chan struct{}
 
@@ -142,6 +147,8 @@ type vm struct {
 	ending    bool
 	measured  bool
 	escapedBy string
+	// flips counts the pauses and resumes the core made, a ping across one proves no silence
+	flips uint64
 }
 
 // Core implements Lifecycle, it keeps the VMs, their slots, admission and the sweeps
@@ -165,6 +172,8 @@ type Core struct {
 	building     map[string]int
 	leftovers    []*slot
 	pendingDisks []uint32
+	// tombs are ended VMs whose tombstone the disk has not taken yet, each sweep writes them
+	tombs        map[string]*vm
 	usedMiB      int64
 	useErr       error
 	templatesMiB int64
@@ -186,8 +195,11 @@ type Core struct {
 
 	// kvmMu makes one load at a time, so a diff of KVM's threads names one VM's own
 	kvmMu sync.Mutex
+	// logMu guards the drain and every slot's pipes, which a teardown closes
 	logMu sync.Mutex
 	drain *net.UnixConn
+	// passWait bounds one pass to the drain, a drain that stops reading is dropped
+	passWait time.Duration
 
 	bg      sync.WaitGroup
 	closing chan struct{}
@@ -210,12 +222,14 @@ func NewCore(d CoreDeps) *Core {
 		d.Gate = admit.NewGate(d.Cfg.Admission)
 	}
 	c := &Core{d: d, cfg: d.Cfg, statusWait: 5 * time.Second, readyWait: 10 * time.Second,
-		testSleep: testSleep,
-		notes:     map[string]string{},
-		vms:       map[string]*vm{}, inflight: map[string]int64{}, held: map[int]bool{},
+		passWait: time.Second, testSleep: testSleep,
+		notes: map[string]string{},
+		vms:   map[string]*vm{}, inflight: map[string]int64{}, held: map[int]bool{},
 		pool: map[string][]*slot{}, building: map[string]int{}, cordons: map[string]string{},
 		devSources: map[netip.Addr]time.Time{}, cuts: map[string]string{},
-		cutAt: map[string]time.Time{}, closing: make(chan struct{})}
+		cutAt: map[string]time.Time{}, tombs: map[string]*vm{}, closing: make(chan struct{}),
+		// admission refuses until the first sweep read real use and the templates (R26)
+		useErr: errNotRead, templatesErr: errNotRead}
 	if d.Facts != nil {
 		c.bootID, _ = d.Facts.BootID()
 	}
@@ -223,8 +237,10 @@ func NewCore(d CoreDeps) *Core {
 	return c
 }
 
-// adoptAll takes on every running or degraded record of this boot whose VMM still runs (S26)
-// Recovery decides the rest, so a record whose process does not match is left as it is
+// errNotRead is a part of the host reading no sweep read yet
+var errNotRead = errors.New("not read since the core started")
+
+// adoptAll takes on this boot's running or degraded VMs whose VMM runs, recovery the rest (S26)
 func (c *Core) adoptAll() {
 	all, err := c.d.Records.All()
 	if err != nil {
@@ -241,8 +257,7 @@ func (c *Core) adoptAll() {
 	}
 }
 
-// Adopt takes on a VM an earlier core made, its Firecracker the record's by pid and start time
-// It arms the VM's lifetime, exit watch and pings as a create does (spec 3.11)
+// Adopt takes on an earlier core's VM by pid and start time and arms it as a create does (3.11)
 func (c *Core) Adopt(r records.Record) error {
 	size, ok := c.cfg.SizeNamed(r.Size)
 	switch {
@@ -291,9 +306,13 @@ func (c *Core) Adopt(r records.Record) error {
 	}
 	now := c.now()
 	vctx, cancel := context.WithCancel(context.Background())
-	v := &vm{rec: r, size: size, slot: sl, thin: r.ThinID, ctx: vctx, cancel: cancel,
+	v := &vm{id: r.ID, rec: r, size: size, slot: sl, thin: r.ThinID, ctx: vctx, cancel: cancel,
 		ready: make(chan struct{}), done: make(chan struct{}), wake: make(chan struct{}, 1),
 		active: now, paused: r.Paused, pausedAt: now, lastPing: r.LastPing, heard: now}
+	if v.paused {
+		// a packet wakes a paused VM over the count it had when the core took it on
+		v.inbound = c.inboundOf(v)
+	}
 	v.readyOnce.Do(func() { close(v.ready) })
 	c.mu.Lock()
 	if c.vms[r.ID] != nil || c.held[r.Slot] {
@@ -367,19 +386,54 @@ func (c *Core) live(id string) *vm {
 	return c.vms[id]
 }
 
+// stored reads a record, an ending VM or a tombstone the disk has not taken answering as ended
+func (c *Core) stored(id string) (records.Record, bool, error) {
+	c.mu.Lock()
+	v := c.tombs[id]
+	if live := c.vms[id]; v == nil && live != nil && live.ending {
+		v = live
+	}
+	var rec records.Record
+	if v != nil {
+		rec = v.rec
+	}
+	c.mu.Unlock()
+	if v != nil {
+		return rec, true, nil
+	}
+	return c.d.Records.Get(id)
+}
+
+// allRecords reads every record, each tombstone the disk has not taken over its older record
+func (c *Core) allRecords() ([]records.Record, error) {
+	all, err := c.d.Records.All()
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, r := range all {
+		if v := c.tombs[r.ID]; v != nil {
+			all[i] = v.rec
+		}
+	}
+	return all, nil
+}
+
 // Get reads a VM's record, with the last ping and pause of one the core holds
 func (c *Core) Get(_ Caller, id string) (records.Record, error) {
-	rec, ok, err := c.d.Records.Get(id)
+	rec, ok, err := c.stored(id)
 	if err != nil {
 		return records.Record{}, err
 	}
 	c.mu.Lock()
-	v := c.vms[id]
-	if v != nil && !ok {
-		rec, ok = v.rec, true
-	}
-	if v != nil && ok && rec.State != records.StateGone {
-		rec.LastPing, rec.Paused = v.lastPing, v.paused
+	if v := c.vms[id]; v != nil && !v.ending {
+		if !ok {
+			rec, ok = v.rec, true
+		}
+		if rec.State != records.StateGone {
+			rec.LastPing, rec.Paused = v.lastPing, v.paused
+		}
 	}
 	c.mu.Unlock()
 	if !ok {
@@ -403,7 +457,7 @@ func (c *Core) Wait(ctx context.Context, cl Caller, id string) (records.Record, 
 // List answers the caller's VMs that are not gone, in id order, a page after the token's id
 func (c *Core) List(cl Caller, sel map[string]string, page string, size int) ([]records.Record,
 	string, error) {
-	all, err := c.d.Records.All()
+	all, err := c.allRecords()
 	if err != nil {
 		return nil, "", err
 	}
@@ -428,7 +482,7 @@ func (c *Core) List(cl Caller, sel map[string]string, page string, size int) ([]
 func (c *Core) Destroy(ctx context.Context, _ Caller, id, reason string) error {
 	v := c.live(id)
 	if v == nil {
-		rec, ok, err := c.d.Records.Get(id)
+		rec, ok, err := c.stored(id)
 		switch {
 		case err != nil:
 			return err
@@ -460,14 +514,30 @@ func (c *Core) SetLifetime(_ Caller, id string, until time.Time) error {
 		c.mu.Unlock()
 		return Refuse(hostv1.RefusalCode_REFUSAL_CODE_NOT_FOUND, "VM %s is not live", id)
 	}
-	v.rec.ExpiresAt = until.UTC()
-	rec := v.rec
+	was, until := v.rec.ExpiresAt, until.UTC()
+	v.rec.ExpiresAt = until
 	c.mu.Unlock()
-	if err := c.d.Records.Put(rec); err != nil {
+	if err := c.save(v); err != nil {
+		// a change the disk did not take is no change, the router was told it failed
+		c.mu.Lock()
+		if !v.ending && v.rec.ExpiresAt.Equal(until) {
+			v.rec.ExpiresAt = was
+		}
+		c.mu.Unlock()
 		return err
 	}
 	c.arm(v)
 	return nil
+}
+
+// save writes the VM's record as it is now, one writer at a time, so no older copy lands last
+func (c *Core) save(v *vm) error {
+	v.putMu.Lock()
+	defer v.putMu.Unlock()
+	c.mu.Lock()
+	rec := v.rec
+	c.mu.Unlock()
+	return c.d.Records.Put(rec)
 }
 
 // Touch counts a call or a relay request as the VM's activity, which holds off its pause
@@ -483,7 +553,7 @@ func (c *Core) Touch(id string) {
 func (c *Core) Wake(ctx context.Context, id string) error {
 	c.mu.Lock()
 	v := c.vms[id]
-	if v == nil || v.ending {
+	if v == nil || v.ending || v.rec.State == records.StateCreating {
 		c.mu.Unlock()
 		return Refuse(hostv1.RefusalCode_REFUSAL_CODE_NOT_FOUND, "VM %s is not live", id)
 	}
@@ -509,19 +579,20 @@ func (c *Core) resume(ctx context.Context, v *vm, deflate bool) error {
 	ctx, cancel := joinCtx(ctx, v.ctx)
 	defer cancel()
 	if err := v.slot.vmm.Resume(ctx); err != nil {
-		return fmt.Errorf("resume %s: %w", v.rec.ID, err)
-	}
-	if deflate {
-		if err := v.slot.vmm.SetBalloon(ctx, 0); err != nil {
-			return fmt.Errorf("deflate %s: %w", v.rec.ID, err)
-		}
+		return fmt.Errorf("resume %s: %w", v.id, err)
 	}
 	c.mu.Lock()
 	v.paused, v.rec.Paused = false, false
 	v.active, v.heard = c.now(), c.now()
-	rec := v.rec
+	v.flips++
 	c.mu.Unlock()
-	return c.d.Records.Put(rec)
+	var derr error
+	if deflate {
+		if err := v.slot.vmm.SetBalloon(ctx, 0); err != nil {
+			derr = fmt.Errorf("deflate %s: %w", v.id, err)
+		}
+	}
+	return errors.Join(derr, c.save(v))
 }
 
 // joinCtx ends with either context
@@ -541,16 +612,23 @@ func (c *Core) OpenGate(ctx context.Context, _ Caller, id string, port int) (str
 		return "", err
 	}
 	sum := sha256.Sum256(raw)
+	hash := hex.EncodeToString(sum[:])
 	c.mu.Lock()
 	v := c.vms[id]
 	if v == nil || v.ending {
 		c.mu.Unlock()
 		return "", notFound()
 	}
-	v.rec.RouteTokenHash, v.rec.GatePort = hex.EncodeToString(sum[:]), port
-	rec := v.rec
+	wasHash, wasPort := v.rec.RouteTokenHash, v.rec.GatePort
+	v.rec.RouteTokenHash, v.rec.GatePort = hash, port
 	c.mu.Unlock()
-	if err := c.d.Records.Put(rec); err != nil {
+	if err := c.save(v); err != nil {
+		// the relay never wants a token the router did not get
+		c.mu.Lock()
+		if !v.ending && v.rec.RouteTokenHash == hash {
+			v.rec.RouteTokenHash, v.rec.GatePort = wasHash, wasPort
+		}
+		c.mu.Unlock()
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(raw), nil
@@ -586,11 +664,15 @@ func (c *Core) Cordon(reason string) {
 	c.cordons[cordonOperator] = reason
 }
 
-// Uncordon clears every cordon an operator judges, the host table's clears itself
+// Uncordon clears the cordons an operator judges, a failed disk's while it still reads failed
 func (c *Core) Uncordon() {
+	failed, _, _, _ := c.diskState()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, k := range []string{cordonOperator, cordonDisk, cordonEscape} {
+		if k == cordonDisk && failed {
+			continue
+		}
 		delete(c.cordons, k)
 	}
 	c.escapes = nil

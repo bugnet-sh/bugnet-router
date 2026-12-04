@@ -45,8 +45,7 @@ const refillMs = 1000
 // maxErrorBody caps how much of a refusal's body an error keeps
 const maxErrorBody = 512
 
-// callWait bounds each call whatever its context, a load 30 s and a full snapshot 5 min (R28)
-// A snapshot writes the whole guest memory to the root disk, which 5 s cannot cover at 12 GiB
+// callWait bounds each call, 5 s, a load 30 s, a snapshot of up to 12 GiB of memory 5 min (R28)
 var callWait = map[string]time.Duration{
 	"":                 5 * time.Second,
 	"/snapshot/load":   30 * time.Second,

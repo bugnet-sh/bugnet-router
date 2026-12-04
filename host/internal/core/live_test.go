@@ -139,6 +139,8 @@ func liveCore(t *testing.T, share bool, sizes ...string) (*Core, hostcfg.Config)
 		Version: "live",
 	})
 	t.Cleanup(c.Close)
+	// the first reading, as Run's first sweep takes it
+	c.refresh(time.Now())
 	return c, cfg
 }
 
@@ -266,13 +268,13 @@ func TestCreateRestoreBothWays(t *testing.T) {
 	}
 }
 
-// waitEnd waits up to d for the VM's record to read gone
+// waitEnd waits up to d for the VM's end to finish, its tombstone written before the teardown
 func waitEnd(t *testing.T, c *Core, id string, d time.Duration) records.Record {
 	t.Helper()
 	deadline := time.Now().Add(d)
 	for {
 		rec, ok, err := c.d.Records.Get(id)
-		if err == nil && ok && rec.State == records.StateGone {
+		if err == nil && ok && rec.State == records.StateGone && c.live(id) == nil {
 			return rec
 		}
 		if time.Now().After(deadline) {
@@ -320,21 +322,15 @@ func TestPowerOffEndsTheVMM(t *testing.T) {
 	}
 }
 
-// measure moves bytes over c for d and answers the Mbit/s after the first warm
-func measure(c net.Conn, send bool, warm, d time.Duration) float64 {
+// measure reads bytes from c for d and answers the Mbit/s after the first warm
+func measure(c net.Conn, warm, d time.Duration) float64 {
 	buf := make([]byte, 64<<10)
 	start := time.Now()
 	_ = c.SetDeadline(start.Add(d))
 	var counted int64
 	var from time.Time
 	for {
-		var n int
-		var err error
-		if send {
-			n, err = c.Write(buf)
-		} else {
-			n, err = c.Read(buf)
-		}
+		n, err := c.Read(buf)
 		now := time.Now()
 		if now.Sub(start) >= warm {
 			if from.IsZero() {
@@ -348,6 +344,51 @@ func measure(c net.Conn, send bool, warm, d time.Duration) float64 {
 		}
 	}
 	return float64(counted) * 8 / time.Since(from).Seconds() / 1e6
+}
+
+// rxBytes reads the bytes the guest's eth0 received, as the kernel counts them
+func rxBytes(ctx context.Context, c *Core, rec records.Record) (int64, time.Time, error) {
+	out, err := run(ctx, c, rec, "cat", "/sys/class/net/eth0/statistics/rx_bytes")
+	at := time.Now()
+	if err != nil {
+		return 0, at, err
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	return n, at, err
+}
+
+// received sends into the guest over c for warm and d, and answers the Mbit/s its eth0 took
+func received(ctx context.Context, c *Core, rec records.Record, conn net.Conn, warm,
+	d time.Duration) (float64, error) {
+	stop := make(chan struct{})
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		buf := make([]byte, 64<<10)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+			if _, err := conn.Write(buf); err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+				return
+			}
+		}
+	}()
+	defer func() { close(stop); <-sent }()
+	time.Sleep(warm)
+	from, fromAt, err := rxBytes(ctx, c, rec)
+	if err != nil {
+		return 0, err
+	}
+	time.Sleep(d)
+	to, toAt, err := rxBytes(ctx, c, rec)
+	if err != nil {
+		return 0, err
+	}
+	return float64(to-from) * 8 / toAt.Sub(fromAt).Seconds() / 1e6, nil
 }
 
 func TestNetLimitsHoldAHundredMbit(t *testing.T) {
@@ -380,12 +421,75 @@ func TestNetLimitsHoldAHundredMbit(t *testing.T) {
 				t.Fatalf("the gate path to %s: %v", gate, err)
 			}
 			defer func() { _ = conn.Close() }()
-			mbit := measure(conn, dir.send, 2*time.Second, 8*time.Second)
+			// each way is measured where the bytes arrive, the guest's eth0 or the host's socket
+			mbit := 0.0
+			if dir.send {
+				mctx, mcancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer mcancel()
+				if mbit, err = received(mctx, c, rec, conn, 2*time.Second,
+					6*time.Second); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				mbit = measure(conn, 2*time.Second, 8*time.Second)
+			}
 			t.Logf("%s: %.1f Mbit/s on a 100 Mbit/s limit", name, mbit)
-			if mbit < 85 {
-				t.Errorf("%s reached %.1f Mbit/s, want at least 85 (R10)", name, mbit)
+			// the bucket refills 100 Mbit a second, so no window holds much more
+			if mbit < 85 || mbit > 110 {
+				t.Errorf("%s reached %.1f Mbit/s, want 85 to 110 on the limit (R10)", name, mbit)
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(conn, 0))
 		})
+	}
+}
+
+func TestPooledCreateLive(t *testing.T) {
+	c, cfg := liveCore(t, true, "2x2")
+	t.Cleanup(c.emptyPool)
+	c.FillPool()
+	pool := waitPool(t, c)
+	var slots []*slot
+	for _, ss := range pool {
+		slots = append(slots, ss...)
+	}
+	if len(pool["2x2"]) != 1 || len(slots) != len(cfg.Sizes) {
+		t.Fatalf("the pool holds %d slots, %d of 2x2", len(slots), len(pool["2x2"]))
+	}
+	pooled := pool["2x2"][0]
+	rec := liveCreate(t, c, cfg, "2x2")
+	if rec.Slot != pooled.n {
+		t.Errorf("the create built slot %d, not the pooled %d", rec.Slot, pooled.n)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := run(ctx, c, rec, "cat", "/proc/sys/kernel/random/boot_id"); err != nil {
+		t.Errorf("the pooled VM runs nothing: %v", err)
+	}
+	if err := c.Destroy(context.Background(), prodCaller(cfg), rec.ID,
+		records.EndDestroyed); err != nil {
+		t.Fatal(err)
+	}
+	leftOf(t, c, rec)
+	c.emptyPool()
+	for _, sl := range slots {
+		if sl == pooled {
+			continue
+		}
+		if _, err := os.Stat("/run/netns/" + sl.net.NS); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("netns %s of a pooled slot stays: %v", sl.net.NS, err)
+		}
+		if _, err := os.Stat(filepath.Join(cgroup.Root, sl.scope.Rel())); !errors.Is(err,
+			os.ErrNotExist) {
+			t.Errorf("the scope %s of a pooled slot stays: %v", sl.scope.Rel(), err)
+		}
+		if _, err := os.Stat(sl.spec.ChrootBase); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the jail %s of a pooled slot stays: %v", sl.spec.ChrootBase, err)
+		}
+		if err := unixKill0(sl.pid); err == nil {
+			t.Errorf("the pooled Firecracker %d still runs", sl.pid)
+		}
+	}
+	if n := c.slotsHeld(); n != 0 {
+		t.Errorf("%d slot numbers stay held", n)
 	}
 }

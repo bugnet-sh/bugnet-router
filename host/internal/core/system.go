@@ -118,8 +118,8 @@ func (SystemJails) Make(spec jail.Spec) error {
 }
 
 // Open opens the jail's root and reads the jailer's pid file, an error until the API socket is up
-// The root's parents are root's, so its path is safe to open, and all below goes by its handle
 func (SystemJails) Open(spec jail.Spec) (*os.File, int, error) {
+	// the root's parents are root's, so its path is safe to open, all below goes by its handle
 	dir, err := openDir(spec.Root())
 	if err != nil {
 		return nil, 0, err

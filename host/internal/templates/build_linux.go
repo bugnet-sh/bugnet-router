@@ -21,9 +21,7 @@ import (
 // page is the unit a zero page is dug out of the memory file in
 const page = 4096
 
-// BootAndSnapshot cold boots the build's slot and snapshots it once its CRNG is ready (R11)
-// The snapshot goes to ext4 files bound into the jail, never the jail's tmpfs (R32)
-// Its zero pages are dug out and both files land in Dir as root's, 0644, as Prepare wants
+// BootAndSnapshot boots the build's slot and snapshots it to ext4 once its CRNG is ready (R32)
 func BootAndSnapshot(ctx context.Context, b Build) (_ memory.Template, err error) {
 	if err := b.check(); err != nil {
 		return memory.Template{}, err

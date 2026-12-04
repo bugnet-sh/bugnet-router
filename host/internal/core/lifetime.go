@@ -2,8 +2,11 @@ package core
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -54,6 +57,7 @@ func (c *Core) Sweep() {
 	c.ping(now)
 	c.prune(now)
 	c.retryLeftovers()
+	c.retryTombs()
 	c.computeProblems(now)
 }
 
@@ -73,7 +77,7 @@ func (c *Core) running() []*vm {
 // checkExits ends the VMs whose waiter wrote a status, a backstop to each VM's pidfd watch
 func (c *Core) checkExits() {
 	for _, v := range c.running() {
-		st, ok, err := c.d.Waiters.Status(c.d.Records.ExitPath(v.rec.ID))
+		st, ok, err := c.d.Waiters.Status(c.d.Records.ExitPath(v.id))
 		if err == nil && ok {
 			c.vmmEnded(v, &st)
 		}
@@ -98,7 +102,7 @@ func (c *Core) ping(now time.Time) {
 	sem := make(chan struct{}, pingsAtOnce)
 	for _, v := range c.running() {
 		c.mu.Lock()
-		skip := v.paused
+		skip, flips := v.paused, v.flips
 		c.mu.Unlock()
 		if skip {
 			continue
@@ -108,7 +112,8 @@ func (c *Core) ping(now time.Time) {
 			defer func() { <-sem }()
 			err := c.agentCall(v.ctx, v, agentwire.Request{Call: agentwire.CallPing}, pingWait)
 			c.mu.Lock()
-			if v.ending {
+			// a failed ping across a pause or resume, as an idle tick's, is no evidence of silence
+			if v.ending || (err != nil && (v.paused || v.flips != flips)) {
 				c.mu.Unlock()
 				return
 			}
@@ -121,10 +126,9 @@ func (c *Core) ping(now time.Time) {
 			}
 			changed := state != v.rec.State
 			v.rec.State, v.rec.LastPing = state, v.lastPing.UTC()
-			rec := v.rec
 			c.mu.Unlock()
 			if changed {
-				_ = c.d.Records.Put(rec)
+				_ = c.save(v)
 			}
 		})
 	}
@@ -135,15 +139,39 @@ func (c *Core) ping(now time.Time) {
 func (c *Core) prune(now time.Time) {
 	ids, err := c.d.Records.Prune(now, c.cfg.Tombstone)
 	c.note("prune", err)
-	if c.d.LogsDir == "" {
+	if c.d.LogsDir == "" || len(ids) == 0 {
 		return
 	}
-	for _, id := range ids {
-		for _, name := range []string{id, id + ".metrics"} {
-			err := os.Remove(filepath.Join(c.d.LogsDir, name))
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				c.note("prune", err)
-			}
+	es, err := os.ReadDir(c.d.LogsDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		c.note("prune", err)
+	}
+	for _, e := range es {
+		// every file the drain keeps for a pruned VM, a rotation's temp files too (R28)
+		if !slices.ContainsFunc(ids, func(id string) bool {
+			return strings.HasPrefix(e.Name(), id)
+		}) {
+			continue
+		}
+		err := os.Remove(filepath.Join(c.d.LogsDir, e.Name()))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			c.note("prune", err)
+		}
+	}
+}
+
+// retryTombs writes each tombstone the disk did not take at the VM's end
+func (c *Core) retryTombs() {
+	c.mu.Lock()
+	vs := slices.Collect(maps.Values(c.tombs))
+	c.mu.Unlock()
+	for _, v := range vs {
+		err := c.save(v)
+		c.note("tombstone "+v.id, err)
+		if err == nil {
+			c.mu.Lock()
+			delete(c.tombs, v.id)
+			c.mu.Unlock()
 		}
 	}
 }

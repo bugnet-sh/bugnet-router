@@ -320,8 +320,7 @@ func Teardown(s Slot) error {
 			errs = append(errs, err)
 		}
 	}
-	// The host's own entries for the slot's addresses outlive the netns, so a reused slot
-	// would get the last VM's flows, which go too (R28)
+	// the host's conntrack entries of the slot outlive the netns, so they go with it (R28)
 	if _, err := flushConntrack(s.H, s.G); err != nil {
 		errs = append(errs, err)
 	}

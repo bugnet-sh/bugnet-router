@@ -25,8 +25,7 @@ var (
 	pathEnv = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
-// Spawn starts the waiter as its VM scope's first process and returns once it dropped root
-// errFile is the core's per-slot file, which takes what the waiter and its jailer print (R28)
+// Spawn starts the waiter first in its scope and returns once it dropped root, errFile its words
 func Spawn(exe string, scope cgroup.Scope, jailerArgv []string, statusFile, errFile *os.File,
 	dropUID int) (int, error) {
 	if statusFile == nil || errFile == nil {
@@ -41,8 +40,7 @@ func Spawn(exe string, scope cgroup.Scope, jailerArgv []string, statusFile, errF
 		return 0, err
 	}
 	defer func() { _ = readyR.Close() }()
-	// systemd-run makes the scope under bugnet-vms.slice with its limits and Delegate=yes (R7)
-	// errors go to a file, never a pipe whose closing could SIGPIPE the waiter
+	// systemd-run makes the scope with its limits (R7), errors go to a file, a pipe could SIGPIPE
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = []string{pathEnv}
 	cmd.Stderr = errFile

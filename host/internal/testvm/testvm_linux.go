@@ -69,9 +69,7 @@ var (
 	setup  error
 )
 
-// Template builds a throwaway template of size once per test binary
-// It boots the Alpine lab rootfs with this module's bugnet-run as /sbin/bugnet-init
-// It goes through the jail, waiter, disk, vmm and netslot packages, in a scratch pool
+// Template boots the lab rootfs with this module's bugnet-run once per binary and snapshots it
 func Template(t *testing.T, size hostcfg.Size) memory.Template {
 	t.Helper()
 	return Get(t, size).Template
@@ -465,9 +463,7 @@ func (s *slot) remove() error {
 	return errors.Join(errs...)
 }
 
-// Agents is an agent caller for live tests, a helper per call as the core's own will be
-// It connects the jail's v.sock, checked against the record's pid, and hands it to a helper
-// The helper runs as the slot's helper uid in a group of its own under Parent
+// Agents calls a VM's agent through a helper per call in Parent, as the core's own will
 type Agents struct {
 	Exe, Parent string
 }
@@ -480,6 +476,7 @@ func (a Agents) Call(ctx context.Context, r records.Record, req agentwire.Reques
 		return envelope.End{}, err
 	}
 	defer func() { _ = dir.Close() }()
+	// the jail's v.sock, checked against the record's pid, goes to the helper
 	c, err := jail.Connect(ctx, dir, jail.VsockSocket, r.PID)
 	if err != nil {
 		return envelope.End{}, err

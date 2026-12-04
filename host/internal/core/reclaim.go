@@ -11,7 +11,6 @@ import (
 const mib = 1 << 20
 
 // refresh reads every VM's and the helpers' real use and the templates on disk (R5, R26, R27)
-// A VM measured in it no longer needs its starting charge, which ends at its first reading
 func (c *Core) refresh(now time.Time) {
 	c.mu.Lock()
 	type group struct {
@@ -51,6 +50,7 @@ func (c *Core) refresh(now time.Time) {
 	defer c.mu.Unlock()
 	c.usedMiB, c.useErr = (used+mib-1)/mib, useErr
 	c.templatesMiB, c.templatesErr = tpl, terr
+	// a VM's starting charge ends at its first reading
 	for id := range measured {
 		if v := c.vms[id]; v != nil && v.rec.State != records.StateCreating {
 			delete(c.inflight, id)
@@ -59,8 +59,7 @@ func (c *Core) refresh(now time.Time) {
 	_, _ = c.readLocked(now)
 }
 
-// readLocked takes a host reading with the use, the templates and the charges in flight
-// Any part it cannot read fails it, so admission refuses rather than guess (R26)
+// readLocked takes a host reading with use, templates and charges in flight, failing closed (R26)
 func (c *Core) readLocked(now time.Time) (admit.Reading, error) {
 	if c.useErr != nil {
 		return admit.Reading{}, c.useErr
@@ -100,18 +99,23 @@ func (c *Core) Reading() admit.Reading {
 	return r
 }
 
-// ReclaimStep ends a VM under reclaim_below_mib, then one every 2 s until the floor (3.10)
-// The victims come lab first, then dev, then the newest production VM
+// ReclaimStep ends a VM every 2 s, lab, dev, newest main, from reclaim_below_mib to the floor
 func (c *Core) ReclaimStep() {
 	now := c.now()
-	c.mu.Lock()
-	r, err := c.readLocked(now)
+	// MemAvailable alone, so an unreadable VM group never holds reclaim off
+	r, err := c.d.Host.Read()
 	if err != nil {
 		// no reading ends nothing, a guess would end a paid VM
-		c.mu.Unlock()
 		return
 	}
+	c.d.Gate.Observe(r)
 	a := c.cfg.Admission
+	c.mu.Lock()
+	// unreadable templates count as the whole budget, which reclaims sooner, never later
+	r.TemplatesMiB = a.TemplateBudgetMiB
+	if c.templatesErr == nil {
+		r.TemplatesMiB = c.templatesMiB
+	}
 	free := admit.Free(r, a)
 	switch {
 	case !c.reclaiming && free < a.ReclaimBelowMiB:

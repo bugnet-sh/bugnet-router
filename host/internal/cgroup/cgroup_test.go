@@ -1,6 +1,7 @@
 package cgroup
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -358,13 +359,32 @@ func TestKVMThreadsByName(t *testing.T) {
 	old := procDir
 	t.Cleanup(func() { procDir = old })
 	procDir = dir
-	for pid, comm := range map[string]string{"12": "kvm-pit/1", "13": "kvm-nx-lpage-recovery-4401",
-		"14": "firecracker", "15": "kvm", "self": "kvm-pit/9", "16": "kvm-pit-not/1"} {
+	// a kernel thread's flags carry PF_KTHREAD 0x200000, a user process's never
+	const kthread, user = "2129984", "4194560"
+	for pid, task := range map[string][2]string{
+		"12":   {"kvm-pit/1", kthread},
+		"13":   {"kvm-nx-lpage-recovery-4401", kthread},
+		"14":   {"firecracker", user},
+		"15":   {"kvm", kthread},
+		"self": {"kvm-pit/9", kthread},
+		"16":   {"kvm-pit-not/1", kthread},
+		// a user process that named itself as KVM's thread, which the core would move
+		"17": {"kvm-pit/4242", user},
+		"18": {"kvm-pit/7", ""},
+	} {
 		if err := os.MkdirAll(filepath.Join(dir, pid), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, pid, "comm"), []byte(comm+"\n"),
+		if err := os.WriteFile(filepath.Join(dir, pid, "comm"), []byte(task[0]+"\n"),
 			0o644); err != nil {
+			t.Fatal(err)
+		}
+		if task[1] == "" {
+			continue
+		}
+		stat := fmt.Sprintf("%s (%s) S 2 0 0 0 -1 %s 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0\n", pid,
+			task[0]+") (x", task[1])
+		if err := os.WriteFile(filepath.Join(dir, pid, "stat"), []byte(stat), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}

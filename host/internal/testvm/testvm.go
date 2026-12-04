@@ -55,8 +55,7 @@ func Live(t *testing.T) string {
 	return bin
 }
 
-// Config is the production host.toml that host-test.sh ships beside the package
-// Its Firecracker folder is BUGNET_HOST_BIN and its templates sit under testvm's own folder
+// Config is host-test's host.toml with BUGNET_HOST_BIN for Firecracker and testvm's templates
 func Config(t *testing.T) hostcfg.Config {
 	t.Helper()
 	bin := Live(t)

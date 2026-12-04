@@ -52,6 +52,8 @@ type rig struct {
 	made map[string]int
 	// onSleep runs where the core waits, as guest work during an idle tick
 	onSleep func()
+	// onStep runs after each act a fake logs, with the act's name
+	onStep func(name string)
 
 	host    *fakeHost
 	cgroups *fakeCgroups
@@ -64,8 +66,7 @@ type rig struct {
 	disks   *fakeDisks
 }
 
-// prodConfig is deploy/host/host.toml with its folders moved under the test's own
-// host-test.sh ships deploy/host beside the package as deploy-host, a checkout has it up the tree
+// prodConfig is host.toml, from the checkout or host-test's deploy-host, its folders the test's
 func prodConfig(t *testing.T) hostcfg.Config {
 	t.Helper()
 	var cfg hostcfg.Config
@@ -108,14 +109,14 @@ func newRigWith(t *testing.T, cfg hostcfg.Config) *rig {
 	}
 	r := &rig{t: t, cfg: cfg, store: store, now: t0, made: map[string]int{}}
 	r.host = &fakeHost{r: r, avail: 12000, total: 15958}
-	r.cgroups = &fakeCgroups{r: r, use: map[string]int64{}, events: map[string]cgroup.MemEvents{},
-		cpu: map[string]time.Duration{}}
+	r.cgroups = &fakeCgroups{r: r, use: map[string]int64{}, useErr: map[string]error{},
+		events: map[string]cgroup.MemEvents{}, cpu: map[string]time.Duration{}}
 	r.tpls = &fakeTemplates{r: r, ready: map[string]bool{}}
 	for _, s := range cfg.Sizes {
 		r.tpls.ready[testVersion+"/"+s.Name] = true
 	}
 	r.waiters = &fakeWaiters{r: r, status: map[string]waiter.Status{},
-		exited: map[int]chan struct{}{}, next: 4000}
+		exited: map[int]chan struct{}{}, next: 4000, byUnit: map[string]int{}}
 	r.vmms = &fakeVMMs{r: r}
 	r.slots = &fakeSlots{r: r, counters: map[int]netslot.Counters{}, inbound: map[int]uint64{}}
 	r.agents = &fakeAgents{r: r}
@@ -140,11 +141,18 @@ func newRigWith(t *testing.T, cfg hostcfg.Config) *rig {
 			}
 		},
 	}
-	r.core = NewCore(r.deps)
-	r.core.statusWait = 50 * time.Millisecond
-	r.core.readyWait = 100 * time.Millisecond
-	t.Cleanup(r.core.Close)
+	r.core = r.newCore()
 	return r
+}
+
+// newCore makes a core over the rig's deps as Run starts one, its first reading taken
+func (r *rig) newCore() *Core {
+	c := NewCore(r.deps)
+	c.statusWait = 50 * time.Millisecond
+	c.readyWait = 100 * time.Millisecond
+	r.t.Cleanup(c.Close)
+	c.refresh(r.clock())
+	return c
 }
 
 func (r *rig) clock() time.Time {
@@ -163,9 +171,13 @@ func (r *rig) advance(d time.Duration) {
 // step logs one act of a fake and fails it when the rig is told to
 func (r *rig) step(name string) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.log = append(r.log, name)
-	if r.fail == name {
+	fail, hook := r.fail == name, r.onStep
+	r.mu.Unlock()
+	if hook != nil {
+		hook(name)
+	}
+	if fail {
 		return fmt.Errorf("fake %s failed", name)
 	}
 	return nil
@@ -355,6 +367,7 @@ type fakeCgroups struct {
 	r      *rig
 	mu     sync.Mutex
 	use    map[string]int64
+	useErr map[string]error
 	events map[string]cgroup.MemEvents
 	cpu    map[string]time.Duration
 	kvm    []int
@@ -374,7 +387,7 @@ func (g *fakeCgroups) Remove(_ cgroup.Scope) error {
 func (g *fakeCgroups) Use(path string) (int64, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.use[path], nil
+	return g.use[path], g.useErr[path]
 }
 
 func (g *fakeCgroups) Events(s cgroup.Scope) (cgroup.MemEvents, error) {
@@ -441,7 +454,7 @@ func (j *fakeJails) Make(_ jail.Spec) error {
 	return nil
 }
 
-func (j *fakeJails) Open(_ jail.Spec) (*os.File, int, error) {
+func (j *fakeJails) Open(spec jail.Spec) (*os.File, int, error) {
 	if err := j.r.step("open jail"); err != nil {
 		return nil, 0, err
 	}
@@ -449,7 +462,7 @@ func (j *fakeJails) Open(_ jail.Spec) (*os.File, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	return d, j.r.waiters.last(), nil
+	return d, j.r.waiters.pidOf(spec.ID), nil
 }
 
 func (j *fakeJails) Disk(_ *os.File, _ string, _ int) error {
@@ -485,6 +498,8 @@ type fakeWaiters struct {
 	status map[string]waiter.Status
 	exited map[int]chan struct{}
 	next   int
+	// byUnit is each scope's VMM pid, one past its waiter's
+	byUnit map[string]int
 }
 
 func (w *fakeWaiters) Spawn(s cgroup.Scope, _ []string, status, errFile *os.File,
@@ -501,14 +516,15 @@ func (w *fakeWaiters) Spawn(s cgroup.Scope, _ []string, status, errFile *os.File
 	defer w.mu.Unlock()
 	w.next++
 	w.exited[w.next+1] = make(chan struct{})
+	w.byUnit[s.Unit] = w.next + 1
 	return w.next, nil
 }
 
-// last is the newest VMM pid, one past its waiter's
-func (w *fakeWaiters) last() int {
+// pidOf is the VMM pid of the slot named name, which its jail's pid file would name
+func (w *fakeWaiters) pidOf(name string) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.next + 1
+	return w.byUnit[cgroup.VMScope(name, cgroup.Limits{}).Unit]
 }
 
 func (w *fakeWaiters) Status(path string) (waiter.Status, bool, error) {
@@ -603,6 +619,7 @@ func (f *fakeVMM) SetBalloon(ctx context.Context, mib int) error {
 type fakeSlots struct {
 	r        *rig
 	mu       sync.Mutex
+	readErr  error
 	counters map[int]netslot.Counters
 	inbound  map[int]uint64
 	allowed  []netip.Addr
@@ -634,7 +651,7 @@ func (s *fakeSlots) Teardown(_ netslot.Slot) error {
 func (s *fakeSlots) Read(sl netslot.Slot) (netslot.Counters, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.counters[sl.N], nil
+	return s.counters[sl.N], s.readErr
 }
 
 func (s *fakeSlots) ReadInbound() (map[int]uint64, error) {

@@ -10,8 +10,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/host/internal/waiter"
 )
 
-// end ends a VM as spec 3.9 says and tombstones its record, a second end waiting for the first
-// It never calls the VMM, so a paused or hung one ends the same, at is the end's time or now
+// end ends a VM without calling its VMM, so a paused or hung one ends alike (spec 3.9)
 func (c *Core) end(v *vm, reason string, evidence json.RawMessage, at time.Time) error {
 	c.mu.Lock()
 	if v.ending {
@@ -23,14 +22,33 @@ func (c *Core) end(v *vm, reason string, evidence json.RawMessage, at time.Time)
 	if v.timer != nil {
 		v.timer.Stop()
 	}
+	// at is the end's own time, as the waiter wrote it, or now
+	now := c.now()
+	if at.IsZero() || at.After(now) {
+		at = now
+	}
+	rec := v.rec
+	rec.State, rec.EndReason, rec.EndedAt = records.StateGone, reason, at.UTC()
+	rec.Paused, rec.LastPing = false, v.lastPing.UTC()
+	if v.lastPing.IsZero() {
+		rec.LastPing = time.Time{}
+	}
+	if len(evidence) > 0 {
+		rec.Evidence = evidence
+	}
+	v.rec = rec
 	c.mu.Unlock()
 	defer close(v.done)
+	var errs []error
+	// the tombstone reaches the disk before the kill, so a crash in the teardown keeps why (3.2)
+	if err := c.save(v); err != nil {
+		errs = append(errs, err)
+	}
 	// the VM's context ends its helpers and any VMM act in flight, so ops is free soon
 	v.cancel()
 	v.ops.Lock()
 	defer v.ops.Unlock()
 
-	var errs []error
 	sl := v.slot
 	if sl != nil && sl.made.scope {
 		// cgroup.kill ends Firecracker, its waiter and any jailer, with no pid trusted
@@ -44,9 +62,10 @@ func (c *Core) end(v *vm, reason string, evidence json.RawMessage, at time.Time)
 			errs = append(errs, err)
 		}
 	}
+	torn := true
 	if sl != nil {
 		if err := c.teardownSlot(sl); err != nil {
-			errs = append(errs, err)
+			errs, torn = append(errs, err), false
 		}
 	}
 	if v.thin != 0 {
@@ -57,38 +76,26 @@ func (c *Core) end(v *vm, reason string, evidence json.RawMessage, at time.Time)
 			c.mu.Unlock()
 		}
 	}
-	now := c.now()
-	if at.IsZero() || at.After(now) {
-		at = now
-	}
 	c.mu.Lock()
-	rec := v.rec
-	rec.State, rec.EndReason, rec.EndedAt = records.StateGone, reason, at.UTC()
-	rec.Paused, rec.LastPing = false, v.lastPing.UTC()
-	if v.lastPing.IsZero() {
-		rec.LastPing = time.Time{}
-	}
 	if sl != nil {
-		rec.SlotFreedAt = now.UTC()
-	}
-	if len(evidence) > 0 {
-		rec.Evidence = evidence
-	}
-	v.rec = rec
-	delete(c.vms, rec.ID)
-	delete(c.inflight, rec.ID)
-	if sl != nil {
-		if len(errs) > 0 {
+		v.rec.SlotFreedAt = c.now().UTC()
+		if torn {
+			delete(c.held, sl.n)
+		} else {
 			// the number stays held until a sweep finishes the teardown
 			c.leftovers = append(c.leftovers, sl)
-		} else {
-			delete(c.held, sl.n)
 		}
 	}
+	delete(c.vms, v.id)
+	delete(c.inflight, v.id)
 	c.mu.Unlock()
 	v.readyOnce.Do(func() { close(v.ready) })
-	if err := c.d.Records.Put(rec); err != nil {
+	if err := c.save(v); err != nil {
 		errs = append(errs, err)
+		// the sweep writes it until the disk takes it, meanwhile reads answer it
+		c.mu.Lock()
+		c.tombs[v.id] = v
+		c.mu.Unlock()
 	}
 	return errors.Join(errs...)
 }
@@ -106,7 +113,7 @@ func (c *Core) watch(v *vm) {
 		}
 		deadline := time.Now().Add(c.statusWait)
 		for {
-			st, ok, err := c.d.Waiters.Status(c.d.Records.ExitPath(v.rec.ID))
+			st, ok, err := c.d.Waiters.Status(c.d.Records.ExitPath(v.id))
 			if ok && err == nil {
 				c.vmmEnded(v, &st)
 				return

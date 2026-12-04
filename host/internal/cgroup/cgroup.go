@@ -406,7 +406,10 @@ var KVMThreadPrefixes = []string{"kvm-pit/", "kvm-nx-lpage-recovery-"}
 // procDir is where KVMThreads lists processes, a variable for the test
 var procDir = "/proc"
 
-// KVMThreads lists the kernel threads KVM made for VMs, by name, which a VM's create diffs
+// pfKthread is PF_KTHREAD of a task's flags, which no user process can set on itself
+const pfKthread = 0x00200000
+
+// KVMThreads lists KVM's kernel threads by name and PF_KTHREAD, a user process never counting
 func KVMThreads() ([]int, error) {
 	es, err := os.ReadDir(procDir)
 	if err != nil {
@@ -423,15 +426,35 @@ func KVMThreads() ([]int, error) {
 			continue
 		}
 		name := strings.TrimSpace(string(b))
-		for _, p := range KVMThreadPrefixes {
-			if strings.HasPrefix(name, p) {
-				out = append(out, pid)
-				break
-			}
+		if !slices.ContainsFunc(KVMThreadPrefixes, func(p string) bool {
+			return strings.HasPrefix(name, p)
+		}) || !kernelThread(filepath.Join(procDir, e.Name(), "stat")) {
+			continue
 		}
+		out = append(out, pid)
 	}
 	slices.Sort(out)
 	return out, nil
+}
+
+// kernelThread reads a task's stat and says whether its flags carry PF_KTHREAD
+func kernelThread(stat string) bool {
+	b, err := os.ReadFile(stat)
+	if err != nil {
+		return false
+	}
+	// the name in parentheses may hold spaces and parentheses, the fields follow the last one
+	i := bytes.LastIndexByte(b, ')')
+	if i < 0 {
+		return false
+	}
+	// state, ppid, pgrp, session, tty_nr, tpgid, then flags
+	f := strings.Fields(string(b[i+1:]))
+	if len(f) < 7 {
+		return false
+	}
+	flags, err := strconv.ParseUint(f[6], 10, 64)
+	return err == nil && flags&pfKthread != 0
 }
 
 // AddThreads moves each process, such as a VM's kvm-pit kernel thread, into the group

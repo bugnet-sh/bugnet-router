@@ -7,14 +7,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/ctl"
 	"github.com/bugnet-sh/bugnet-router/host/internal/logdrain"
 	"github.com/bugnet-sh/bugnet-router/host/internal/records"
 )
 
-// ServeLogs listens on path for the log drain, accepting the drainUID alone (S5, R28)
-// Each drain that connects gets every live VM's pipes, a new VM's pipes go to the current one
+// ServeLogs serves the drain on path to drainUID alone, passing it every live VM's pipes (R28)
 func (c *Core) ServeLogs(ctx context.Context, path string, drainUID int) error {
 	if fi, err := os.Lstat(path); err == nil {
 		if fi.Mode()&os.ModeSocket == 0 {
@@ -81,20 +81,36 @@ func (c *Core) passAll() {
 	}
 }
 
-// passLogs sends a VM's two pipe read ends to the drain, a failed send dropping the drain
+// passLogs sends a VM's pipe read ends to the drain, one that stalls past passWait is dropped
 func (c *Core) passLogs(id string, sl *slot) {
-	if !records.ValidID(id) || sl.fifos[0] == nil || sl.fifos[1] == nil {
+	if !records.ValidID(id) {
 		return
 	}
 	c.logMu.Lock()
 	defer c.logMu.Unlock()
-	if c.drain == nil {
+	if c.drain == nil || sl.fifos[0] == nil || sl.fifos[1] == nil {
 		return
 	}
-	err := errors.Join(logdrain.Pass(c.drain, id, logdrain.PipeLog, sl.fifos[0]),
-		logdrain.Pass(c.drain, id, logdrain.PipeMetrics, sl.fifos[1]))
+	err := c.drain.SetWriteDeadline(time.Now().Add(c.passWait))
+	if err == nil {
+		err = errors.Join(logdrain.Pass(c.drain, id, logdrain.PipeLog, sl.fifos[0]),
+			logdrain.Pass(c.drain, id, logdrain.PipeMetrics, sl.fifos[1]))
+	}
 	if err != nil {
+		// a new drain gets every live VM's pipes again when it connects
 		_ = c.drain.Close()
 		c.drain = nil
+	}
+}
+
+// closePipes closes a slot's pipe read ends, never during a pass of them
+func (c *Core) closePipes(sl *slot) {
+	c.logMu.Lock()
+	defer c.logMu.Unlock()
+	for i, f := range sl.fifos {
+		if f != nil {
+			_ = f.Close()
+			sl.fifos[i] = nil
+		}
 	}
 }

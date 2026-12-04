@@ -50,8 +50,7 @@ func StartLine(budget int64, percent int) int64 {
 	return budget * int64(percent) / 100
 }
 
-// Free is MemAvailable less the template page cache memory.min keeps, at most the budget (R26)
-// MemAvailable counts protected template pages as free, so the floor and reclaim read this
+// Free is MemAvailable less the template cache memory.min keeps, at most the budget (R26)
 func Free(r Reading, a hostcfg.Admission) int64 {
 	return r.MemAvailableMiB - min(max(r.TemplatesMiB, 0), a.TemplateBudgetMiB)
 }
@@ -217,8 +216,7 @@ func CgroupUse(dir string) (int64, error) {
 // readFile reads a cgroup file, a variable so a test can answer ENODEV
 var readFile = os.ReadFile
 
-// readCgroupFile reads one file of a cgroup, or answers gone once the cgroup itself is gone
-// ENODEV is a cgroup removed between the open and the read (R26)
+// readCgroupFile reads one file of a cgroup, gone once the cgroup is, ENODEV included (R26)
 func readCgroupFile(dir, name string) (raw []byte, gone bool, err error) {
 	raw, err = readFile(filepath.Join(dir, name))
 	if errors.Is(err, syscall.ENODEV) {
@@ -245,14 +243,13 @@ func UsedMiB(dirs []string) (int64, error) {
 	return ceilMiB(total), nil
 }
 
-// TemplatesMiB is what the files under dir take on disk, holes left out, rounded up to a MiB
-// Symbolic links are not followed, and a file removed during the walk counts nothing
-// A root that is no real folder, such as a link to one, is an error (R26)
+// TemplatesMiB is what the files under dir take on disk in MiB, holes out, links not followed
 func TemplatesMiB(dir string) (int64, error) {
 	fi, err := os.Lstat(dir)
 	if err != nil {
 		return 0, err
 	}
+	// a root that is no real folder, such as a link to one, fails closed (R26)
 	if !fi.IsDir() {
 		return 0, fmt.Errorf("templates root %s is not a folder", dir)
 	}

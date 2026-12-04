@@ -22,7 +22,7 @@ import (
 func (c *Core) Create(ctx context.Context, cl Caller,
 	req *hostv1.CreateVMRequest) (records.Record, error) {
 	id := records.VMID(cl.Identity.Name, cl.Identity.Deployment, req.GetKey())
-	if rec, ok, err := c.d.Records.Get(id); err != nil {
+	if rec, ok, err := c.stored(id); err != nil {
 		return records.Record{}, err
 	} else if ok {
 		return rec, nil
@@ -37,7 +37,7 @@ func (c *Core) Create(ctx context.Context, cl Caller,
 		defer c.mu.Unlock()
 		return v.rec, nil
 	}
-	if err := c.d.Records.Put(v.rec); err != nil {
+	if err := c.save(v); err != nil {
 		c.unadmit(v, a.slot, a.n)
 		return records.Record{}, err
 	}
@@ -46,7 +46,7 @@ func (c *Core) Create(ctx context.Context, cl Caller,
 	if err := c.build(bctx, v, a); err != nil {
 		_ = c.end(v, records.EndCreateFailed, nil, time.Time{})
 		return records.Record{}, Refuse(hostv1.RefusalCode_REFUSAL_CODE_CREATE_FAILED,
-			"the create of %s failed and left nothing: %v", id, err)
+			"the create of %s failed: %v", id, err)
 	}
 	c.mu.Lock()
 	rec := v.rec
@@ -120,7 +120,7 @@ func (c *Core) admit(cl Caller, id string, req *hostv1.CreateVMRequest) (admitte
 		c.held[a.n] = true
 	}
 	vctx, cancel := context.WithCancel(context.Background())
-	a.vm = &vm{size: size, way: memory.WayOf(c.cfg.Admission.ShareTemplate), ctx: vctx,
+	a.vm = &vm{id: id, size: size, way: memory.WayOf(c.cfg.Admission.ShareTemplate), ctx: vctx,
 		cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}),
 		wake: make(chan struct{}, 1), active: now,
 		rec: records.Record{ID: id, Key: req.GetKey(), Deployment: cl.Identity.Deployment,
@@ -158,8 +158,8 @@ func (c *Core) quotaLocked(cl Caller, size hostcfg.Size) error {
 func (c *Core) unadmit(v *vm, sl *slot, n int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.vms, v.rec.ID)
-	delete(c.inflight, v.rec.ID)
+	delete(c.vms, v.id)
+	delete(c.inflight, v.id)
 	if sl != nil {
 		c.pool[sl.size.Name] = append(c.pool[sl.size.Name], sl)
 	} else if n >= 0 {
@@ -194,11 +194,13 @@ func (c *Core) build(ctx context.Context, v *vm, a admitted) error {
 	v.rec.Jail, v.rec.Cgroup = sl.spec.Root(), sl.scope.Rel()
 	v.rec.PID, v.rec.PIDStartTime = sl.pid, sl.start
 	c.mu.Unlock()
-	if err := c.d.Records.BindSlotFiles(sl.name, v.rec.ID); err != nil {
+	if err := c.d.Records.BindSlotFiles(sl.name, v.id); err != nil {
 		return err
 	}
+	c.mu.Lock()
 	sl.bound = true
-	c.passLogs(v.rec.ID, sl)
+	c.mu.Unlock()
+	c.passLogs(v.id, sl)
 
 	thin, dev, err := c.d.Disks.Snapshot(a.thin)
 	if err != nil {
@@ -237,12 +239,16 @@ func (c *Core) build(ctx context.Context, v *vm, a admitted) error {
 	now = c.now()
 	c.mu.Lock()
 	life := v.rec.ExpiresAt.Sub(v.rec.CreatedAt)
-	v.rec.CreatedAt, v.rec.ExpiresAt = now.UTC(), now.Add(life).UTC()
+	expires := now.Add(life)
+	// the life counts from now, unless that passes the drain_by its admission held to
+	if !admit.FitsDrain(now, c.drainByLocked(now), life) {
+		expires = v.rec.ExpiresAt
+	}
+	v.rec.CreatedAt, v.rec.ExpiresAt = now.UTC(), expires.UTC()
 	v.rec.State, v.rec.LastPing = records.StateRunning, now.UTC()
 	v.lastPing, v.heard, v.active = now, now, now
-	rec := v.rec
 	c.mu.Unlock()
-	if err := c.d.Records.Put(rec); err != nil {
+	if err := c.save(v); err != nil {
 		return err
 	}
 	v.readyOnce.Do(func() { close(v.ready) })

@@ -96,8 +96,7 @@ func (c *Core) slotName(n int) (string, error) {
 	return fmt.Sprintf("bn%d-%s", n, hex.EncodeToString(b)), nil
 }
 
-// buildSlot makes slot n for size, netns, jail, scope, waiter, Firecracker and log pipes
-// On a failure it answers the slot as far as it got, for the caller to tear down
+// buildSlot makes slot n for size, on a failure answering what it made for the caller to tear down
 func (c *Core) buildSlot(ctx context.Context, n int, size hostcfg.Size) (_ *slot, err error) {
 	name, err := c.slotName(n)
 	if err != nil {
@@ -218,8 +217,7 @@ func (c *Core) dropSlot(sl *slot) {
 	delete(c.held, sl.n)
 }
 
-// teardownSlot ends the slot's processes and removes each part it made, in order
-// The kill comes first, so no VMM holds the jail's binds or the netns while they go
+// teardownSlot kills the slot's processes first, then removes each part it made, in order
 func (c *Core) teardownSlot(sl *slot) error {
 	var errs []error
 	if sl.made.scope {
@@ -248,12 +246,7 @@ func (c *Core) teardownSlot(sl *slot) error {
 			sl.made.scope = false
 		}
 	}
-	for i, f := range sl.fifos {
-		if f != nil {
-			_ = f.Close()
-			sl.fifos[i] = nil
-		}
-	}
+	c.closePipes(sl)
 	if sl.dir != nil {
 		_ = sl.dir.Close()
 		sl.dir = nil

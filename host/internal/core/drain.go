@@ -34,11 +34,11 @@ func (c *Core) drainByLocked(now time.Time) time.Time {
 }
 
 // updateWindow sets the window's drain_by on the core's own sweep, no router poll needed (8.5)
-// A fact it cannot read counts as a pending fix, so sales shrink rather than cross a reboot
 func (c *Core) updateWindow(now time.Time) {
 	if c.d.Facts == nil {
 		return
 	}
+	// a fact it cannot read counts as a pending fix, so sales shrink rather than cross a reboot
 	reboot, err := c.d.Facts.RebootRequired()
 	if err != nil {
 		reboot = true
