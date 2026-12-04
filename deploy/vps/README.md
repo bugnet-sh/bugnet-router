@@ -6,7 +6,7 @@ Secrets are made and kept on the VPS only; the Mac never makes, reads or prints 
 | File | What it is |
 | --- | --- |
 | `ship.sh` | Mac side: builds linux/amd64 binaries, renders the maps, copies the bundle, runs `deploy.sh` |
-| `deploy.sh` | VPS side, as root: `keys`, `mtls`, a deploy, `x402-index` |
+| `deploy.sh` | VPS side, as root: `keys`, `mtls`, `mtls-host`, a deploy, `x402-index` |
 | `check.sh` | The deploy check, installed as `/opt/bugnet/check.sh` |
 | `bugnet-ops` | `bugnet-dev` as `bugnet-router` with the router's env, `/usr/local/bin/bugnet-ops` |
 | `config/` | The production settings: router, edge, secrets route, sessions, SSH gateway, egress |
@@ -87,6 +87,11 @@ the edge starts, since the edge needs it. The edge, the secrets route, the sessi
 egress take theirs by TLS-ALPN-01 through the split; `deploy.sh` opens each name once after a
 deploy so they are issued before `bugnet-certs` checks them.
 
+`bugnet-certs` also keeps the pair of `h1.hosts.bugnet.sh`, a `remote` name in `names.toml` that
+the self daemon's relay answers on the server, never this VPS. DNS-01 needs no A record for it.
+`deploy.sh` makes its directory `/var/lib/bugnet-certs/self-h1` (`REMOTE_CERT_DIRS`), setgid
+`bugnet-certs`. The pair is for the server (spec 5.2), never served here.
+
 ## 5. Keys made once (DP 15.5)
 
 `ship.sh --keys` runs `deploy.sh keys` on the VPS. It makes, once each:
@@ -114,6 +119,7 @@ Back up `/etc/bugnet/keys/` off the VPS, encrypted. The SSH host key must never 
 | `ssh.env` | `BUGNET_SSH_TOKEN` | `deploy.sh keys` |
 | `egress.env` | `BUGNET_EGRESS_TOKEN`, `BUGNET_EGRESS_FETCH_TOKEN` | `deploy.sh keys` |
 | `certs.env` | `CF_DNS_API_TOKEN` | The founder (DP 15.8 step 3) |
+| `router.env` | `SELF_HEARTBEAT_URL`, while `self` is in `providers` | The founder's outside heartbeat check (decision 12.12 a), by hand |
 | `payments.env` | `BUGNET_X402_TLS_KEY` | `deploy.sh mtls`; the rest is Payments' own |
 | `payments.env` | `BUGNET_PAYMENTS_ROUTER_TOKEN` | The router's value, copied below |
 | `gateway.env` | `BUGNET_INTERNAL_TOKEN` | The router's value, copied below |
@@ -201,6 +207,28 @@ sessions 1 minute, egress 5 minutes, router-api up to 31 minutes, the SSH gatewa
 `router-worker` restarts, and River retries its jobs. A new instance that never gets ready stops
 every new instance, and the old ones keep serving. A failed `check.sh` fails the deploy. To go
 back: `cd ~/bugnet-deploy/<old version> && sudo ./deploy.sh <old version> ./bin`.
+
+Before any change, `deploy.sh` compares the installed `/etc/bugnet/router.toml`'s `providers`
+with the bundle's. When the bundle drops one, it counts that provider's placements that are not
+`terminated` (those still placing on it included) with `psql` as `postgres` on the local
+socket, and stops naming the provider while any is live: without it in `providers` the router
+can neither reach nor end them (spec 8.2). Drain the provider first or fix forward. When nothing
+is dropped it runs no query and never calls router-api, so a rollback works during a router-api
+outage. A count that fails also stops the deploy. Only bundles from this change on carry the
+guard, so a rollback to an older bundle runs without it.
+
+While `self` is in `providers`, the deploy also needs `SELF_HEARTBEAT_URL` in `router.env` and
+the router's pair for the self daemon, which `deploy.sh mtls-host` installs from the `vps`
+folder of `bugnet-dev mtls init --host` (router README, "mTLS for the self daemon"):
+
+```sh
+scp -P <port> -r ~/bugnet-host-mtls/vps <admin>@<IPv4>:self-mtls
+ssh -t -p <port> <admin>@<IPv4> sudo ~/bugnet-deploy/<version>/deploy.sh mtls-host self-mtls
+```
+
+It installs `/etc/bugnet/self-ca.pem` and `/etc/bugnet/self-client.pem` root 0644 and
+`/etc/bugnet/keys/self-client-key.pem` root 0600, then deletes that copy of the key. router-api
+and router-worker read them as they start, so a new pair takes a deploy of the current version.
 
 Settings live in `config/`, so a settings change is a commit and a ship, never an edit on the
 VPS. The previous copy of each changed file is kept in `/etc/bugnet/previous/`. Operator commands:

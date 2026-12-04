@@ -14,7 +14,8 @@
 // orders through the API, and simulate replays the start samples it reads from
 // BUGNET_DATABASE_URL. deploy maps renders the VPS's HAProxy and bugnet-certs files from
 // deploy/vps. mtls init makes the internal CA and the egress to Payments certificate pairs, renews
-// them for their existing keys, or makes a development set. image scan checks a payload or an
+// them for their existing keys, or makes a development set, and with --host makes the self
+// daemon's CA and pairs, renewed with new keys. image scan checks a payload or an
 // image for secrets, image build and check make and test the base image artifacts on each
 // provider, and image retire and use read OperatorService before they delete.
 package main
@@ -210,6 +211,12 @@ const usage = `usage: bugnet-dev [--config FILE] <command> [flags]
                                          renew both certificates for their existing keys
   mtls init --dev --out DIR              a development CA and both pairs flat in DIR, the CA
                                          key not kept
+  mtls init --host --out DIR [--state DIR] [--renew]
+                                         make the self daemon's CA, kept in --state, and the
+                                         router's, the daemon's and the live tests' pairs in
+                                         DIR/vps, DIR/server and DIR/dev, printing each
+                                         certificate's SHA-256 for host.toml; --renew makes
+                                         new key pairs under the kept CA
 
 Settings
   --config FILE             router settings file, default config/dev.toml, read only by commands

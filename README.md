@@ -1778,7 +1778,7 @@ runbook: `ship.sh` on the Mac, `deploy.sh`, `check.sh` and `bugnet-ops` on the V
 
 | Path | What it holds |
 | --- | --- |
-| `names.toml` | Every public name on 443, `exact` or `suffix`, its backend, production and dev |
+| `names.toml` | Every public name on 443, `exact` or `suffix`, its backend, production and dev, and each `remote` name whose pair the VPS keeps |
 | `site.toml` | The VPS's addresses and the founder's answers, decoded strictly |
 | `haproxy.cfg.tmpl` | DP 15.2's config, its bind lines and optional frontends from `site.toml` |
 
@@ -1798,19 +1798,24 @@ It writes six files into `DIR`:
 | `haproxy.cfg` | `/etc/haproxy/` | DP 15.2's config |
 | `certs.toml` | `/etc/bugnet/` | `bugnet-certs` settings, each suffix's wildcard, its DNS host |
 | `certs-staging.toml` | `/etc/bugnet/` | The same against Let's Encrypt staging |
-| `deploy.env` | Read by `front.sh`, `deploy.sh` | The SSH ports, the wildcard directories, `gateway_users` |
+| `deploy.env` | Read by `front.sh`, `deploy.sh` | The SSH ports, the wildcard and remote directories, `gateway_users` |
 
 - A new public name is one line in `names.toml`. A suffix line names its certificate directory
   under `/var/lib/bugnet-certs/` with `cert`.
+- A `remote` line, production only, is a name another server answers, such as the self
+  daemon's relay `h1.hosts.bugnet.sh` (cert `self-h1`). It has no backend and is in no map.
+  `bugnet-certs` keeps its pair by DNS-01 like a wildcard, in `certs.toml` and the staging file,
+  and `deploy.env`'s `REMOTE_CERT_DIRS` names its directory, which `deploy.sh` makes setgid
+  `bugnet-certs`.
 - A staging pair goes under `/var/lib/bugnet-certs/staging/`, never into a live directory. A
   staging certificate that is not yet due would keep the real one from being issued.
 - `--front` writes the dev front's files. `haproxy.cfg` has no `frontend ssh`, since port 22
   waits for the production deploy. The `bugnet-certs` files hold the dev wildcard only, with
   `cert_metrics = []`, since no edge runs on the VPS then.
 - It refuses, naming the key or the line: an unknown key in either file, a name that is not a
-  lowercase host name, an unknown kind or backend, a name listed twice as one kind, a suffix
-  without `cert`, an address of the wrong family, an admin SSH port of 80, 443 or 2200, and an
-  empty `ipv4`.
+  lowercase host name, an unknown kind or backend, a name listed twice as one kind, a suffix or
+  remote name without `cert`, a remote name with a backend, in the dev set or also answered here,
+  an address of the wrong family, an admin SSH port of 80, 443 or 2200, and an empty `ipv4`.
 
 ### The founder's answers
 
@@ -1964,6 +1969,43 @@ under the names egress and Payments read by default: `internal-ca.pem`, `egress-
 `egress_x402_client_key` (0600), `x402-server.pem` and `payments.env.add` (0600). DIR serves as
 egress's `$CREDENTIALS_DIRECTORY`. The development CA key is not kept, so each run makes a new CA
 and replaces the five files. `--dev` takes no `--state`, `--renew` or `--from`.
+
+### mTLS for the self daemon
+
+The router calls the self daemon over mutual TLS 1.3 (spec 7.4). Its CA is separate from the
+internal CA above, made offline the same way, its key kept on the Mac:
+
+```sh
+bin/bugnet-dev mtls init --host --out "$HOME/bugnet-host-mtls"
+bin/bugnet-dev mtls init --host --renew --out "$HOME/bugnet-host-mtls-2027"
+```
+
+| Key | Curve | Life | Name and use |
+| --- | --- | --- | --- |
+| Host CA | ECDSA P-256 | 10 years | CA only, `host-ca.key` and `host-ca.pem` kept in `--state` |
+| `self-client` | ECDSA P-256 | 1 year | SAN `self-client`, client auth, the production router |
+| `host-server` | ECDSA P-256 | 1 year | SAN `h1.hosts.bugnet.sh`, server auth, the daemon |
+| `dev-client` | ECDSA P-256 | 1 year | SAN `dev-client`, client auth, the live tests from the Mac |
+
+`init --host` refuses when `--state` already holds a host CA. Under `--out` it writes one folder
+per machine, each folder 0700 with the CA certificate `host-ca.pem` (0644), the pair's
+certificate (0644) and its key `<name>-key.pem` (0600):
+
+| Folder | Pair | Goes to |
+| --- | --- | --- |
+| `vps/` | `self-client` | The VPS, with `sudo deploy.sh mtls-host <vps folder>` |
+| `server/` | `host-server` | The server, for the daemon's TLS listener |
+| `dev/` | `dev-client` | Stays on the Mac for the live tests |
+
+It prints each path it wrote, `cert_sha256.<name>=` for the CA and each pair, which is the
+certificate's SHA-256 over its DER and the pin `host.toml` holds as `cert_sha256`, `not_after=`,
+and a `delete_once_copied=` line for the two keys that leave the Mac. It never prints a key.
+
+Nothing can revoke a certificate the CA signed, so the daemon trusts a client by its pin. A
+renewal makes new key pairs rather than signing the old keys again: `--host --renew` reads the
+kept CA, refuses one that has expired, and writes all three folders again with new pins. Each new
+pin goes into `host.toml` and ships with the daemon's settings; the old certificates stop working
+then. `--host` takes no `--dev` or `--from`.
 
 ## The x402 local run
 

@@ -35,7 +35,8 @@ type site struct {
 	GatewayUsers []string `toml:"gateway_users"`
 }
 
-// publicName is one line of deploy/vps/names.toml
+// publicName is one line of deploy/vps/names.toml. A remote name is one another server answers,
+// whose pair bugnet-certs keeps here by DNS-01, so it has no backend and no map line
 type publicName struct {
 	Name    string `toml:"name"`
 	Kind    string `toml:"kind"`
@@ -207,7 +208,7 @@ func haproxyConfig(s site, front bool) (string, error) {
 	return b.String(), nil
 }
 
-// certsSettings is bugnet-certs' settings file for the wildcards of wild
+// certsSettings is bugnet-certs' settings file for the wildcards and remote names of wild
 func certsSettings(s site, wild []publicName, staging, front bool) string {
 	var b strings.Builder
 	directory := acmeProduction
@@ -224,10 +225,16 @@ func certsSettings(s site, wild []publicName, staging, front bool) string {
 		b.WriteString("cert_metrics = []\n")
 	}
 	for _, p := range wild {
-		if p.Kind == "suffix" {
-			fmt.Fprintf(&b, "\n[[certificates]]\nnames = [%s]\ndir = %s\n",
-				strconv.Quote("*."+p.Name), strconv.Quote(certDir(p.Cert, staging)))
+		name := p.Name
+		switch p.Kind {
+		case "suffix":
+			name = "*." + p.Name
+		case "remote":
+		default:
+			continue
 		}
+		fmt.Fprintf(&b, "\n[[certificates]]\nnames = [%s]\ndir = %s\n", strconv.Quote(name),
+			strconv.Quote(certDir(p.Cert, staging)))
 	}
 	return b.String()
 }
@@ -258,26 +265,27 @@ func quoted(list []string) string {
 
 // deployEnv holds what front.sh needs from site.toml and names.toml, one KEY=value a line
 func deployEnv(s site, n names, front bool) string {
-	dirs := func(set []publicName, staging bool) string {
+	dirs := func(set []publicName, staging bool, kinds ...string) string {
 		var out []string
 		for _, p := range set {
-			if p.Kind == "suffix" {
+			if slices.Contains(kinds, p.Kind) {
 				out = append(out, certDir(p.Cert, staging))
 			}
 		}
 		return strings.Join(out, " ")
 	}
-	production, staging := dirs(n.Production, false), dirs(n.Dev, true)
+	production, remote := dirs(n.Production, false, "suffix"), dirs(n.Production, false, "remote")
+	staging := dirs(n.Dev, true, "suffix", "remote")
 	if front {
-		production = ""
+		production, remote = "", ""
 	} else {
-		staging = dirs(slices.Concat(n.Production, n.Dev), true)
+		staging = dirs(slices.Concat(n.Production, n.Dev), true, "suffix", "remote")
 	}
 	return fmt.Sprintf("# What front.sh and deploy.sh read, from names.toml and site.toml\n"+
-		"ADMIN_SSH_PORT=%d\nPRODUCTION_CERT_DIRS=%s\nDEV_CERT_DIRS=%s\nSTAGING_CERT_DIRS=%s\n"+
-		"SSH_GATEWAY_PORT=%d\nGATEWAY_USERS=%s\n",
-		s.AdminSSHPort, production, dirs(n.Dev, false), staging, s.SSHGatewayPort,
-		strings.Join(s.GatewayUsers, " "))
+		"ADMIN_SSH_PORT=%d\nPRODUCTION_CERT_DIRS=%s\nREMOTE_CERT_DIRS=%s\nDEV_CERT_DIRS=%s\n"+
+		"STAGING_CERT_DIRS=%s\nSSH_GATEWAY_PORT=%d\nGATEWAY_USERS=%s\n",
+		s.AdminSSHPort, production, remote, dirs(n.Dev, false, "suffix"), staging,
+		s.SSHGatewayPort, strings.Join(s.GatewayUsers, " "))
 }
 
 /* Deploy settings files */
@@ -411,35 +419,52 @@ func loadNames(path string) (names, error) {
 func (n names) check() error {
 	seen := map[string]bool{}
 	certs := map[string]bool{}
+	// served and remote hold the names this VPS answers and those another server answers
+	served, remote := map[string]bool{}, map[string]bool{}
 	for _, set := range []struct {
 		name  string
 		lines []publicName
 	}{{"production", n.Production}, {"dev", n.Dev}} {
 		for i, p := range set.lines {
 			at := fmt.Sprintf("%s entry %d", set.name, i+1)
+			paired := p.Kind == "suffix" || p.Kind == "remote"
 			switch {
 			case !hostname.Valid(p.Name):
 				return fmt.Errorf("%s: name must be a lowercase host name, with no * or "+
 					"leading dot", at)
-			case p.Kind != "exact" && p.Kind != "suffix":
-				return fmt.Errorf("%s: kind must be exact or suffix", at)
-			case !slices.Contains(sniBackends, p.Backend):
+			case p.Kind != "exact" && !paired:
+				return fmt.Errorf("%s: kind must be exact, suffix or remote", at)
+			case p.Kind == "remote" && p.Backend != "":
+				return fmt.Errorf("%s: a remote name has no backend, another server answers it",
+					at)
+			case p.Kind == "remote" && set.name != "production":
+				return fmt.Errorf("%s: a remote name is production only, since the dev front "+
+					"makes no directory for its pair", at)
+			case p.Kind != "remote" && !slices.Contains(sniBackends, p.Backend):
 				return fmt.Errorf("%s: backend must be one of %s", at,
 					strings.Join(sniBackends, ", "))
 			case seen[p.Kind+" "+p.Name]:
 				return fmt.Errorf("%s: %s is listed twice as %s", at, p.Name, p.Kind)
+			case p.Kind == "remote" && served[p.Name], p.Kind != "remote" && remote[p.Name]:
+				return fmt.Errorf("%s: %s is both a remote name and one this VPS answers", at,
+					p.Name)
 			case p.Kind == "exact" && p.Cert != "":
-				return fmt.Errorf("%s: cert is only for a suffix", at)
-			case p.Kind == "suffix" && (!certName.MatchString(p.Cert) ||
+				return fmt.Errorf("%s: cert is only for a suffix or a remote name", at)
+			case paired && (!certName.MatchString(p.Cert) ||
 				slices.Contains(reservedCerts, p.Cert)):
-				return fmt.Errorf("%s: a suffix needs cert, its directory's name in lower "+
-					"case, not %s", at, strings.Join(reservedCerts, " or "))
-			case p.Kind == "suffix" && certs[p.Cert]:
+				return fmt.Errorf("%s: a suffix or a remote name needs cert, its directory's "+
+					"name in lower case, not %s", at, strings.Join(reservedCerts, " or "))
+			case paired && certs[p.Cert]:
 				return fmt.Errorf("%s: cert %s is used twice", at, p.Cert)
 			}
 			seen[p.Kind+" "+p.Name] = true
-			if p.Kind == "suffix" {
+			if paired {
 				certs[p.Cert] = true
+			}
+			if p.Kind == "remote" {
+				remote[p.Name] = true
+			} else {
+				served[p.Name] = true
 			}
 		}
 	}
