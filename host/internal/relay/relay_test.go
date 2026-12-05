@@ -21,7 +21,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/netip"
+	"net/textproto"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1252,12 +1255,14 @@ func TestHeaderScanEndsWhereGoDoes(t *testing.T) {
 		checkScan(t, []byte(s))
 	}
 	// the body after the last answer's blank line is not header, and the 1xx before it is
-	head := "HTTP/1.1 103 Early Hints\r\nLink: </a>, </b>\r\n\r\nHTTP/1.1 200 OK\r\nX: a\r\n\r\n"
+	final := "HTTP/1.1 200 OK\r\nX: a\r\n\r\n"
+	head := "HTTP/1.1 103 Early Hints\r\nLink: </a>, </b>\r\n\r\n" + final
 	var s headerScan
 	n, lines, commas := s.feed([]byte(head + "body\n\n,,\n"))
-	if !s.done || n != len(head) || lines != 6 || commas != 1 {
-		t.Errorf("the scan took %d bytes, %d lines and %d commas (done %v), want %d, 6 and 1",
-			n, lines, commas, s.done, len(head))
+	if !s.done || n != len(head) || lines != 6 || commas != 1 || s.last != len(final) {
+		t.Errorf("the scan took %d bytes, %d lines and %d commas, the last answer %d bytes "+
+			"(done %v), want %d, 6, 1 and %d", n, lines, commas, s.last, s.done, len(head),
+			len(final))
 	}
 }
 
@@ -1298,48 +1303,56 @@ func TestGateAnswerLinesJoinTheCharge(t *testing.T) {
 
 func TestGateAnswerKeepsItsBytesAndLinesOnceParsed(t *testing.T) {
 	rc, tokA, _ := twoVMs(t)
-	// three commas and two trailer keys, so the keys are kept and every comma comes back
+	// three commas and two trailer keys, so the keys and their joined value stay and commas go
 	head := "HTTP/1.1 200 OK\r\nBugnet-Gate-Response: 1\r\nSet-Cookie: jar=" +
 		strings.Repeat("h", 20<<10) + "\r\nContent-Type: text/event-stream\r\n" +
 		"Cache-Control: no-cache, no-store, must-revalidate\r\n" +
 		"Trailer: Grpc-Status, Grpc-Message\r\nTransfer-Encoding: chunked\r\n\r\n"
-	g := newScriptGate(t, head, "5\r\nhello\r\n")
-	g.release = make(chan struct{})
-	held := newBudget(1<<30, 1<<30)
-	front := httptest.NewServer(newHandler(rc, g.dial, held))
-	t.Cleanup(front.Close)
-	q, _ := http.NewRequest(http.MethodGet, front.URL+"/x", nil)
-	q.Header.Set(HeaderVM, vmA)
-	q.Header.Set(HeaderToken, tokA)
-	answered := make(chan *http.Response, 1)
-	go func() {
-		resp, err := front.Client().Do(q)
-		if err != nil {
-			t.Error(err)
-			close(answered)
-			return
-		}
-		answered <- resp
-	}()
-	waitFor(t, "the request at the gate", func() bool { return g.heads.Load() == 1 })
-	before := held.usedNow()
-	close(g.release)
-	resp, ok := <-answered
-	if !ok {
-		return
+	// a 103's bytes go once it is forwarded, and its lines stay for the map they grew
+	hints := "HTTP/1.1 103 Early Hints\r\nLink: </" + strings.Repeat("l", 200<<10) + ">\r\n" +
+		shortLines(10) + "\r\n"
+	for name, before := range map[string]string{"final alone": "", "after a 103": hints} {
+		t.Run(name, func(t *testing.T) {
+			g := newScriptGate(t, before+head, "5\r\nhello\r\n")
+			g.release = make(chan struct{})
+			held := newBudget(1<<30, 1<<30)
+			front := httptest.NewServer(newHandler(rc, g.dial, held))
+			t.Cleanup(front.Close)
+			q, _ := http.NewRequest(http.MethodGet, front.URL+"/x", nil)
+			q.Header.Set(HeaderVM, vmA)
+			q.Header.Set(HeaderToken, tokA)
+			answered := make(chan *http.Response, 1)
+			go func() {
+				resp, err := front.Client().Do(q)
+				if err != nil {
+					t.Error(err)
+					close(answered)
+					return
+				}
+				answered <- resp
+			}()
+			waitFor(t, "the request at the gate", func() bool { return g.heads.Load() == 1 })
+			charged := held.usedNow()
+			close(g.release)
+			resp, ok := <-answered
+			if !ok {
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			first := make([]byte, 5)
+			if _, err := io.ReadFull(resp.Body, first); err != nil || string(first) != "hello" {
+				t.Fatalf("the stream gave %q, %v", first, err)
+			}
+			// the final header's bytes, a field cost a line and a key, and the joined keys stay
+			want := int64(len(head) + (strings.Count(before+head, "\n")+2)*fieldCost +
+				len("Grpc-Status, Grpc-Message"))
+			if got := held.usedNow() - charged; got != want {
+				t.Errorf("the streaming answer holds %d bytes of the budget, want %d", got, want)
+			}
+			_ = resp.Body.Close()
+			waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+		})
 	}
-	defer func() { _ = resp.Body.Close() }()
-	first := make([]byte, 5)
-	if _, err := io.ReadFull(resp.Body, first); err != nil || string(first) != "hello" {
-		t.Fatalf("the stream gave %q, %v", first, err)
-	}
-	// the parse's share of the charge is back, the bytes and a field cost a line and a key stay
-	want := int64(len(head) + (strings.Count(head, "\n")+2)*fieldCost)
-	if got := held.usedNow() - before; got != want {
-		t.Errorf("the streaming answer holds %d bytes of the budget, want %d", got, want)
-	}
-	_ = resp.Body.Close()
-	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
 }
 
 func TestBodyReadWithTheHeaderHoldsNothing(t *testing.T) {
@@ -1392,9 +1405,15 @@ func TestGateAnswerTrailerKeys(t *testing.T) {
 	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		grpc := q.URL.Path == "/grpc"
 		keys := []string{"Grpc-Status", "Grpc-Message"}
-		if !grpc {
-			n, _ := strconv.Atoi(strings.TrimPrefix(q.URL.Path, "/"))
+		if n, err := strconv.Atoi(q.FormValue("keys")); err == nil {
 			keys = strings.Split(trailerKeys(n), ", ")
+		}
+		if n, err := strconv.Atoi(q.FormValue("bytes")); err == nil {
+			keys = twoKeys(n)
+		}
+		if q.FormValue("hints") != "" {
+			w.Header().Set("Link", "</a>")
+			w.WriteHeader(http.StatusEarlyHints)
 		}
 		w.Header().Set("Bugnet-Gate-Response", "1")
 		w.Header().Set("Trailer", strings.Join(keys, ", "))
@@ -1411,9 +1430,15 @@ func TestGateAnswerTrailerKeys(t *testing.T) {
 	held := newBudget(1<<30, 1<<30)
 	front := httptest.NewServer(newHandler(rc, toGate(gate), held))
 	t.Cleanup(front.Close)
+	var hints atomic.Int64
+	trace := &httptrace.ClientTrace{Got1xxResponse: func(int, textproto.MIMEHeader) error {
+		hints.Add(1)
+		return nil
+	}}
 	get := func(path string) *http.Response {
 		t.Helper()
-		q, _ := http.NewRequest(http.MethodGet, front.URL+path, nil)
+		q, _ := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace),
+			http.MethodGet, front.URL+path, nil)
 		q.Header.Set(HeaderVM, vmA)
 		q.Header.Set(HeaderToken, tokA)
 		resp, err := front.Client().Do(q)
@@ -1436,17 +1461,32 @@ func TestGateAnswerTrailerKeys(t *testing.T) {
 		resp.Trailer.Get("Grpc-Message") != "v-Grpc-Message" {
 		t.Errorf("the gRPC answer's trailers reached the client as %v", resp.Trailer)
 	}
-	// 16 keys pass, and 17 are a bad answer that never reaches the client
-	for keys, want := range map[int]int{16: http.StatusOK, 17: http.StatusBadGateway} {
-		resp := get("/" + strconv.Itoa(keys))
+	// 16 keys of 1 KiB pass, and more keys or bytes are a bad answer that never reaches the client
+	for _, c := range []struct {
+		path       string
+		keys, want int
+	}{
+		{"/x?keys=16", 16, http.StatusOK},
+		{"/x?keys=17", 17, http.StatusBadGateway},
+		{"/x?bytes=" + strconv.Itoa(maxTrailerKeyBytes), 2, http.StatusOK},
+		{"/x?bytes=" + strconv.Itoa(maxTrailerKeyBytes+1), 2, http.StatusBadGateway},
+		{"/x?hints=1&keys=3", 3, http.StatusOK},
+		{"/x?hints=1&keys=17", 17, http.StatusBadGateway},
+		{"/x?hints=1&bytes=" + strconv.Itoa(maxTrailerKeyBytes+1), 2, http.StatusBadGateway},
+	} {
+		before := hints.Load()
+		resp := get(c.path)
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+		if hinted := hints.Load() > before; hinted != strings.Contains(c.path, "hints") {
+			t.Errorf("%s reached the client with a 103 %v", c.path, hinted)
+		}
 		marked := resp.Header.Get("Bugnet-Gate-Response") != ""
-		if resp.StatusCode != want || marked != (want == http.StatusOK) ||
-			want == http.StatusOK && len(resp.Trailer) != keys ||
-			want != http.StatusOK && string(body) != errTrailers.Error()+"\n" {
-			t.Errorf("an answer of %d trailer keys gave %d %q with the gate's mark %v and %d "+
-				"trailers, want %d", keys, resp.StatusCode, body, marked, len(resp.Trailer), want)
+		if resp.StatusCode != c.want || marked != (c.want == http.StatusOK) ||
+			c.want == http.StatusOK && len(resp.Trailer) != c.keys ||
+			c.want != http.StatusOK && string(body) != errTrailers.Error()+"\n" {
+			t.Errorf("%s gave %d %q with the gate's mark %v and %d trailers, want %d", c.path,
+				resp.StatusCode, body, marked, len(resp.Trailer), c.want)
 		}
 	}
 	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
@@ -1456,20 +1496,23 @@ func TestParsedChargesTheKeysItKeeps(t *testing.T) {
 	// a short header whose 16 keys cost more than its bytes and lines took while it was read
 	var b strings.Builder
 	b.WriteString("HTTP/1.1 200 OK\r\n")
+	size := 0
 	for i := range maxTrailerKeys {
 		fmt.Fprintf(&b, "Trailer: K%d\r\n", i)
+		size += len("K" + strconv.Itoa(i))
 	}
 	b.WriteString("Transfer-Encoding: chunked\r\n\r\n")
 	head := []byte(b.String())
 	lines := int64(bytes.Count(head, []byte{'\n'}))
 	took := answerParse*int64(len(head)) + fieldCost*lines
-	keep := int64(len(head)) + fieldCost*(lines+maxTrailerKeys)
+	// the proxy's Trailer value joins the keys with a comma and a space
+	keep := int64(len(head)) + fieldCost*(lines+maxTrailerKeys) + int64(size+2*(maxTrailerKeys-1))
 	roomy := newBudget(1<<30, 1<<30)
 	tg := &target{id: vmA, held: roomy}
 	if err := tg.read(head); err != nil {
 		t.Fatal(err)
 	}
-	if err := tg.parsed(maxTrailerKeys); err != nil || roomy.usedNow() != keep {
+	if err := tg.parsed(maxTrailerKeys, size); err != nil || roomy.usedNow() != keep {
 		t.Errorf("the parsed answer holds %d bytes (%v), want %d", roomy.usedNow(), err, keep)
 	}
 	// a share with room for the read but not the keys refuses the answer, and it stays refused
@@ -1478,7 +1521,7 @@ func TestParsedChargesTheKeysItKeeps(t *testing.T) {
 	if err := tt.read(head); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.parsed(maxTrailerKeys); !errors.Is(err, errVMFull) ||
+	if err := tt.parsed(maxTrailerKeys, size); !errors.Is(err, errVMFull) ||
 		!errors.Is(tt.readFailed(), errVMFull) || tight.usedNow() != took {
 		t.Errorf("past the share the keys gave %v, later reads %v, and the answer holds %d, "+
 			"want %v for both and %d", err, tt.readFailed(), tight.usedNow(), errVMFull, took)
@@ -1615,6 +1658,37 @@ func TestRefusalNeverWaitsForTheBody(t *testing.T) {
 	}
 }
 
+func TestRequestLetsGoOfItsHeaderAsItEnds(t *testing.T) {
+	rc, tokA, _ := twoVMs(t)
+	gate := httptest.NewServer(okGate)
+	t.Cleanup(gate.Close)
+	h := newHandler(rc, toGate(gate), newBudget(1<<30, 1<<30))
+	// Go's server keeps a request whose upload it cut short for 500 ms, so its bytes go first
+	for name, keys := range map[string]string{"refused": trailerKeys(17), "relayed": "K0"} {
+		q := httptest.NewRequest(http.MethodPost, "/x?q="+strings.Repeat("q", 100<<10),
+			strings.NewReader("body"))
+		q.Header.Set(HeaderVM, vmA)
+		q.Header.Set(HeaderToken, tokA)
+		q.Header.Set("Cookie", strings.Repeat("c", 100<<10))
+		q.Trailer = http.Header{}
+		for _, k := range strings.Split(keys, ", ") {
+			q.Trailer[k] = nil
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, q)
+		if want := map[string]int{"refused": http.StatusRequestHeaderFieldsTooLarge,
+			"relayed": http.StatusOK}[name]; rec.Code != want {
+			t.Errorf("%s: the request gave %d, want %d", name, rec.Code, want)
+		}
+		if q.Header != nil || q.Trailer != nil || q.Host != "" || q.RequestURI != "" ||
+			*q.URL != (url.URL{}) || q.Method != http.MethodPost || q.Proto != "HTTP/1.1" {
+			t.Errorf("%s: the ended request keeps %d fields, %d trailer keys, host %q, target "+
+				"of %d bytes and URL %q, method %q and proto %q", name, len(q.Header),
+				len(q.Trailer), q.Host, len(q.RequestURI), q.URL, q.Method, q.Proto)
+		}
+	}
+}
+
 func TestRequestTrailerKeys(t *testing.T) {
 	rc, tokA, _ := twoVMs(t)
 	var announced atomic.Int64
@@ -1627,8 +1701,16 @@ func TestRequestTrailerKeys(t *testing.T) {
 	held := newBudget(1<<30, 1<<30)
 	front := httptest.NewServer(newHandler(rc, toGate(gate), held))
 	t.Cleanup(front.Close)
-	cases := map[int]int{3: http.StatusOK, 17: http.StatusRequestHeaderFieldsTooLarge}
-	for keys, want := range cases {
+	for _, c := range []struct {
+		name string
+		keys []string
+		want int
+	}{
+		{"3 keys", strings.Split(trailerKeys(3), ", "), http.StatusOK},
+		{"17 keys", strings.Split(trailerKeys(17), ", "), http.StatusRequestHeaderFieldsTooLarge},
+		{"1 KiB of keys", twoKeys(maxTrailerKeyBytes), http.StatusOK},
+		{"a byte more", twoKeys(maxTrailerKeyBytes + 1), http.StatusRequestHeaderFieldsTooLarge},
+	} {
 		announced.Store(0)
 		lookups := rc.b.count("lookup " + vmA)
 		// a body of unknown length goes chunked, so the client announces the trailer keys
@@ -1637,7 +1719,7 @@ func TestRequestTrailerKeys(t *testing.T) {
 		q.Header.Set(HeaderVM, vmA)
 		q.Header.Set(HeaderToken, tokA)
 		q.Trailer = http.Header{}
-		for _, k := range strings.Split(trailerKeys(keys), ", ") {
+		for _, k := range c.keys {
 			q.Trailer[k] = nil
 		}
 		resp, err := front.Client().Do(q)
@@ -1648,24 +1730,24 @@ func TestRequestTrailerKeys(t *testing.T) {
 		_ = resp.Body.Close()
 		asked := rc.b.count("lookup "+vmA) - lookups
 		marked := resp.Header.Get("Bugnet-Gate-Response") != ""
-		if resp.StatusCode != want || marked != (want == http.StatusOK) {
-			t.Errorf("a request of %d trailer keys gave %d with the gate's mark %v, want %d",
-				keys, resp.StatusCode, marked, want)
+		if resp.StatusCode != c.want || marked != (c.want == http.StatusOK) {
+			t.Errorf("a request of %s gave %d with the gate's mark %v, want %d", c.name,
+				resp.StatusCode, marked, c.want)
 		}
 		switch {
-		case want == http.StatusOK && announced.Load() != int64(keys):
-			t.Errorf("the gate saw %d of the request's %d trailer keys", announced.Load(), keys)
-		case want != http.StatusOK && (asked != 0 || announced.Load() != 0):
-			t.Errorf("a request of %d trailer keys asked the core %d times and reached the gate",
-				keys, asked)
+		case c.want == http.StatusOK && announced.Load() != int64(len(c.keys)):
+			t.Errorf("the gate saw %d of the request's %d trailer keys", announced.Load(),
+				len(c.keys))
+		case c.want != http.StatusOK && (asked != 0 || announced.Load() != 0):
+			t.Errorf("a request of %s asked the core %d times and reached the gate", c.name, asked)
 		}
 	}
 	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
-	// each trailer key is charged beside the header that announces it
+	// each trailer key is charged twice beside its field, as the transport writes it again
 	q := &http.Request{Method: http.MethodPost, RequestURI: "/x", Header: http.Header{}}
 	bare := requestBytes(q)
 	q.Trailer = http.Header{"Grpc-Status": nil, "Grpc-Message": nil}
-	if got, want := requestBytes(q)-bare, int64(len("Grpc-Status")+len("Grpc-Message")+
+	if got, want := requestBytes(q)-bare, int64(2*(len("Grpc-Status")+len("Grpc-Message"))+
 		2*fieldCost); got != want {
 		t.Errorf("two trailer keys cost %d bytes of the charge, want %d", got, want)
 	}
@@ -1762,6 +1844,17 @@ func answerShape(kind string, size int) string {
 			b.WriteString(strconv.FormatInt(int64(i), 36))
 		}
 		return b.String() + "\r\n"
+	case "long keys", "two long keys", "one long key":
+		// a few keys of about size bytes together, which a cap on their count lets through
+		k := map[string]int{"long keys": maxTrailerKeys, "two long keys": 2,
+			"one long key": 1}[kind]
+		each := (size - len("Trailer: \r\n") - 2*(k-1)) / k
+		keys := make([]string, k)
+		for i := range keys {
+			n := strconv.Itoa(i)
+			keys[i] = "X-" + n + strings.Repeat("a", each-2-len(n))
+		}
+		return "Trailer: " + strings.Join(keys, ", ") + "\r\n"
 	}
 	for i := 0; b.Len() < size-4<<10; i++ {
 		switch kind {
@@ -1778,7 +1871,7 @@ func answerShape(kind string, size int) string {
 
 func TestGateAnswersStayInTheShare(t *testing.T) {
 	if testing.Short() {
-		t.Skip("holds 64 streams for each of six answer shapes")
+		t.Skip("holds 64 streams for each of nine answer shapes")
 	}
 	defer debug.SetMemoryLimit(debug.SetMemoryLimit(MemoryLimit))
 	const n = 64
@@ -1788,8 +1881,11 @@ func TestGateAnswersStayInTheShare(t *testing.T) {
 		"informational answers": strings.Repeat("HTTP/1.1 103 Early Hints\r\n"+
 			answerShape("distinct fields", 80<<10)+"\r\n", 3) + "HTTP/1.1 200 OK\r\n" + stream,
 	}
+	// an answer whose trailer keys do not fit is refused, as many keys or as few long ones
+	badKeys := map[string]bool{"trailer keys": true, "long keys": true, "two long keys": true,
+		"one long key": true}
 	for _, kind := range []string{"distinct fields", "one name", "one long line", "folded lines",
-		"trailer keys"} {
+		"trailer keys", "long keys", "two long keys", "one long key"} {
 		shapes[kind] = "HTTP/1.1 200 OK\r\n" + answerShape(kind, maxGateHeader-1<<10) + stream
 	}
 	for kind, answer := range shapes {
@@ -1835,7 +1931,7 @@ func TestGateAnswersStayInTheShare(t *testing.T) {
 					streaming++
 				case line == "HTTP/1.1 503 Service Unavailable\r\n":
 					refused++
-				case line == "HTTP/1.1 502 Bad Gateway\r\n" && kind == "trailer keys":
+				case line == "HTTP/1.1 502 Bad Gateway\r\n" && badKeys[kind]:
 					badGate++
 				default:
 					t.Fatalf("a request got %q, want its stream or a 503", line)
@@ -1847,14 +1943,14 @@ func TestGateAnswersStayInTheShare(t *testing.T) {
 			t.Logf("%s: %d streaming, %d refused, %d bad answers, %.1f MiB live, "+
 				"peak %.1f MiB of Go memory", kind, streaming, refused, badGate,
 				float64(live)/(1<<20), float64(peak.Load())/(1<<20))
-			switch kind {
-			case "trailer keys":
-				// past the key cap an answer is refused, and while one is read the share is full
+			switch {
+			case badKeys[kind]:
+				// past the key caps an answer is refused, and while one is read the share is full
 				if streaming > 0 || badGate == 0 {
-					t.Errorf("%d answers of 41,225 trailer keys streamed and %d were refused "+
-						"for their keys, want none and some", streaming, badGate)
+					t.Errorf("%d answers of %s streamed and %d were refused for their keys, "+
+						"want none and some", streaming, kind, badGate)
 				}
-			case "one long line", "folded lines":
+			case kind == "one long line" || kind == "folded lines":
 				// these shapes hold few lines, so the share keeps many of them
 				if streaming < n/2 {
 					t.Errorf("%d of %d streams were admitted, want at least %d", streaming, n,
@@ -2091,10 +2187,26 @@ func goMemory() int64 {
 
 func TestBigHeadersStayInTheBudget(t *testing.T) {
 	if testing.Short() {
-		t.Skip("sends 192 headers of 1 MiB")
+		t.Skip("sends 192 headers of 1 MiB for each of two shapes")
 	}
+	half := strings.Repeat("a", 500<<10)
+	for _, c := range []struct{ name, request string }{
+		// the edge's 1 MiB header, as a cookie that a gate reads and holds
+		{"cookie", "GET /x HTTP/1.1\r\nCookie: jar=" + strings.Repeat("c", 1000<<10) + "\r\n"},
+		// the same bytes as two trailer keys, which the transport writes again to a gate that
+		// never reads
+		{"trailer keys", "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTrailer: Xa" + half +
+			", Xb" + half + "\r\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) { bigHeadersStayInTheBudget(t, c.name, c.request) })
+	}
+}
+
+// bigHeadersStayInTheBudget sends each of two VMs 96 requests that start with head at once
+func bigHeadersStayInTheBudget(t *testing.T, kind, head string) {
 	defer debug.SetMemoryLimit(debug.SetMemoryLimit(MemoryLimit))
 	rc, tokA, tokB := twoVMs(t)
+	keys := kind == "trailer keys"
 	var heads atomic.Int64
 	var mu sync.Mutex
 	var gates []net.Conn
@@ -2111,6 +2223,11 @@ func TestBigHeadersStayInTheBudget(t *testing.T) {
 		mu.Lock()
 		gates = append(gates, gateSide)
 		mu.Unlock()
+		if keys {
+			// this gate reads nothing, so the transport's write of the header never ends
+			heads.Add(1)
+			return relaySide, nil
+		}
 		go func() {
 			br := bufio.NewReader(gateSide)
 			for {
@@ -2130,7 +2247,6 @@ func TestBigHeadersStayInTheBudget(t *testing.T) {
 	addr, client := tlsRelay(t, Handler(rc, dial))
 	cfg := client.Transport.(*http.Transport).TLSClientConfig.Clone()
 	const perVM = 96
-	jar := strings.Repeat("c", 1000<<10)
 	base := settled()
 	var peak atomic.Int64
 	stop := make(chan struct{})
@@ -2151,8 +2267,8 @@ func TestBigHeadersStayInTheBudget(t *testing.T) {
 	var wg sync.WaitGroup
 	var conns []net.Conn
 	for _, vm := range []struct{ id, tok string }{{vmA, tokA}, {vmB, tokB}} {
-		req := []byte("GET /x HTTP/1.1\r\nHost: h1.hosts.bugnet.sh\r\nBugnet-Vm: " + vm.id +
-			"\r\nBugnet-Route-Token: " + vm.tok + "\r\nCookie: jar=" + jar + "\r\n\r\n")
+		req := []byte(head + "Host: h1.hosts.bugnet.sh\r\nBugnet-Vm: " + vm.id +
+			"\r\nBugnet-Route-Token: " + vm.tok + "\r\n\r\n")
 		for range perVM {
 			wg.Go(func() {
 				c, err := tls.Dial("tcp", addr, cfg)
@@ -2173,12 +2289,15 @@ func TestBigHeadersStayInTheBudget(t *testing.T) {
 				switch {
 				case closing.Load():
 					// a client's close_notify ends its held request, whose 502 may beat the close
-				case strings.HasPrefix(line, "HTTP/1.1 503 "):
+				case strings.HasPrefix(line, "HTTP/1.1 503 ") ||
+					keys && strings.HasPrefix(line, "HTTP/1.1 431 "):
+					// the edge closes a connection whose upload a refusal cut short
+					_ = c.Close()
 					refused.Add(1)
 				case err != nil && !errors.Is(err, os.ErrDeadlineExceeded):
 					ended.Add(1)
 				case err == nil:
-					t.Errorf("a request got %q, want a 503 or its connection ended", line)
+					t.Errorf("a request got %q, want a refusal or its connection ended", line)
 				}
 			})
 		}
@@ -2190,10 +2309,14 @@ func TestBigHeadersStayInTheBudget(t *testing.T) {
 	held := settled() - base
 	// a VM's share holds about vmBudget over 1 MiB of these, and the rest are refused
 	most := int64(2 * vmBudget / (1000 << 10))
-	t.Logf("%d held, %d refused, %d ended, %.1f MiB held, peak %.1f MiB of Go memory",
+	t.Logf("%s: %d held, %d refused, %d ended, %.1f MiB held, peak %.1f MiB of Go memory", kind,
 		heads.Load(), refused.Load(), ended.Load(), float64(held)/(1<<20),
 		float64(peak.Load())/(1<<20))
-	if h := heads.Load(); h == 0 || h > most {
+	switch h := heads.Load(); {
+	case keys && (h != 0 || refused.Load() == 0):
+		t.Errorf("%d requests of 1 MiB of trailer keys reached the gates and %d were refused, "+
+			"want none and some", h, refused.Load())
+	case !keys && (h == 0 || h > most):
 		t.Errorf("%d requests of 1 MiB reached the gates, want 1 to %d", h, most)
 	}
 	// beside two shares the process keeps this test's 192 connections at both ends

@@ -51,18 +51,19 @@ func (g *pipeGate) dial(_ context.Context, _ netip.Addr) (net.Conn, error) {
 	return relaySide, nil
 }
 
-// goHeaderEnd is where Go's transport stops reading data as an answer header, past every 1xx
-func goHeaderEnd(data []byte) (int, error) {
+// goHeaderEnd is where the last answer Go's transport reads starts, and where its header ends
+func goHeaderEnd(data []byte) (start, end int, err error) {
 	r := bytes.NewReader(data)
 	br := bufio.NewReader(r)
 	for {
+		start = len(data) - r.Len() - br.Buffered()
 		res, err := http.ReadResponse(br, nil)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		if res.StatusCode < 100 || res.StatusCode > 199 ||
 			res.StatusCode == http.StatusSwitchingProtocols {
-			return len(data) - r.Len() - br.Buffered(), nil
+			return start, len(data) - r.Len() - br.Buffered(), nil
 		}
 	}
 }
@@ -70,7 +71,7 @@ func goHeaderEnd(data []byte) (int, error) {
 // checkScan feeds data to a headerScan in pieces of each size and holds it to Go's own parse
 func checkScan(t *testing.T, data []byte) {
 	t.Helper()
-	goEnd, goErr := goHeaderEnd(data)
+	goStart, goEnd, goErr := goHeaderEnd(data)
 	for _, step := range []int{1, 2, 3, 7, 4096, len(data) + 1} {
 		var s headerScan
 		end, lines, commas := 0, 0, 0
@@ -85,8 +86,13 @@ func checkScan(t *testing.T, data []byte) {
 			t.Fatalf("in pieces of %d the scan ended at %d (done %v), Go's header at %d: %q",
 				step, end, s.done, goEnd, data)
 		}
+		// the final answer's bytes are those Go reads after its last 1xx, which it lets go
+		if goErr == nil && s.last != goEnd-goStart {
+			t.Fatalf("in pieces of %d the scan's last answer is %d bytes, Go's %d: %q", step,
+				s.last, goEnd-goStart, data)
+		}
 		// where the scan ends, Go reads no further header, though it may refuse what it read
-		if _, err := goHeaderEnd(data[:end]); s.done &&
+		if _, _, err := goHeaderEnd(data[:end]); s.done &&
 			(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
 			t.Fatalf("in pieces of %d the scan ended at %d, where Go reads on: %q", step, end,
 				data)
@@ -180,6 +186,10 @@ func FuzzGateAnswer(f *testing.F) {
 			"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
 		"HTTP/1.1 200 OK\r\nTrailer: " + strings.Repeat(",", 50000) + "\fa\r\n" +
 			"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nTrailer: " +
+			trailerKeys(17) + "\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nTrailer: " + strings.Join(twoKeys(maxTrailerKeyBytes+1), ", ") +
+			"\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
 	} {
 		f.Add([]byte(s))
 	}
@@ -199,7 +209,7 @@ func FuzzGateAnswer(f *testing.F) {
 		finished := make(chan any, 1)
 		go func() {
 			defer func() { finished <- recover() }()
-			h.ServeHTTP(rec, q)
+			h.ServeHTTP(finalRecorder{rec}, q)
 		}()
 		var p any
 		select {
@@ -212,7 +222,7 @@ func FuzzGateAnswer(f *testing.F) {
 			t.Fatalf("the relay panicked on %q: %v", answer, p)
 		}
 		// the relay may refuse for its share an answer the parser would refuse, before the parse
-		res, perr := http.ReadResponse(bufio.NewReader(bytes.NewReader(answer)), q)
+		res, perr := finalAnswer(answer, q)
 		if perr != nil {
 			if p != nil || !ownRefusal(rec) {
 				t.Errorf("an answer the parser refuses (%v) reached the client as %d %v", perr,
@@ -220,11 +230,37 @@ func FuzzGateAnswer(f *testing.F) {
 			}
 			return
 		}
-		if res.StatusCode >= 200 && len(res.Trailer) > maxTrailerKeys && !ownRefusal(rec) {
-			t.Errorf("an answer of %d trailer keys reached the client as %d %v",
-				len(res.Trailer), rec.Code, rec.Header())
+		keys, size := len(res.Trailer), 0
+		for k := range res.Trailer {
+			size += len(k)
+		}
+		over := keys > maxTrailerKeys || size > maxTrailerKeyBytes
+		if res.StatusCode >= 200 && over && !ownRefusal(rec) {
+			t.Errorf("an answer of %d trailer keys of %d bytes reached the client as %d %v",
+				keys, size, rec.Code, rec.Header())
 		}
 	})
+}
+
+// finalRecorder records the relay's last answer, as the proxy writes each 1xx before it
+type finalRecorder struct{ *httptest.ResponseRecorder }
+
+func (r finalRecorder) WriteHeader(code int) {
+	if code < 100 || code > 199 || code == http.StatusSwitchingProtocols {
+		r.ResponseRecorder.WriteHeader(code)
+	}
+}
+
+// finalAnswer parses data as the transport does, past every 1xx but 101
+func finalAnswer(data []byte, q *http.Request) (*http.Response, error) {
+	br := bufio.NewReader(bytes.NewReader(data))
+	for {
+		res, err := http.ReadResponse(br, q)
+		if err != nil || res.StatusCode < 100 || res.StatusCode > 199 ||
+			res.StatusCode == http.StatusSwitchingProtocols {
+			return res, err
+		}
+	}
 }
 
 // ownRefusal says whether the relay answered its own 502 or a full share's 503, unmarked
@@ -248,4 +284,9 @@ func trailerKeys(n int) string {
 		keys[i] = "K" + strconv.Itoa(i)
 	}
 	return strings.Join(keys, ", ")
+}
+
+// twoKeys is two canonical trailer keys of n bytes together
+func twoKeys(n int) []string {
+	return []string{"X-A" + strings.Repeat("a", n/2-3), "X-B" + strings.Repeat("b", n-n/2-3)}
 }

@@ -17,8 +17,10 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,6 +53,8 @@ const (
 	copyBuffer    = 32 << 10
 	// maxTrailerKeys bounds the trailer keys a request or an answer announces, as Go copies each
 	maxTrailerKeys = 16
+	// maxTrailerKeyBytes bounds those keys' bytes together, as Go writes them again in one line
+	maxTrailerKeyBytes = 1 << 10
 )
 
 // What requests in flight may hold, sized under the relay unit's MemoryMax of 256 MiB
@@ -85,9 +89,10 @@ const (
 var (
 	errVMFull    = errors.New("the sandbox has too many requests in flight")
 	errRelayFull = errors.New("the relay has too many requests in flight")
-	// errTrailers and errRequestTrailers refuse an answer or a request past maxTrailerKeys
-	errTrailers        = errors.New("the sandbox's gate announced too many trailer keys")
-	errRequestTrailers = errors.New("the request announces too many trailer keys")
+	// errTrailers and errRequestTrailers refuse an answer or a request whose keys do not fit
+	errTrailers = errors.New(
+		"the sandbox's gate announced too many or too long trailer keys")
+	errRequestTrailers = errors.New("the request announces too many or too long trailer keys")
 )
 
 // readsFull ends a connection whose big header finds every read and every wait taken
@@ -202,12 +207,27 @@ func pass(res *http.Response) error {
 	if t == nil {
 		return errors.New("an answer with no target")
 	}
-	// the proxy holds each announced trailer key while the answer streams and sends it on
-	if len(res.Trailer) > maxTrailerKeys {
-		return fmt.Errorf("%w (%d)", errTrailers, len(res.Trailer))
+	// the proxy holds each announced trailer key while the answer streams and joins them anew
+	keys, size := len(res.Trailer), keyBytes(res.Trailer)
+	if !trailersFit(keys, size) {
+		return fmt.Errorf("%w (%d keys of %d bytes)", errTrailers, keys, size)
 	}
 	// Go holds the gate's header now, which stays in memory while the answer streams
-	return t.parsed(len(res.Trailer))
+	return t.parsed(keys, size)
+}
+
+// keyBytes is the bytes of the trailer keys a request or an answer announces, together
+func keyBytes(keys http.Header) int {
+	n := 0
+	for k := range keys {
+		n += len(k)
+	}
+	return n
+}
+
+// trailersFit answers whether announced trailer keys are few and short enough to relay
+func trailersFit(keys, size int) bool {
+	return keys <= maxTrailerKeys && size <= maxTrailerKeyBytes
 }
 
 type handler struct {
@@ -314,15 +334,20 @@ func (t *target) readFailed() error {
 	return t.failed
 }
 
-// parsed keeps the header's bytes, lines and trailer keys while the answer streams, past the parse
-func (t *target) parsed(keys int) error {
+// parsed keeps the final header's bytes, every line and the trailer keys while the answer streams
+func (t *target) parsed(keys, size int) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.answered || t.ended {
 		return nil
 	}
 	took := answerParse*t.answer + fieldCost*(t.lines+t.commas)
-	keep := t.answer + fieldCost*(t.lines+int64(keys))
+	// a 1xx answer's bytes go once forwarded, its lines stay in the header map clear never shrinks
+	keep := min(int64(t.scan.last), t.answer) + fieldCost*(t.lines+int64(keys))
+	if keys > 1 {
+		// the proxy joins two keys or more into a new Trailer value, held while the answer streams
+		keep += int64(size + 2*(keys-1))
+	}
 	if keep > took {
 		// a key in a short header can cost more than its comma took, so the rest is taken now
 		if err := t.chargeLocked(keep - took); err != nil {
@@ -344,6 +369,8 @@ type headerScan struct {
 	// fields is set past an answer's status line, final when that answer is the last Go reads
 	fields bool
 	final  bool
+	// last is the bytes of the answer being read, which a 1xx before it does not count in
+	last int
 	// the line being read, its length up to 2 and its first byte
 	lineLen   int
 	lineFirst byte
@@ -359,6 +386,7 @@ func (s *headerScan) feed(p []byte) (n, lines, commas int) {
 		if s.done {
 			return i, lines, commas
 		}
+		s.last++
 		switch c {
 		case '\n':
 			lines++
@@ -390,7 +418,8 @@ func (s *headerScan) endLine() {
 	case blank && s.final:
 		s.done = true
 	case blank:
-		s.fields = false
+		// a 1xx answer ended, and the next one starts at the following byte
+		s.fields, s.last = false, 0
 	}
 	s.lineLen, s.phase, s.codeN = 0, 0, 0
 }
@@ -474,13 +503,15 @@ func (t *target) recheck(rc RouteClient) error {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Go's server keeps a request whose upload it cut short for 500 ms past its handler
+	defer release(r)
 	id, ok := only(r.Header, HeaderVM)
 	if !ok || !records.ValidID(id) {
 		refuse(w, r, http.StatusBadGateway, "no such sandbox")
 		return
 	}
-	// the request holds each announced trailer key and the proxy copies it, so it announces few
-	if len(r.Trailer) > maxTrailerKeys {
+	// the request holds each announced trailer key and the transport writes them again, so few fit
+	if !trailersFit(len(r.Trailer), keyBytes(r.Trailer)) {
 		refuse(w, r, http.StatusRequestHeaderFieldsTooLarge, errRequestTrailers.Error())
 		return
 	}
@@ -515,6 +546,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	t.rt = rt
 	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, t)))
+}
+
+// release lets go of a request's header and line once its handler has given back its charge
+func release(r *http.Request) {
+	r.Header, r.Trailer, r.Host = nil, nil, ""
+	// the method, target and proto are cuts of the request line, up to maxHeader long
+	r.Method, r.Proto = strings.Clone(r.Method), strings.Clone(r.Proto)
+	r.RequestURI, r.URL = "", &url.URL{}
 }
 
 // rewrite sends the request to G(N) as the edge sent it, keeping the edge's Host and query bytes
@@ -565,9 +604,9 @@ func requestBytes(r *http.Request) int64 {
 			n += len(k) + len(v) + fieldCost
 		}
 	}
-	// Go splits the Trailer value into a map of keys, which the proxy's clone copies
+	// Go splits the Trailer value into a map of keys, and the transport writes them in a new line
 	for k := range r.Trailer {
-		n += len(k) + fieldCost
+		n += 2*len(k) + fieldCost
 	}
 	return int64(n)
 }
