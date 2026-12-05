@@ -22,9 +22,6 @@ import (
 // relayKind is the gate relay, bugnet-host-relay.service as bnrelay (spec 3.1, 5.2)
 const relayKind = "relay"
 
-// relayCertDir is the relay's certificate folder, host.toml's relay.cert_dir (ruling R37)
-const relayCertDir = "/var/lib/bugnet-host/relay"
-
 // listenFD is the first descriptor systemd passes a socket-activated service
 const listenFD = 3
 
@@ -44,9 +41,14 @@ func relayMain(ctx context.Context, args []string, stderr io.Writer,
 	listen func() (net.Listener, error)) int {
 	fs := flag.NewFlagSet(relayKind, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	certDir := fs.String("cert-dir", relayCertDir, "the folder of the relay's certificate")
+	certDir := fs.String("cert-dir", "", "the folder of the relay's certificate, relay.cert_dir")
 	sock := fs.String("routes", routes.Socket, "the core's route socket")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		return 2
+	}
+	// the unit names the folder, which deploy/host's test ties to host.toml
+	if *certDir == "" {
+		_, _ = fmt.Fprintln(stderr, "bugnet-host relay: -cert-dir names the certificate folder")
 		return 2
 	}
 	ln, err := listen()

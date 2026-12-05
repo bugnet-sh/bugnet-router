@@ -8,11 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
-	"os"
 	"os/user"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -87,9 +84,9 @@ func serveNamed(ctx context.Context, path string, src func(id string) (Route, bo
 // serve answers the peer uid alone, on a socket in group gid
 func serve(ctx context.Context, path string, src func(id string) (Route, bool),
 	wake func(id string) error, uid, gid int) error {
-	ln, err := listen(path, gid)
+	ln, err := ctl.Listen(path, 0o660, gid)
 	if err != nil {
-		return err
+		return fmt.Errorf("routes: %w", err)
 	}
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()
@@ -125,43 +122,6 @@ func serve(ctx context.Context, path string, src func(id string) (Route, bool),
 			handle(c, src, wake, uid)
 		})
 	}
-}
-
-// listen makes the socket at path 0660 in group gid, replacing a stale socket and never a file
-func listen(path string, gid int) (*net.UnixListener, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
-	}
-	fi, err := os.Lstat(path)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-	case err != nil:
-		return nil, err
-	case fi.Mode()&fs.ModeSocket == 0:
-		return nil, fmt.Errorf("routes: %s exists and is not a socket", path)
-	default:
-		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
-			_ = c.Close()
-			return nil, fmt.Errorf("routes: a core already serves %s", path)
-		}
-		if err := os.Remove(path); err != nil {
-			return nil, err
-		}
-	}
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
-	if err != nil {
-		return nil, err
-	}
-	ln.SetUnlinkOnClose(true)
-	if err := os.Chown(path, -1, gid); err != nil {
-		_ = ln.Close()
-		return nil, err
-	}
-	if err := os.Chmod(path, 0o660); err != nil {
-		_ = ln.Close()
-		return nil, err
-	}
-	return ln, nil
 }
 
 // handle answers one request, from the relay's uid alone, with one line

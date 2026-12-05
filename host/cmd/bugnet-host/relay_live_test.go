@@ -57,6 +57,8 @@ const (
 	liveUnits  = "/etc/systemd/system"
 	liveName   = "h1.hosts.bugnet.sh"
 	liveVM     = "vm-0123456789abcdef0123"
+	// relayCertDir is the folder the relay unit binds, host.toml's relay.cert_dir (ruling R37)
+	relayCertDir = "/var/lib/bugnet-host/relay"
 )
 
 var relayUnits = []string{"bugnet-host-relay.socket", "bugnet-host-relay.service"}
@@ -178,6 +180,8 @@ func TestRelayUnitLive(t *testing.T) {
 			return d.DialContext(ctx, "tcp4", listen)
 		},
 		DisableKeepAlives: true,
+		// as the edge's transport, which takes HTTP/2 wherever the relay offers it
+		ForceAttemptHTTP2: true,
 	}}
 	send := func(t *testing.T, vm, tok string) *http.Response {
 		t.Helper()
@@ -200,6 +204,9 @@ func TestRelayUnitLive(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || string(b) != "gate" ||
 			resp.Header.Get("Bugnet-Gate-Response") != "1" {
 			t.Fatalf("got %d %q %v", resp.StatusCode, b, resp.Header)
+		}
+		if resp.Proto != "HTTP/1.1" {
+			t.Errorf("the relay spoke %s, want HTTP/1.1 alone", resp.Proto)
 		}
 		if got := resp.TLS.PeerCertificates[0].SerialNumber.Int64(); got != 1 {
 			t.Errorf("the relay served serial %d, want the pair the core wrote", got)

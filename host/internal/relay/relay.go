@@ -41,11 +41,18 @@ const tokenBytes = 32
 const (
 	headerWait = 30 * time.Second
 	idleWait   = 2 * time.Minute
-	maxHeader  = 64 << 10
-	dialWait   = 5 * time.Second
+	// maxHeader is the edge's and the gate's cap, so the relay refuses no header both take
+	maxHeader = 1 << 20
+	dialWait  = 5 * time.Second
 	// maxGateHeader bounds a gate's response header, which a hostile guest writes
 	maxGateHeader = 256 << 10
 	copyBuffer    = 32 << 10
+)
+
+// The relay's lines about requests, which a gate can cause on each one, pass this many a window
+const (
+	lineBurst  = 10
+	lineWindow = 10 * time.Second
 )
 
 // logf writes the relay's lines, never a token or a key, a test silences it
@@ -71,21 +78,31 @@ func DialGate(ctx context.Context, a netip.Addr) (net.Conn, error) {
 
 // Handler relays a request to its Bugnet-Vm's gate once the token matches, else answers 403 or 502
 func Handler(rc RouteClient, dial Dialer) http.Handler {
+	lines := newLineLimit(time.Now)
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-			ap, err := netip.ParseAddrPort(addr)
-			if err != nil || ap.Port() != GatePort {
+			t, _ := ctx.Value(targetKey{}).(*target)
+			if t == nil || addr != t.hostPort() {
 				return nil, fmt.Errorf("relay: %q is no gate address", addr)
 			}
-			return dial(ctx, ap.Addr())
+			c, err := dial(ctx, t.rt.Addr)
+			if err != nil {
+				return nil, err
+			}
+			// another VM may hold the slot by the time the connect lands, so the route is read anew
+			if err := t.recheck(rc); err != nil {
+				_ = c.Close()
+				return nil, err
+			}
+			return c, nil
 		},
-		// each request dials the slot afresh, so no connection outlives the VM it reached
+		// each request dials the slot afresh, so no idle connection waits for the slot's next VM
 		DisableKeepAlives:      true,
 		DisableCompression:     true,
 		MaxResponseHeaderBytes: maxGateHeader,
 		ExpectContinueTimeout:  time.Second,
 	}
-	return &handler{rc: rc, proxy: &httputil.ReverseProxy{
+	return &handler{rc: rc, lines: lines, proxy: &httputil.ReverseProxy{
 		Rewrite:   rewrite,
 		Transport: tr,
 		// a gate's status of 0 to 99 would make WriteHeader panic, so it is no answer
@@ -97,10 +114,10 @@ func Handler(rc RouteClient, dial Dialer) http.Handler {
 		},
 		FlushInterval: -1,
 		BufferPool:    &buffers{},
-		ErrorLog:      log.New(logWriter{}, "", 0),
+		ErrorLog:      log.New(logWriter{lines}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() == nil {
-				logf("relay: %s: %v", r.Header.Get(HeaderVM), err)
+				lines.logf("relay: %s: %v", r.Header.Get(HeaderVM), err)
 			}
 			refuse(w, http.StatusBadGateway, "the sandbox's gate does not answer")
 		},
@@ -109,11 +126,35 @@ func Handler(rc RouteClient, dial Dialer) http.Handler {
 
 type handler struct {
 	rc    RouteClient
+	lines *lineLimit
 	proxy *httputil.ReverseProxy
 }
 
-// gateKey carries the route's address from the check to the rewrite
-type gateKey struct{}
+// targetKey carries the request's target from the check to the rewrite and the dial
+type targetKey struct{}
+
+// target is the route a request's token matched
+type target struct {
+	id string
+	rt routes.Route
+}
+
+// hostPort is the gate address the rewrite names and the dial accepts
+func (t *target) hostPort() string {
+	return netip.AddrPortFrom(t.rt.Addr, GatePort).String()
+}
+
+// recheck answers nil while the VM still holds the slot the request was dialed to
+func (t *target) recheck(rc RouteClient) error {
+	rt, found, err := rc.Lookup(t.id)
+	if err != nil {
+		return fmt.Errorf("relay: the second lookup: %w", err)
+	}
+	if !found || rt.ID != t.id || rt.Slot != t.rt.Slot || rt.Addr != t.rt.Addr {
+		return fmt.Errorf("relay: %s left slot %d before its request was sent", t.id, t.rt.Slot)
+	}
+	return nil
+}
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id, ok := only(r.Header, HeaderVM)
@@ -123,7 +164,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	rt, found, err := h.rc.Lookup(id)
 	if err != nil {
-		logf("relay: lookup %s: %v", id, err)
+		h.lines.logf("relay: lookup %s: %v", id, err)
 		refuse(w, http.StatusBadGateway, "no such sandbox")
 		return
 	}
@@ -137,20 +178,26 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if rt.Paused {
 		if err := h.rc.Wake(id); err != nil {
-			logf("relay: wake %s: %v", id, err)
+			h.lines.logf("relay: wake %s: %v", id, err)
 			refuse(w, http.StatusBadGateway, "no such sandbox")
 			return
 		}
 	}
-	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), gateKey{}, rt.Addr)))
+	t := &target{id: id, rt: rt}
+	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, t)))
 }
 
-// rewrite sends the request to G(N) as the edge sent it, keeping the edge's Host
+// rewrite sends the request to G(N) as the edge sent it, keeping the edge's Host and query bytes
 func rewrite(pr *httputil.ProxyRequest) {
-	a, _ := pr.In.Context().Value(gateKey{}).(netip.Addr)
+	host := ""
+	if t, ok := pr.In.Context().Value(targetKey{}).(*target); ok {
+		host = t.hostPort()
+	}
 	pr.Out.URL.Scheme = "http"
-	pr.Out.URL.Host = netip.AddrPortFrom(a, GatePort).String()
+	pr.Out.URL.Host = host
 	pr.Out.Host = pr.In.Host
+	// ReverseProxy drops query parameters it cannot parse, and the app must see the visitor's
+	pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 }
 
 // only answers a header's value when it is given exactly once
@@ -207,23 +254,64 @@ func (b *buffers) Put(buf []byte) {
 	}
 }
 
-// logWriter hands the proxy's own lines to logf
-type logWriter struct{}
+// lineLimit passes lineBurst lines a window and counts the rest, so no gate floods the journal
+type lineLimit struct {
+	now     func() time.Time
+	mu      sync.Mutex
+	start   time.Time
+	n       int
+	dropped int
+}
 
-func (logWriter) Write(p []byte) (int, error) {
-	logf("%s", p)
+func newLineLimit(now func() time.Time) *lineLimit {
+	return &lineLimit{now: now}
+}
+
+// logf writes a line while the window has room, and a past window's dropped count before it
+func (l *lineLimit) logf(format string, args ...any) {
+	l.mu.Lock()
+	t := l.now()
+	dropped := 0
+	if l.start.IsZero() || !t.Before(l.start.Add(lineWindow)) {
+		dropped = l.dropped
+		l.start, l.n, l.dropped = t, 0, 0
+	}
+	pass := l.n < lineBurst
+	if pass {
+		l.n++
+	} else {
+		l.dropped++
+	}
+	l.mu.Unlock()
+	if dropped > 0 {
+		logf("relay: %d lines about requests were dropped", dropped)
+	}
+	if pass {
+		logf(format, args...)
+	}
+}
+
+// logWriter hands the proxy's and the server's own lines to a limit
+type logWriter struct{ l *lineLimit }
+
+func (w logWriter) Write(p []byte) (int, error) {
+	w.l.logf("%s", p)
 	return len(p), nil
 }
 
 // Server serves h over TLS 1.3 with the core's certificate, never cutting a stream by time
 func Server(h http.Handler, cert func(*tls.ClientHelloInfo) (*tls.Certificate, error),
 ) *http.Server {
+	// HTTP/1.1 alone, as one HTTP/2 window would let a VM that reads no upload stall every VM
+	var protos http.Protocols
+	protos.SetHTTP1(true)
 	return &http.Server{
 		Handler:           h,
 		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: cert},
 		ReadHeaderTimeout: headerWait,
 		IdleTimeout:       idleWait,
 		MaxHeaderBytes:    maxHeader,
-		ErrorLog:          log.New(logWriter{}, "", 0),
+		Protocols:         &protos,
+		ErrorLog:          log.New(logWriter{newLineLimit(time.Now)}, "", 0),
 	}
 }

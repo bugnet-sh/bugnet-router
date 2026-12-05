@@ -130,3 +130,77 @@ func TestRelayNeverRoutesAReusedSlot(t *testing.T) {
 		t.Errorf("the relay dialed %d times, want a's request and b's alone", len(dialed))
 	}
 }
+
+func TestRelayRechecksTheRouteAfterItsDial(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	a := r.create(r.prod(), "a", "canary", time.Hour)
+	tokA, err := r.core.OpenGate(ctx, r.prod(), a.ID, 29417)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &slotGate{}
+	g.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		g.mu.Lock()
+		g.hits = append(g.hits, q.Header.Get(relay.HeaderVM))
+		g.mu.Unlock()
+		w.Header().Set("Bugnet-Gate-Response", "1")
+	}))
+	defer g.srv.Close()
+	// the relay's first dial waits while a ends and b takes its slot
+	dialing, proceed := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var dialed netip.Addr
+	dial := func(ctx context.Context, addr netip.Addr) (net.Conn, error) {
+		once.Do(func() {
+			dialed = addr
+			close(dialing)
+			<-proceed
+		})
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", g.srv.Listener.Addr().String())
+	}
+	front := httptest.NewServer(relay.Handler(coreRoutes{r.core}, dial))
+	defer front.Close()
+	var released sync.Once
+	release := func() { released.Do(func() { close(proceed) }) }
+	defer release()
+	status := make(chan int, 1)
+	go func() {
+		q, _ := http.NewRequest(http.MethodGet, front.URL+"/", nil)
+		q.Header.Set(relay.HeaderVM, a.ID)
+		q.Header.Set(relay.HeaderToken, tokA)
+		resp, err := front.Client().Do(q)
+		if err != nil {
+			status <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		status <- resp.StatusCode
+	}()
+	select {
+	case <-dialing:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relay never dialed a's gate")
+	}
+	r.advance(time.Minute)
+	if err := r.core.Destroy(ctx, r.prod(), a.ID, records.EndDestroyed); err != nil {
+		t.Fatal(err)
+	}
+	r.advance(time.Minute)
+	b := r.create(r.prod(), "b", "canary", time.Hour)
+	if b.Slot != a.Slot || dialed != netslotG(a.Slot) {
+		t.Fatalf("b took slot %d, the relay dialed %s, want a's slot %d at %s", b.Slot, dialed,
+			a.Slot, netslotG(a.Slot))
+	}
+	if _, err := r.core.OpenGate(ctx, r.prod(), b.ID, 29417); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if got := <-status; got != http.StatusBadGateway {
+		t.Errorf("a's request whose slot passed to b mid dial gave %d, want 502", got)
+	}
+	if hits := g.reached(); len(hits) != 0 {
+		t.Errorf("a's request reached slot %d's gate after b took it: %v", a.Slot, hits)
+	}
+}

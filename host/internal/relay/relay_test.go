@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -123,6 +124,9 @@ type rig struct {
 	hits   int
 	hitsMu sync.Mutex
 	seen   http.Header
+	uri    string
+	// beforeDial runs as the relay dials, before the connect
+	beforeDial func()
 }
 
 func newRig(t *testing.T, gate http.Handler) *rig {
@@ -137,6 +141,7 @@ func newRig(t *testing.T, gate http.Handler) *rig {
 		r.hitsMu.Lock()
 		r.hits++
 		r.seen = q.Header.Clone()
+		r.uri = q.RequestURI
 		r.hitsMu.Unlock()
 		gate.ServeHTTP(w, q)
 	}))
@@ -149,6 +154,9 @@ func newRig(t *testing.T, gate http.Handler) *rig {
 // dial reaches the fake gate for G(N) of slot 3 alone
 func (r *rig) dial(ctx context.Context, a netip.Addr) (net.Conn, error) {
 	r.b.add("dial " + a.String())
+	if r.beforeDial != nil {
+		r.beforeDial()
+	}
 	if a != gA {
 		return nil, fmt.Errorf("no gate at %s", a)
 	}
@@ -160,6 +168,12 @@ func (r *rig) seenHeader() http.Header {
 	r.hitsMu.Lock()
 	defer r.hitsMu.Unlock()
 	return r.seen.Clone()
+}
+
+func (r *rig) seenURI() string {
+	r.hitsMu.Lock()
+	defer r.hitsMu.Unlock()
+	return r.uri
 }
 
 func (r *rig) gateHits() int {
@@ -250,6 +264,26 @@ func TestRelayHeaders(t *testing.T) {
 		got.Header.Get("Bugnet-Gate-Response") != "" {
 		t.Errorf("a gate answer without Bugnet-Gate-Response reached the client as %d %q",
 			got.StatusCode, got.Header.Get("Bugnet-Gate-Response"))
+	}
+}
+
+func TestRelayKeepsTheVisitorsBytes(t *testing.T) {
+	r := newRig(t, okGate)
+	// ReverseProxy alone would drop every parameter here but d, the edge and the gate keep them
+	const uri = "/a%2Fb//c?a=1;b=2&q=100%&x=%zz&d=1"
+	q, err := http.NewRequest(http.MethodGet, r.relay.URL+uri, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.Header = r.routed()
+	resp, err := r.relay.Client().Do(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || r.seenURI() != uri {
+		t.Errorf("the gate got %q and the client %d, the edge sent %q", r.seenURI(),
+			resp.StatusCode, uri)
 	}
 }
 
@@ -350,7 +384,7 @@ func TestWakesPausedVM(t *testing.T) {
 	if resp := r.get(t, r.routed()); resp.StatusCode != http.StatusOK {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
-	want := []string{"lookup " + vmA, "wake " + vmA, "dial " + gA.String()}
+	want := []string{"lookup " + vmA, "wake " + vmA, "dial " + gA.String(), "lookup " + vmA}
 	if got := r.b.all(); !slices.Equal(got, want) {
 		t.Errorf("the relay did %v, want %v", got, want)
 	}
@@ -374,6 +408,50 @@ func TestWakesPausedVM(t *testing.T) {
 	}
 	if n := r.b.count("wake "); n != 0 {
 		t.Errorf("the relay woke a running VM: %v", r.b.all())
+	}
+}
+
+func TestRelayRechecksTheRouteAfterTheDial(t *testing.T) {
+	for name, change := range map[string]func(rc *fakeRoutes){
+		"the VM ended": func(rc *fakeRoutes) { delete(rc.routes, vmA) },
+		"the VM moved": func(rc *fakeRoutes) {
+			rt := rc.routes[vmA]
+			rt.Slot, rt.Addr = 4, netip.MustParseAddr("10.12.0.9")
+			rc.routes[vmA] = rt
+		},
+		"another VM's route": func(rc *fakeRoutes) {
+			rt := rc.routes[vmA]
+			rt.ID = vmB
+			rc.routes[vmA] = rt
+		},
+		"the core is down": func(rc *fakeRoutes) {
+			rc.lookupErr = errors.New("dial unix routes.sock: connection refused")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, okGate)
+			r.beforeDial = func() {
+				r.rc.mu.Lock()
+				defer r.rc.mu.Unlock()
+				change(r.rc)
+			}
+			resp := r.get(t, r.routed())
+			if resp.StatusCode != http.StatusBadGateway ||
+				resp.Header.Get("Bugnet-Gate-Response") != "" {
+				t.Errorf("status %d %v, want the relay's own 502", resp.StatusCode, resp.Header)
+			}
+			if r.gateHits() != 0 {
+				t.Error("the request reached the slot's gate after its VM left the slot")
+			}
+		})
+	}
+	r := newRig(t, okGate)
+	if resp := r.get(t, r.routed()); resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	want := []string{"lookup " + vmA, "dial " + gA.String(), "lookup " + vmA}
+	if got := r.b.all(); !slices.Equal(got, want) {
+		t.Errorf("the relay did %v, want %v", got, want)
 	}
 }
 
@@ -654,23 +732,8 @@ func TestNoWriteTimeout(t *testing.T) {
 			}
 		}
 	}))
-	dir := t.TempDir()
-	chain, key, leaf := testPair(t, 7)
-	writePair(t, dir, chain, key)
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := Server(Handler(r.rc, r.dial), CertSource(dir))
-	go func() { _ = srv.ServeTLS(ln, "", "") }()
-	t.Cleanup(func() { _ = srv.Close() })
-	pool := x509.NewCertPool()
-	pool.AddCert(leaf)
-	client := &http.Client{Transport: &http.Transport{
-		TLSClientConfig:   &tls.Config{RootCAs: pool, ServerName: "h1.hosts.bugnet.sh"},
-		ForceAttemptHTTP2: true,
-	}}
-	q, _ := http.NewRequest(http.MethodGet, "https://"+ln.Addr().String()+"/stream", nil)
+	addr, client := tlsRelay(t, Handler(r.rc, r.dial))
+	q, _ := http.NewRequest(http.MethodGet, "https://"+addr+"/stream", nil)
 	q.Header = r.routed()
 	start := time.Now()
 	resp, err := client.Do(q)
@@ -683,6 +746,199 @@ func TestNoWriteTimeout(t *testing.T) {
 	lines := strings.Count(string(b), "\n")
 	if err != nil || took < streamFor || lines < int(streamFor/every) {
 		t.Errorf("the stream ended after %v with %d chunks: %v", took, lines, err)
+	}
+}
+
+// tlsRelay serves h through Server on a loopback port, and a client set as the edge's transport
+func tlsRelay(t *testing.T, h http.Handler) (string, *http.Client) {
+	t.Helper()
+	dir := t.TempDir()
+	chain, key, leaf := testPair(t, 7)
+	writePair(t, dir, chain, key)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := Server(h, CertSource(dir))
+	go func() { _ = srv.ServeTLS(ln, "", "") }()
+	t.Cleanup(func() { _ = srv.Close() })
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	// the edge's preview transport takes HTTP/2 wherever the relay offers it
+	tr := &http.Transport{
+		TLSClientConfig:     &tls.Config{RootCAs: pool, ServerName: "h1.hosts.bugnet.sh"},
+		ForceAttemptHTTP2:   true,
+		DisableCompression:  true,
+		MaxIdleConnsPerHost: 64,
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	return ln.Addr().String(), &http.Client{Transport: tr}
+}
+
+// endless is an upload that never ends, counting what the client has read of it
+type endless struct{ n atomic.Int64 }
+
+func (e *endless) Read(p []byte) (int, error) {
+	clear(p)
+	e.n.Add(int64(len(p)))
+	return len(p), nil
+}
+
+// stalled waits until n holds still for half a second
+func stalled(t *testing.T, n *atomic.Int64) {
+	t.Helper()
+	last, since := int64(-1), time.Now()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); {
+		if v := n.Load(); v != last {
+			last, since = v, time.Now()
+		} else if v > 0 && time.Since(since) >= 500*time.Millisecond {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("the upload never stalled, %d bytes read", n.Load())
+}
+
+func TestOneStalledUploadHoldsNoOtherVM(t *testing.T) {
+	gB := netip.MustParseAddr("10.12.0.9")
+	tokA, hashA := mint(t)
+	tokB, hashB := mint(t)
+	rc := &fakeRoutes{b: &book{}, routes: map[string]routes.Route{
+		vmA: {ID: vmA, Slot: 3, Addr: gA, Port: GatePort, TokenHash: hashA},
+		vmB: {ID: vmB, Slot: 4, Addr: gB, Port: GatePort, TokenHash: hashB},
+	}}
+	gateB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		_, _ = io.Copy(io.Discard, q.Body)
+		w.Header().Set("Bugnet-Gate-Response", "1")
+	}))
+	t.Cleanup(gateB.Close)
+	// a's gate takes the connection and reads nothing, as an app that takes no upload
+	var mu sync.Mutex
+	var held []net.Conn
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range held {
+			_ = c.Close()
+		}
+	})
+	dial := func(ctx context.Context, a netip.Addr) (net.Conn, error) {
+		if a == gA {
+			relaySide, gateSide := net.Pipe()
+			mu.Lock()
+			held = append(held, gateSide)
+			mu.Unlock()
+			return relaySide, nil
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", gateB.Listener.Addr().String())
+	}
+	addr, client := tlsRelay(t, Handler(rc, dial))
+	post := func(ctx context.Context, id, tok string, body io.Reader) (*http.Response, error) {
+		q, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/up", body)
+		if err != nil {
+			return nil, err
+		}
+		q.Header.Set(HeaderVM, id)
+		q.Header.Set(HeaderToken, tok)
+		return client.Do(q)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := post(ctx, vmB, tokB, strings.NewReader("ten bytes!"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Proto != "HTTP/1.1" {
+		t.Errorf("b's POST gave %d over %s, want 200 over HTTP/1.1 alone", resp.StatusCode,
+			resp.Proto)
+	}
+	actx, acancel := context.WithCancel(context.Background())
+	t.Cleanup(acancel)
+	up := &endless{}
+	go func() {
+		if r, err := post(actx, vmA, tokA, up); err == nil {
+			_ = r.Body.Close()
+		}
+	}()
+	stalled(t, &up.n)
+	start := time.Now()
+	resp, err = post(ctx, vmB, tokB, strings.NewReader("ten bytes!"))
+	if err != nil {
+		t.Fatalf("b's POST while a's upload of %d bytes stalls failed after %v: %v",
+			up.n.Load(), time.Since(start), err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("b's POST while a's upload stalls gave %d", resp.StatusCode)
+	}
+}
+
+func TestRelayTakesTheEdgesHeaderSize(t *testing.T) {
+	r := newRig(t, okGate)
+	addr, client := tlsRelay(t, Handler(r.rc, r.dial))
+	// the edge takes a request header of 1 MiB, a full cookie jar among them
+	cookie := "jar=" + strings.Repeat("c", 900<<10)
+	for _, conn := range []string{"a new connection", "a warm connection"} {
+		q, _ := http.NewRequest(http.MethodGet, "https://"+addr+"/", nil)
+		q.Header = r.routed()
+		q.Header.Set("Cookie", cookie)
+		resp, err := client.Do(q)
+		if err != nil {
+			t.Fatalf("on %s: %v", conn, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || r.seenHeader().Get("Cookie") != cookie {
+			t.Errorf("on %s 900 KiB of cookies gave %d and reached the gate as %d bytes", conn,
+				resp.StatusCode, len(r.seenHeader().Get("Cookie")))
+		}
+	}
+}
+
+func TestLineLimit(t *testing.T) {
+	var lines []string
+	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	t.Cleanup(func() { logf = func(string, ...any) {} })
+	clk := &clock{now: time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)}
+	l := newLineLimit(clk.Now)
+	for i := range 3 * lineBurst {
+		l.logf("line %d", i)
+	}
+	clk.add(lineWindow - time.Second)
+	l.logf("late")
+	if len(lines) != lineBurst || lines[0] != "line 0" {
+		t.Fatalf("a window passed %d lines, want the first %d: %q", len(lines), lineBurst, lines)
+	}
+	clk.add(time.Second)
+	l.logf("next")
+	want := []string{"relay: 21 lines about requests were dropped", "next"}
+	if got := lines[lineBurst:]; !slices.Equal(got, want) {
+		t.Errorf("the next window wrote %q, want %q", got, want)
+	}
+}
+
+func TestRelayBoundsItsLines(t *testing.T) {
+	var mu sync.Mutex
+	n := 0
+	logf = func(string, ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		n++
+	}
+	t.Cleanup(func() { logf = func(string, ...any) {} })
+	r := newRig(t, okGate)
+	r.gate.Close()
+	for range 3 * lineBurst {
+		if resp := r.get(t, r.routed()); resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("a gate that is down gave %d", resp.StatusCode)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if n != lineBurst {
+		t.Errorf("%d failed requests wrote %d lines, want %d", 3*lineBurst, n, lineBurst)
 	}
 }
 

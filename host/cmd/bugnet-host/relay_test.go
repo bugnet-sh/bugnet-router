@@ -23,14 +23,16 @@ func TestRelayKind(t *testing.T) {
 		return nil, errors.New("unused")
 	}
 	var stderr bytes.Buffer
-	for _, args := range [][]string{{"extra"}, {"-config", "/etc/bugnet-host/host.toml"}} {
+	for _, args := range [][]string{{"extra"}, {"-config", "/etc/bugnet-host/host.toml"}, {},
+		{"-routes", "/run/routes.sock"}} {
 		if code := relayMain(context.Background(), args, &stderr, never); code != 2 {
 			t.Errorf("relay %q gave %d, want 2", args, code)
 		}
 	}
 	failing := func() (net.Listener, error) { return nil, errors.New("no socket") }
 	stderr.Reset()
-	if code := relayMain(context.Background(), nil, &stderr, failing); code != 1 ||
+	if code := relayMain(context.Background(), []string{"-cert-dir", t.TempDir()}, &stderr,
+		failing); code != 1 ||
 		!strings.Contains(stderr.String(), "no socket") {
 		t.Errorf("with no listener the relay gave %d: %s", code, stderr.String())
 	}

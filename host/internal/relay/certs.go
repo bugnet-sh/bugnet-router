@@ -16,8 +16,8 @@ import (
 // certWait is how long a read of the gate file serves before the next read
 const certWait = 10 * time.Second
 
-// maxCertFile bounds the gate file, the chain and the key of at most 64 KiB each
-const maxCertFile = 128 << 10
+// maxCertFile bounds the gate file above the about 134 KiB GateFile writes from two 64 KiB inputs
+const maxCertFile = 256 << 10
 
 // errNoCert is the handshake's error while the relay holds no pair
 var errNoCert = errors.New("relay: no certificate yet")

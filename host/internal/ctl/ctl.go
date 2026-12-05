@@ -61,9 +61,9 @@ func Serve(ctx context.Context, path string, h func(context.Context, Request) Re
 // serve answers peers of uid peer alone, checking each request before h sees it
 func serve(ctx context.Context, path string, h func(context.Context, Request) Response,
 	peer int) error {
-	ln, err := listen(path)
+	ln, err := Listen(path, 0o600, -1)
 	if err != nil {
-		return err
+		return fmt.Errorf("ctl: %w", err)
 	}
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()
@@ -82,8 +82,8 @@ func serve(ctx context.Context, path string, h func(context.Context, Request) Re
 	}
 }
 
-// listen makes the socket at path 0600, replacing a stale socket and never a live one or a file
-func listen(path string) (*net.UnixListener, error) {
+// Listen makes the socket at path in mode and group gid, -1 keeping it, over a stale socket alone
+func Listen(path string, mode fs.FileMode, gid int) (*net.UnixListener, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -93,11 +93,11 @@ func listen(path string) (*net.UnixListener, error) {
 	case err != nil:
 		return nil, err
 	case fi.Mode()&fs.ModeSocket == 0:
-		return nil, fmt.Errorf("ctl: %s exists and is not a socket", path)
+		return nil, fmt.Errorf("%s exists and is not a socket", path)
 	default:
 		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
 			_ = c.Close()
-			return nil, fmt.Errorf("ctl: a core already serves %s", path)
+			return nil, fmt.Errorf("a core already serves %s", path)
 		}
 		if err := os.Remove(path); err != nil {
 			return nil, err
@@ -108,7 +108,13 @@ func listen(path string) (*net.UnixListener, error) {
 		return nil, err
 	}
 	ln.SetUnlinkOnClose(true)
-	if err := os.Chmod(path, 0o600); err != nil {
+	if gid >= 0 {
+		if err := os.Chown(path, -1, gid); err != nil {
+			_ = ln.Close()
+			return nil, err
+		}
+	}
+	if err := os.Chmod(path, mode); err != nil {
 		_ = ln.Close()
 		return nil, err
 	}

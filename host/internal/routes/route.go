@@ -1,5 +1,5 @@
 // Package routes is what the core tells the gate relay about a VM's gate (spec 5.2)
-// The relay reads routes over a socket only it and root may open, and never learns a token
+// The relay reads routes over a socket only it and root may open, each with a token's hash alone
 package routes
 
 import "net/netip"
