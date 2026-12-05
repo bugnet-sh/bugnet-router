@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -46,6 +49,88 @@ func (g *pipeGate) dial(_ context.Context, _ netip.Addr) (net.Conn, error) {
 		_, _ = gateSide.Write(answer)
 	}()
 	return relaySide, nil
+}
+
+// goHeaderEnd is where Go's transport stops reading data as an answer header, past every 1xx
+func goHeaderEnd(data []byte) (int, error) {
+	r := bytes.NewReader(data)
+	br := bufio.NewReader(r)
+	for {
+		res, err := http.ReadResponse(br, nil)
+		if err != nil {
+			return 0, err
+		}
+		if res.StatusCode < 100 || res.StatusCode > 199 ||
+			res.StatusCode == http.StatusSwitchingProtocols {
+			return len(data) - r.Len() - br.Buffered(), nil
+		}
+	}
+}
+
+// checkScan feeds data to a headerScan in pieces of each size and holds it to Go's own parse
+func checkScan(t *testing.T, data []byte) {
+	t.Helper()
+	goEnd, goErr := goHeaderEnd(data)
+	for _, step := range []int{1, 2, 3, 7, 4096, len(data) + 1} {
+		var s headerScan
+		end, lines, commas := 0, 0, 0
+		for rest := data; len(rest) > 0 && !s.done; {
+			k := min(step, len(rest))
+			n, l, c := s.feed(rest[:k])
+			end, lines, commas = end+n, lines+l, commas+c
+			rest = rest[k:]
+		}
+		// where Go parses the header the scan ends with it, so no line of it goes uncharged
+		if goErr == nil && (!s.done || end != goEnd) {
+			t.Fatalf("in pieces of %d the scan ended at %d (done %v), Go's header at %d: %q",
+				step, end, s.done, goEnd, data)
+		}
+		// where the scan ends, Go reads no further header, though it may refuse what it read
+		if _, err := goHeaderEnd(data[:end]); s.done &&
+			(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			t.Fatalf("in pieces of %d the scan ended at %d, where Go reads on: %q", step, end,
+				data)
+		}
+		if n := bytes.Count(data[:end], []byte{'\n'}); lines != n {
+			t.Fatalf("in pieces of %d the scan counted %d lines of %d: %q", step, lines, n, data)
+		}
+		if n := bytes.Count(data[:end], []byte{','}); commas != n {
+			t.Fatalf("in pieces of %d the scan counted %d commas of %d: %q", step, commas, n, data)
+		}
+	}
+}
+
+// scanSeeds are answers whose header ends where only a parse of each status line can tell
+var scanSeeds = []string{
+	"HTTP/1.1 200 OK\r\nA: b, c\r\n\r\nbody\n\n\n,,,",
+	"HTTP/1.1 200 OK\n\nbare newlines\n\n",
+	"HTTP/1.1 103 Early Hints\r\nLink: </a>, </b>\r\n\r\nHTTP/1.1 200 OK\r\nX: a\r\n\r\n,\n",
+	strings.Repeat("HTTP/1.1 100 Continue\r\n\r\n", 3) + "HTTP/1.1 204 No Content\r\n\r\n\r\n",
+	"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\n\n",
+	"HTTP/1.1    200   OK\r\n\r\n\n",
+	"HTTP/1.1 200\r\n\r\n\n",
+	"HTTP/1.1 199\r\n\r\nHTTP/1.1 200\r\n\r\n\n",
+	"HTTP/1.1 +20 X\r\n\r\n\n",
+	"HTTP/1.1 -20 X\r\n\r\n\n",
+	"HTTP/1.1 1000 X\r\n\r\n\n",
+	"HTTP/1.1 20\r\r\n\r\n\n",
+	"HTTP/1.1 200\r\r\n\r\n\n",
+	"HTTP/1.1 2\r0\r\n\r\n\n",
+	"HTTP/1.1 200 OK\r\nX: a\r\n \r\n\r\nbody\n",
+	"HTTP/1.1 200 OK\r\nX: a\r\n\r\r\n\r\n\n",
+	"HTTP/1.1 103 X\r\nContent-Length: 3\r\n\r\nHTTP/1.1 200 OK\r\n\r\n\n",
+	"HTTP/1.1 200 OK\r\nTrailer: A, B, C\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nA: ,\r\n\r\n",
+	"\r\nHTTP/1.1 200 OK\r\n\r\n",
+	"HTTP/1.1\r\n\r\n",
+	"HTTP/1.1 200 OK\r\n",
+	"",
+}
+
+func FuzzHeaderScan(f *testing.F) {
+	for _, s := range scanSeeds {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) { checkScan(t, data) })
 }
 
 func FuzzGateAnswer(f *testing.F) {
@@ -87,6 +172,14 @@ func FuzzGateAnswer(f *testing.F) {
 		"HTTP/1.1 200 OK\n\nbare newlines",
 		"HTTP/1.1 200 OK\r\nConnection: Bugnet-Gate-Response, close\r\n" +
 			"Bugnet-Gate-Response: 1\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nBugnet-Gate-Response: 1\r\nTrailer: Grpc-Status, Grpc-Message\r\n" +
+			"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nGrpc-Status: 0\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nBugnet-Gate-Response: 1\r\nTrailer: " + trailerKeys(17) + "\r\n" +
+			"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nTrailer: " + strings.Repeat(",", 50000) + "a\r\n" +
+			"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nTrailer: " + strings.Repeat(",", 50000) + "\fa\r\n" +
+			"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
 	} {
 		f.Add([]byte(s))
 	}
@@ -118,12 +211,41 @@ func FuzzGateAnswer(f *testing.F) {
 		if p != nil && p != http.ErrAbortHandler {
 			t.Fatalf("the relay panicked on %q: %v", answer, p)
 		}
-		if _, perr := http.ReadResponse(bufio.NewReader(bytes.NewReader(answer)), q); perr != nil {
-			if p != nil || rec.Code != http.StatusBadGateway ||
-				rec.Header().Get("Bugnet-Gate-Response") != "" {
+		// the relay may refuse for its share an answer the parser would refuse, before the parse
+		res, perr := http.ReadResponse(bufio.NewReader(bytes.NewReader(answer)), q)
+		if perr != nil {
+			if p != nil || !ownRefusal(rec) {
 				t.Errorf("an answer the parser refuses (%v) reached the client as %d %v", perr,
 					rec.Code, rec.Header())
 			}
+			return
+		}
+		if res.StatusCode >= 200 && len(res.Trailer) > maxTrailerKeys && !ownRefusal(rec) {
+			t.Errorf("an answer of %d trailer keys reached the client as %d %v",
+				len(res.Trailer), rec.Code, rec.Header())
 		}
 	})
+}
+
+// ownRefusal says whether the relay answered its own 502 or a full share's 503, unmarked
+func ownRefusal(rec *httptest.ResponseRecorder) bool {
+	if rec.Header().Get("Bugnet-Gate-Response") != "" {
+		return false
+	}
+	switch body := rec.Body.String(); rec.Code {
+	case http.StatusBadGateway:
+		return true
+	case http.StatusServiceUnavailable:
+		return body == errVMFull.Error()+"\n" || body == errRelayFull.Error()+"\n"
+	}
+	return false
+}
+
+// trailerKeys is a Trailer value announcing n keys
+func trailerKeys(n int) string {
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = "K" + strconv.Itoa(i)
+	}
+	return strings.Join(keys, ", ")
 }

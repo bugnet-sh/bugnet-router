@@ -3,7 +3,6 @@
 package relay
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -50,6 +49,8 @@ const (
 	// maxGateHeader bounds a gate's response header, which a hostile guest writes
 	maxGateHeader = 256 << 10
 	copyBuffer    = 32 << 10
+	// maxTrailerKeys bounds the trailer keys a request or an answer announces, as Go copies each
+	maxTrailerKeys = 16
 )
 
 // What requests in flight may hold, sized under the relay unit's MemoryMax of 256 MiB
@@ -84,6 +85,9 @@ const (
 var (
 	errVMFull    = errors.New("the sandbox has too many requests in flight")
 	errRelayFull = errors.New("the relay has too many requests in flight")
+	// errTrailers and errRequestTrailers refuse an answer or a request past maxTrailerKeys
+	errTrailers        = errors.New("the sandbox's gate announced too many trailer keys")
+	errRequestTrailers = errors.New("the request announces too many trailer keys")
 )
 
 // readsFull ends a connection whose big header finds every read and every wait taken
@@ -136,7 +140,11 @@ func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
 				return nil, err
 			}
 			// another VM may hold the slot by the time the connect lands, so the route is read anew
-			if err := t.recheck(rc); err != nil {
+			err = t.recheck(rc)
+			if err == nil {
+				err = t.dialed(c)
+			}
+			if err != nil {
 				_ = c.Close()
 				return nil, err
 			}
@@ -152,17 +160,12 @@ func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
 		Rewrite:   rewrite,
 		Transport: tr,
 		ModifyResponse: func(res *http.Response) error {
-			// a gate's status of 0 to 99 would make WriteHeader panic, so it is no answer
-			if res.StatusCode < 100 || res.StatusCode > 999 {
-				return fmt.Errorf("the gate answered status %d", res.StatusCode)
+			err := pass(res)
+			if err != nil {
+				// the transport keeps a refused answer while it drains, so its maps are let go now
+				res.Header, res.Trailer = nil, nil
 			}
-			t, _ := res.Request.Context().Value(targetKey{}).(*target)
-			if t == nil {
-				return errors.New("an answer with no target")
-			}
-			// Go holds the gate's header now, which stays in memory while the answer streams
-			t.parsed()
-			return nil
+			return err
 		},
 		FlushInterval: -1,
 		BufferPool:    &buffers{},
@@ -177,13 +180,34 @@ func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
 			if r.Context().Err() == nil {
 				lines.logf("relay: %s: %v", r.Header.Get(HeaderVM), err)
 			}
-			if errors.Is(err, errVMFull) || errors.Is(err, errRelayFull) {
-				refuse(w, http.StatusServiceUnavailable, err.Error())
-				return
+			switch {
+			case errors.Is(err, errVMFull) || errors.Is(err, errRelayFull):
+				refuse(w, r, http.StatusServiceUnavailable, err.Error())
+			case errors.Is(err, errTrailers):
+				refuse(w, r, http.StatusBadGateway, errTrailers.Error())
+			default:
+				refuse(w, r, http.StatusBadGateway, "the sandbox's gate does not answer")
 			}
-			refuse(w, http.StatusBadGateway, "the sandbox's gate does not answer")
 		},
 	}}
+}
+
+// pass readies a gate's answer to stream to the edge, or answers why the relay refuses it
+func pass(res *http.Response) error {
+	// a gate's status of 0 to 99 would make WriteHeader panic, so it is no answer
+	if res.StatusCode < 100 || res.StatusCode > 999 {
+		return fmt.Errorf("the gate answered status %d", res.StatusCode)
+	}
+	t, _ := res.Request.Context().Value(targetKey{}).(*target)
+	if t == nil {
+		return errors.New("an answer with no target")
+	}
+	// the proxy holds each announced trailer key while the answer streams and sends it on
+	if len(res.Trailer) > maxTrailerKeys {
+		return fmt.Errorf("%w (%d)", errTrailers, len(res.Trailer))
+	}
+	// Go holds the gate's header now, which stays in memory while the answer streams
+	return t.parsed(len(res.Trailer))
 }
 
 type handler struct {
@@ -205,8 +229,13 @@ type target struct {
 	// charged is what the request holds of the budget, given back at end
 	charged int64
 	ended   bool
-	// answer counts the bytes of the gate's answer header until Go has parsed it
+	// gate is the request's connection to its gate, closed at end
+	gate net.Conn
+	// scan finds the end of the gate's answer header, whose bytes, lines and commas are counted
+	scan     headerScan
 	answer   int64
+	lines    int64
+	commas   int64
 	answered bool
 	failed   error
 }
@@ -234,8 +263,23 @@ func (t *target) end() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.ended = true
+	// the transport drains a body closed early for up to 50 ms, holding its answer past the charge
+	if t.gate != nil {
+		_ = t.gate.Close()
+	}
 	t.held.give(t.id, t.charged)
 	t.charged = 0
+}
+
+// dialed keeps the gate connection for end to close, unless the request has already ended
+func (t *target) dialed(c net.Conn) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ended {
+		return net.ErrClosed
+	}
+	t.gate = c
+	return nil
 }
 
 // read charges bytes of the gate's answer header as they arrive, before Go parses any of them
@@ -245,14 +289,21 @@ func (t *target) read(p []byte) error {
 	if t.failed != nil || t.answered {
 		return t.failed
 	}
-	n := int64(len(p))
-	lines := int64(bytes.Count(p, []byte{'\n'}))
-	if err := t.chargeLocked(answerParse*n + fieldCost*lines); err != nil {
+	// body bytes read with the header wait in the transport's own buffer, so they cost nothing
+	n, lines, commas := t.scan.feed(p)
+	if n == 0 {
+		return nil
+	}
+	// Go keeps a field for each line and splits a Trailer value into a key at each comma
+	cost := answerParse*int64(n) + fieldCost*int64(lines+commas)
+	if err := t.chargeLocked(cost); err != nil {
 		// bufio hides an error that comes with buffered bytes, so the answer stays failed
 		t.failed = err
 		return err
 	}
-	t.answer += n
+	t.answer += int64(n)
+	t.lines += int64(lines)
+	t.commas += int64(commas)
 	return nil
 }
 
@@ -263,17 +314,127 @@ func (t *target) readFailed() error {
 	return t.failed
 }
 
-// parsed gives back the parse's share of the answer's charge, as Go now holds the header
-func (t *target) parsed() {
+// parsed keeps the header's bytes, lines and trailer keys while the answer streams, past the parse
+func (t *target) parsed(keys int) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.answered || t.ended {
-		return
+		return nil
+	}
+	took := answerParse*t.answer + fieldCost*(t.lines+t.commas)
+	keep := t.answer + fieldCost*(t.lines+int64(keys))
+	if keep > took {
+		// a key in a short header can cost more than its comma took, so the rest is taken now
+		if err := t.chargeLocked(keep - took); err != nil {
+			t.failed = err
+			return err
+		}
+	} else {
+		t.held.give(t.id, took-keep)
+		t.charged -= took - keep
 	}
 	t.answered = true
-	back := (answerParse - 1) * t.answer
-	t.held.give(t.id, back)
-	t.charged -= back
+	return nil
+}
+
+// headerScan finds where a gate's answer header ends as Go's transport reads it, past every 1xx
+type headerScan struct {
+	// done is set at the blank line that ends the last answer's header, where the body begins
+	done bool
+	// fields is set past an answer's status line, final when that answer is the last Go reads
+	fields bool
+	final  bool
+	// the line being read, its length up to 2 and its first byte
+	lineLen   int
+	lineFirst byte
+	// the status code as Go cuts it, at most one byte past the three it must have
+	phase int
+	code  [4]byte
+	codeN int
+}
+
+// feed answers how many bytes of p belong to the header, and the newlines and commas among them
+func (s *headerScan) feed(p []byte) (n, lines, commas int) {
+	for i, c := range p {
+		if s.done {
+			return i, lines, commas
+		}
+		switch c {
+		case '\n':
+			lines++
+			s.endLine()
+			continue
+		case ',':
+			commas++
+		}
+		if s.lineLen == 0 {
+			s.lineFirst = c
+		}
+		if s.lineLen < 2 {
+			s.lineLen++
+		}
+		if !s.fields {
+			s.statusByte(c)
+		}
+	}
+	return len(p), lines, commas
+}
+
+// endLine ends the header at a blank line after the last answer's fields, as textproto does
+func (s *headerScan) endLine() {
+	blank := s.lineLen == 0 || s.lineLen == 1 && s.lineFirst == '\r'
+	switch {
+	case !s.fields:
+		s.final = s.finalCode()
+		s.fields = true
+	case blank && s.final:
+		s.done = true
+	case blank:
+		s.fields = false
+	}
+	s.lineLen, s.phase, s.codeN = 0, 0, 0
+}
+
+// statusByte cuts the code from a status line, after the proto's first space and the spaces after
+func (s *headerScan) statusByte(c byte) {
+	switch {
+	case s.phase == 0:
+		if c == ' ' {
+			s.phase = 1
+		}
+	case s.phase > 2:
+		// the reason phrase after the code changes nothing
+	case c == ' ':
+		// spaces before the code are trimmed, and the first one after it ends the code
+		if s.phase == 2 {
+			s.phase = 3
+		}
+	default:
+		s.phase = 2
+		if s.codeN < len(s.code) {
+			s.code[s.codeN] = c
+		}
+		if s.codeN <= len(s.code) {
+			s.codeN++
+		}
+	}
+}
+
+// finalCode answers whether Go reads no further answer after this one, which is not a 1xx or a 101
+func (s *headerScan) finalCode() bool {
+	n := s.codeN
+	// a code that runs to the line's end loses the carriage return bufio drops before a newline
+	if s.phase == 2 && n >= 1 && n <= len(s.code) && s.code[n-1] == '\r' {
+		n--
+	}
+	if n != 3 {
+		return false
+	}
+	code, err := strconv.Atoi(string(s.code[:3]))
+	if err != nil || code < 0 {
+		return false
+	}
+	return code < 100 || code > 199 || code == http.StatusSwitchingProtocols
 }
 
 // gateConn charges what the transport reads of a gate's answer header to its request
@@ -315,35 +476,40 @@ func (t *target) recheck(rc RouteClient) error {
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id, ok := only(r.Header, HeaderVM)
 	if !ok || !records.ValidID(id) {
-		refuse(w, http.StatusBadGateway, "no such sandbox")
+		refuse(w, r, http.StatusBadGateway, "no such sandbox")
+		return
+	}
+	// the request holds each announced trailer key and the proxy copies it, so it announces few
+	if len(r.Trailer) > maxTrailerKeys {
+		refuse(w, r, http.StatusRequestHeaderFieldsTooLarge, errRequestTrailers.Error())
 		return
 	}
 	// the header is in memory until the request ends, so it is charged before the core is asked
 	t := &target{id: id, held: h.held}
 	if err := t.charge(requestCost + requestBytes(r)); err != nil {
 		h.lines.logf("relay: %s: %v", id, err)
-		refuse(w, http.StatusServiceUnavailable, err.Error())
+		refuse(w, r, http.StatusServiceUnavailable, err.Error())
 		return
 	}
 	defer t.end()
 	rt, found, err := h.rc.Lookup(id)
 	if err != nil {
 		h.lines.logf("relay: lookup %s: %v", id, err)
-		refuse(w, http.StatusBadGateway, "no such sandbox")
+		refuse(w, r, http.StatusBadGateway, "no such sandbox")
 		return
 	}
 	if !found || rt.ID != id || !rt.Addr.Is4() {
-		refuse(w, http.StatusBadGateway, "no such sandbox")
+		refuse(w, r, http.StatusBadGateway, "no such sandbox")
 		return
 	}
 	if !tokenMatches(r.Header, rt.TokenHash) {
-		refuse(w, http.StatusForbidden, "the route token does not match")
+		refuse(w, r, http.StatusForbidden, "the route token does not match")
 		return
 	}
 	if rt.Paused {
 		if err := h.rc.Wake(id); err != nil {
 			h.lines.logf("relay: wake %s: %v", id, err)
-			refuse(w, http.StatusBadGateway, "no such sandbox")
+			refuse(w, r, http.StatusBadGateway, "no such sandbox")
 			return
 		}
 	}
@@ -391,13 +557,17 @@ func tokenMatches(h http.Header, hexHash string) bool {
 	return subtle.ConstantTimeCompare(sum[:], want) == 1
 }
 
-// requestBytes is about what a request's line and header hold, the target parsed beside its text
+// requestBytes is about what a request's line, header and trailer keys hold, its target twice
 func requestBytes(r *http.Request) int64 {
 	n := 2*len(r.RequestURI) + len(r.Method) + len(r.Proto) + len(r.Host)
 	for k, vs := range r.Header {
 		for _, v := range vs {
 			n += len(k) + len(v) + fieldCost
 		}
+	}
+	// Go splits the Trailer value into a map of keys, which the proxy's clone copies
+	for k := range r.Trailer {
+		n += len(k) + fieldCost
 	}
 	return int64(n)
 }
@@ -443,13 +613,21 @@ func (b *budget) give(id string, n int64) {
 }
 
 // refuse answers the relay's own refusal, which carries no Bugnet header
-func refuse(w http.ResponseWriter, code int, msg string) {
+func refuse(w http.ResponseWriter, r *http.Request, code int, msg string) {
 	h := w.Header()
 	h.Set("Content-Type", "text/plain; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Content-Length", strconv.Itoa(len(msg)+1))
+	// unless the connection closes, Go reads a body nobody sent before it answers, past the charge
+	if r.ContentLength != 0 {
+		h.Set("Connection", "close")
+	}
 	w.WriteHeader(code)
 	_, _ = io.WriteString(w, msg+"\n")
+	// the proxy may still wait on the body as it returns, so the edge has its answer now
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // buffers reuses the proxy's copy buffers
