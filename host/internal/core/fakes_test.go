@@ -137,6 +137,8 @@ func newRigWith(t *testing.T, cfg hostcfg.Config) *rig {
 		// the first line of firecracker --version, which the core trims to 1.18.0
 		FCVersion: "Firecracker v1.18.0\n",
 		Reboot:    func() error { return r.step("reboot") },
+		// the window's value lives on tmpfs in production, here beside the records
+		WindowStore: window.SavedAt{Path: filepath.Join(dir, "window.json")},
 		Sleep: func(time.Duration) {
 			r.mu.Lock()
 			f := r.onSleep
@@ -781,15 +783,21 @@ type fakeFacts struct {
 	// releaseErr and shippedErr fail the reads of fc-release.json and fc-shipped
 	releaseErr error
 	shippedErr error
-	table      error
-	ioError    string
-	boot       string
+	// rebootErr and securityErr fail the reads of the reboot flag and the security mark
+	rebootErr   error
+	securityErr error
+	table       error
+	ioError     string
+	boot        string
 }
 
 func (f *fakeFacts) lock() func() { f.mu.Lock(); return f.mu.Unlock }
 
-func (f *fakeFacts) RebootRequired() (bool, error) { defer f.lock()(); return f.reboot, nil }
-func (f *fakeFacts) ClockSynced() (bool, error)    { defer f.lock()(); return !f.unsynced, nil }
+func (f *fakeFacts) RebootRequired() (bool, error) {
+	defer f.lock()()
+	return f.reboot, f.rebootErr
+}
+func (f *fakeFacts) ClockSynced() (bool, error) { defer f.lock()(); return !f.unsynced, nil }
 func (f *fakeFacts) SMARTWarnings() ([]string, error) {
 	defer f.lock()()
 	return slices.Clone(f.smart), nil
@@ -807,8 +815,11 @@ func (f *fakeFacts) FCShipped() (string, error) {
 	defer f.lock()()
 	return f.shipped, f.shippedErr
 }
-func (f *fakeFacts) SecurityFC() (string, error) { defer f.lock()(); return f.security, nil }
-func (f *fakeFacts) HostTable() error            { defer f.lock()(); return f.table }
+func (f *fakeFacts) SecurityFC() (string, error) {
+	defer f.lock()()
+	return f.security, f.securityErr
+}
+func (f *fakeFacts) HostTable() error { defer f.lock()(); return f.table }
 func (f *fakeFacts) DiskIOError() (string, bool) {
 	defer f.lock()()
 	return f.ioError, f.ioError != ""

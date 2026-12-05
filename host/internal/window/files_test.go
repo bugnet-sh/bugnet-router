@@ -240,3 +240,83 @@ func TestFilesSeenAtIsUTC(t *testing.T) {
 		t.Errorf("the release reads %q, %v", b, err)
 	}
 }
+
+func TestSavedWindow(t *testing.T) {
+	dir := t.TempDir()
+	s := SavedAt{Path: filepath.Join(dir, "window.json")}
+	if v, err := s.LoadWindow(); err != nil || v.BootID != "" || !v.DrainBy.IsZero() {
+		t.Errorf("no file reads %+v, %v", v, err)
+	}
+	local := time.Date(2026, 12, 8, 5, 0, 0, 0, time.FixedZone("plus1", 3600))
+	if err := s.SaveWindow(Saved{BootID: "boot-1", DrainBy: local}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.LoadWindow()
+	if err != nil || v.BootID != "boot-1" || !v.DrainBy.Equal(at(8, 4, 0, 0)) ||
+		v.DrainBy.Location() != time.UTC {
+		t.Errorf("the saved window reads %+v, %v", v, err)
+	}
+	// a link where the window goes is replaced by the rename and refused on a read
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.WriteFile(target, []byte(`{"boot_id": "boot-9"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(s.Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, s.Path); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s.LoadWindow(); err == nil {
+		t.Errorf("a linked window reads %+v", v)
+	}
+	if err := s.SaveWindow(Saved{BootID: "boot-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != `{"boot_id": "boot-9"}` {
+		t.Errorf("the write went through the link: %q", b)
+	}
+	if v, err := s.LoadWindow(); err != nil || v.BootID != "boot-2" || !v.DrainBy.IsZero() {
+		t.Errorf("the rewritten window reads %+v, %v", v, err)
+	}
+	if err := os.WriteFile(s.Path, []byte("tuesday"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s.LoadWindow(); err == nil {
+		t.Errorf("a window that is no JSON reads %+v", v)
+	}
+	leftovers(t, dir)
+	if got := HostSaved(); got.Path != "/run/bugnet-host/window.json" {
+		t.Errorf("HostSaved = %+v", got)
+	}
+}
+
+func TestWritesDropOldTemps(t *testing.T) {
+	f := files(t)
+	old := filepath.Join(f.Dir, "."+ReleaseFile+".tmp-crashed")
+	young := filepath.Join(f.Dir, "."+ReleaseFile+".tmp-writing")
+	other := filepath.Join(f.Dir, "."+SecurityFile+".tmp-crashed")
+	long := time.Now().Add(-2 * time.Hour)
+	for _, p := range []string{old, young, other} {
+		if err := os.WriteFile(p, []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{old, other} {
+		if err := os.Chtimes(p, long, long); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.WriteRelease(Release{Latest: "v1.18.1", SeenAt: at(7, 16, 0, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(old); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a crashed write's temp file stays: %v", err)
+	}
+	// a temp file a write may still hold, and one of another file, are left alone
+	for _, p := range []string{young, other} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("%s is gone: %v", filepath.Base(p), err)
+		}
+	}
+}

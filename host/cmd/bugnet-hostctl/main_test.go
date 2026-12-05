@@ -88,6 +88,10 @@ func TestUsageAndFailures(t *testing.T) {
 			t.Errorf("%q gave %d %q", args, code, errOut)
 		}
 	}
+	// the list says ping sends a real heartbeat, so no operator runs it to read the lines
+	if _, _, errOut := runArgs(); !strings.Contains(errOut, "sends a real ping") {
+		t.Errorf("the usage does not say what ping sends: %q", errOut)
+	}
 	if len(*sent) != 0 {
 		t.Errorf("bad command lines reached the core: %+v", *sent)
 	}

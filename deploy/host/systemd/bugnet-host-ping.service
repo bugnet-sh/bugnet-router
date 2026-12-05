@@ -10,6 +10,10 @@ Type=oneshot
 ExecStart=/opt/bugnet/host/current/bugnet-hostctl ping
 EnvironmentFile=/etc/bugnet-host/host.env
 TimeoutStartSec=50s
+# The lines the fail pings carried, so a new line pages while older ones stand
+StateDirectory=bugnet-host-ping
+StateDirectoryMode=0700
+InaccessiblePaths=-/var/lib/bugnet-host
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes

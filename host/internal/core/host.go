@@ -27,6 +27,8 @@ func (c *Core) Host(cl Caller, imageVersion string) *hostv1.HostResponse {
 		c.lastVersion = imageVersion
 	}
 	r, err := c.readLocked(now)
+	// a window that came reads cordoned at once, before the sweep or the timer cordons (R39)
+	c.windowDueLocked(now)
 	cordoned, why := c.cordonedLocked()
 	// the router compares now with its own clock, so a skewed server reads unavailable
 	out := &hostv1.HostResponse{
@@ -334,6 +336,29 @@ func (c *Core) releaseLines(now time.Time, add func(format string, args ...any))
 	}
 	if rerr == nil && serr == nil && window.CompareVersions(latest, shipped) > 0 {
 		add("Firecracker v%s is out, v%s is shipped", latest, shipped)
+	}
+	// a core on an older binary than the shipped one makes every VM pend each week, so it pages
+	if serr == nil && window.IsVersion(c.fcVersion) &&
+		window.CompareVersions(c.fcVersion, shipped) < 0 {
+		add("Firecracker v%s runs, v%s is shipped", c.fcVersion, shipped)
+	}
+	mark, err := c.d.Facts.SecurityFC()
+	if err != nil {
+		add("fc-security unreadable: %v", err)
+		return
+	}
+	if mark = window.CleanVersion(mark); mark == "" {
+		return
+	}
+	// the security fix that holds drain_by is named, so a missed window never goes unseen
+	older := 0
+	for _, v := range c.liveFC() {
+		if window.Pending(false, mark, []string{v}) {
+			older++
+		}
+	}
+	if older > 0 {
+		add("Firecracker v%s is a security fix, VMs live on an older one: %d", mark, older)
 	}
 }
 

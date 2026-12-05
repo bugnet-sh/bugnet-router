@@ -108,4 +108,26 @@ func TestHeartbeatAndReleaseUnits(t *testing.T) {
 	if !has(unitLines(t, "systemd/bugnet-host-window.service"), "PrivateNetwork=yes") {
 		t.Error("the window unit reaches the network, it talks to the core alone")
 	}
+	// the ping unit keeps the lines it sent in a folder of its own, and neither it nor the
+	// window unit sees the core's state folder, which holds the keys
+	wantLines(t, "bugnet-host-ping.service", ping, "StateDirectory=bugnet-host-ping",
+		"StateDirectoryMode=0700", "InaccessiblePaths=-/var/lib/bugnet-host")
+	wantLines(t, "bugnet-host-window.service",
+		unitLines(t, "systemd/bugnet-host-window.service"),
+		"InaccessiblePaths=-/var/lib/bugnet-host")
+	// fcwatch renames into the state folder, so everything in it that fcwatch never writes is
+	// shut off or read-only
+	wantLines(t, "bugnet-host-fcwatch.service", watch,
+		"InaccessiblePaths=-/var/lib/bugnet-host/keys")
+	var ro []string
+	for _, l := range watch {
+		if v, ok := strings.CutPrefix(l, "ReadOnlyPaths="); ok {
+			ro = append(ro, strings.Fields(v)...)
+		}
+	}
+	for _, d := range []string{"templates", "vms", "relay", "logs"} {
+		if !has(ro, "-/var/lib/bugnet-host/"+d) {
+			t.Errorf("bugnet-host-fcwatch.service can write /var/lib/bugnet-host/%s", d)
+		}
+	}
 }

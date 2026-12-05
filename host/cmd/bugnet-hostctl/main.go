@@ -67,6 +67,8 @@ func usage(w io.Writer) {
 	for _, c := range ctl.Commands {
 		_, _ = fmt.Fprintf(w, "  %s\n", c.Usage())
 	}
+	_, _ = fmt.Fprintln(w, "ping is the heartbeat timer's, it sends a real ping to the "+
+		"addresses in host.env")
 }
 
 // locals are the commands bugnet-hostctl runs itself, each as root

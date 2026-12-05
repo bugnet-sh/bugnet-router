@@ -205,6 +205,12 @@ type Core struct {
 	winDrain     time.Time
 	// windowRuns is true from a window's cordon until its reboot or an uncordon, never a sweep
 	windowRuns bool
+	// winGen numbers each run of the window, an uncordon moving it on calls a waiting run off
+	winGen int
+	// winStarted is the drain_by a run last started for, so the sweep starts a missed one once
+	winStarted time.Time
+	// winSaved is the drain_by the window store last took, written again only once it changes
+	winSaved time.Time
 	// fcVersion is the Firecracker the core read at start, which every create records
 	fcVersion   string
 	devSources  map[netip.Addr]time.Time
@@ -218,6 +224,8 @@ type Core struct {
 	lastReclaim time.Time
 	bootID      string
 
+	// winSaveMu orders the window store's writes, so the last one holds the newest value
+	winSaveMu sync.Mutex
 	// kvmMu makes one load at a time, so a diff of KVM's threads names one VM's own
 	kvmMu sync.Mutex
 	// logMu guards the drain and every slot's pipes, which a teardown closes
@@ -264,6 +272,8 @@ func NewCore(d CoreDeps) *Core {
 	if d.Facts != nil {
 		c.bootID, _ = d.Facts.BootID()
 	}
+	// a window announced earlier in this boot holds across the restart, its cordon due at once
+	c.restoreWindow()
 	// no create and no pooled slot until recovery adopted or ended every record (R38)
 	c.cordons[cordonRecovery] = "recovery has not finished"
 	// a VM with no Firecracker version would keep a shipped fix pending for good (R39)
@@ -703,6 +713,7 @@ func (c *Core) Cordon(reason string) {
 // Uncordon clears the operator's, the escape and the window's cordons, a failed disk's once healthy
 func (c *Core) Uncordon() {
 	failed, _, _, _ := c.diskState()
+	defer c.saveWindow()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, k := range []string{cordonOperator, cordonDisk, cordonEscape, cordonWindow} {
@@ -712,8 +723,9 @@ func (c *Core) Uncordon() {
 		delete(c.cordons, k)
 	}
 	c.escapes = nil
-	// a running window sees its cordon gone and stops, and a later window may run
+	// a running window sees its generation move on and stops, and a later window may run
 	c.windowRuns = false
+	c.winGen++
 	now := c.now()
 	if !c.opDrain.After(now) {
 		c.opDrain = time.Time{}

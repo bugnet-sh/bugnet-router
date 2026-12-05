@@ -24,6 +24,12 @@ const (
 	SecurityFile = "fc-security"
 )
 
+// SavedFile is the window's announced time the core keeps, on tmpfs so a boot clears it
+const SavedFile = "/run/bugnet-host/window.json"
+
+// tempAge is how old another writer's temp file must be before a write removes it
+const tempAge = time.Minute
+
 // maxVersionBytes bounds fc-shipped and fc-security, each one short line
 const maxVersionBytes = 256
 
@@ -123,6 +129,7 @@ func replace(dir, name string, b []byte) error {
 	if err != nil {
 		return err
 	}
+	dropTemps(dir, name, tmp)
 	_, err = tmp.Write(b)
 	if err == nil {
 		err = tmp.Chmod(0o644)
@@ -146,4 +153,70 @@ func replace(dir, name string, b []byte) error {
 	}
 	defer func() { _ = d.Close() }()
 	return d.Sync()
+}
+
+// dropTemps removes the temp files of name an earlier write left, older than mine by tempAge
+func dropTemps(dir, name string, mine *os.File) {
+	st, err := mine.Stat()
+	if err != nil {
+		return
+	}
+	left, err := filepath.Glob(filepath.Join(dir, "."+name+".tmp-*"))
+	if err != nil {
+		return
+	}
+	for _, p := range left {
+		// the age is read against my temp's own time, so the package reads no clock
+		fi, err := os.Lstat(p)
+		if err == nil && p != mine.Name() && fi.Mode().IsRegular() &&
+			st.ModTime().Sub(fi.ModTime()) > tempAge {
+			_ = os.Remove(p)
+		}
+	}
+}
+
+// Saved is the window's announced time and the boot it was announced in
+type Saved struct {
+	BootID  string    `json:"boot_id"`
+	DrainBy time.Time `json:"drain_by"`
+}
+
+// maxSavedBytes bounds window.json, which holds one short object
+const maxSavedBytes = 4 << 10
+
+// SavedAt keeps the window's announced time at Path across a restart of the core
+type SavedAt struct {
+	Path string
+}
+
+// HostSaved is the self host's own window.json
+func HostSaved() SavedAt {
+	return SavedAt{Path: SavedFile}
+}
+
+// LoadWindow reads the saved window, a missing file the zero Saved and no error
+func (s SavedAt) LoadWindow() (Saved, error) {
+	b, err := readSmall(s.Path, maxSavedBytes)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Saved{}, nil
+	}
+	if err != nil {
+		return Saved{}, err
+	}
+	var v Saved
+	if err := json.Unmarshal(b, &v); err != nil {
+		return Saved{}, fmt.Errorf("parse %s: %w", s.Path, err)
+	}
+	v.DrainBy = v.DrainBy.UTC()
+	return v, nil
+}
+
+// SaveWindow writes the window whole, by temp file and rename as fcwatch writes its release
+func (s SavedAt) SaveWindow(v Saved) error {
+	v.DrainBy = v.DrainBy.UTC()
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return replace(filepath.Dir(s.Path), filepath.Base(s.Path), append(b, '\n'))
 }

@@ -24,6 +24,9 @@ const (
 	failEnv = "BUGNET_HOST_FAIL_URL"
 )
 
+// pingSeen keeps the lines the fail pings carried, the ping unit's StateDirectory
+const pingSeen = "/var/lib/bugnet-host-ping/sent"
+
 // The bounds of one heartbeat and one read of the release feed
 const (
 	heartbeatWait = 30 * time.Second
@@ -33,7 +36,7 @@ const (
 // The env, the outside ping, the feed, the window's files and the clock, which tests replace
 var (
 	getenv        = os.Getenv
-	pingRun       = ping.Run
+	pingRun       = ping.Seen{Path: pingSeen}.Run
 	latestRelease = window.Latest
 	files         = window.HostFiles()
 	now           = time.Now

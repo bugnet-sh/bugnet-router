@@ -10,6 +10,10 @@ Type=oneshot
 ExecStart=/opt/bugnet/host/current/bugnet-hostctl fc-watch
 TimeoutStartSec=2min
 ReadWritePaths=/var/lib/bugnet-host
+# The rename needs the folder, so what it holds that fcwatch never writes is shut off below it
+InaccessiblePaths=-/var/lib/bugnet-host/keys
+ReadOnlyPaths=-/var/lib/bugnet-host/templates -/var/lib/bugnet-host/vms
+ReadOnlyPaths=-/var/lib/bugnet-host/relay -/var/lib/bugnet-host/logs
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes

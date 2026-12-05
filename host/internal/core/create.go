@@ -90,6 +90,8 @@ func (c *Core) admit(cl Caller, id string, req *hostv1.CreateVMRequest) (admitte
 		return admitted{}, Refuse(hostv1.RefusalCode_REFUSAL_CODE_INVALID,
 			"lifetime must be 1s to %v", MaxLifetime)
 	}
+	// a window that came refuses at once, so no sale lands between its time and the sweep (R39)
+	c.windowDueLocked(now)
 	if on, why := c.cordonedLocked(); on {
 		return admitted{}, Refuse(hostv1.RefusalCode_REFUSAL_CODE_CORDONED, "cordoned: %s", why)
 	}

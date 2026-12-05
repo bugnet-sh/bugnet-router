@@ -8,6 +8,7 @@ After=bugnet-host.service
 Type=oneshot
 ExecStart=/opt/bugnet/host/current/bugnet-hostctl window run
 TimeoutStartSec=20min
+InaccessiblePaths=-/var/lib/bugnet-host
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes

@@ -15,6 +15,9 @@ const windowReason = "window"
 // windowLook is how often a running window looks for live production VMs
 const windowLook = time.Second
 
+// windowGrace is how long past its time a window may go with no run before the sweep starts one
+const windowGrace = time.Minute
+
 // SetOperatorDrainBy is bugnet-hostctl drain-by, zero clears it, no poll or sweep changes it
 func (c *Core) SetOperatorDrainBy(t time.Time) {
 	c.mu.Lock()
@@ -60,16 +63,30 @@ func (c *Core) pending() bool {
 	if err != nil {
 		reboot = true
 	}
-	// the live VMs' versions come from their records, which every create stamps (R39)
+	return window.Pending(reboot, security, c.liveFC())
+}
+
+// liveFC is the Firecracker of every VM not ending, from the records every create stamps (R39)
+func (c *Core) liveFC() []string {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	var live []string
 	for _, v := range c.vms {
 		if !v.ending {
 			live = append(live, v.rec.FCVersion)
 		}
 	}
-	c.mu.Unlock()
-	return window.Pending(reboot, security, live)
+	return live
+}
+
+// windowDueLocked cordons once the announced window came, before any sweep or timer (R39)
+func (c *Core) windowDueLocked(now time.Time) bool {
+	// the window's value stands only while the last sweep read a fix pending
+	if c.winDrain.IsZero() || now.Before(c.winDrain) {
+		return false
+	}
+	c.cordons[cordonWindow] = windowReason
+	return true
 }
 
 // updateWindow keeps the window's drain_by on the core's own sweep, no router poll needed (8.5)
@@ -79,7 +96,6 @@ func (c *Core) updateWindow(now time.Time) {
 	}
 	pending := c.pending()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	_, cordoned := c.cordons[cordonWindow]
 	switch {
 	case c.windowRuns:
@@ -87,39 +103,86 @@ func (c *Core) updateWindow(now time.Time) {
 	case !pending:
 		c.winDrain = time.Time{}
 		delete(c.cordons, cordonWindow)
-	case cordoned:
-		// the window's cordon stands until the reboot, an uncordon or the fix is gone
-	case !c.winDrain.IsZero() && !now.Before(c.winDrain):
+		c.noteLocked("window", nil)
+	case cordoned || c.windowDueLocked(now):
 		// the window came with the fix still pending, so a late timer never reopens sales (R39)
-		c.cordons[cordonWindow] = windowReason
+		c.backstopLocked(now)
 	default:
 		c.winDrain = window.DrainBy(now, c.window(), true)
 	}
+	c.mu.Unlock()
+	c.saveWindow()
 }
 
-// RunWindow cordons, waits for production VMs, then reboots, at once when now or while a fix pends
+// backstopLocked starts the window a restart or a failed timer left with no run of its own
+func (c *Core) backstopLocked(now time.Time) {
+	if c.winDrain.IsZero() || now.Before(c.winDrain.Add(windowGrace)) ||
+		c.winStarted.Equal(c.winDrain) || c.d.Reboot == nil {
+		return
+	}
+	select {
+	case <-c.closing:
+		return
+	default:
+	}
+	gen := c.startWindowLocked()
+	c.bg.Go(func() {
+		_, err := c.finishWindow(context.Background(), gen)
+		c.note("window", err)
+	})
+}
+
+// RunWindow cordons, waits for production VMs, then reboots, at once when now, else at the window
 func (c *Core) RunWindow(ctx context.Context, now bool) ([]string, error) {
 	if c.d.Reboot == nil {
 		return nil, errors.New("the core has no way to reboot the host")
 	}
-	if !now && !c.pending() {
-		return []string{"nothing is pending, the window is skipped"}, nil
-	}
+	pending := now || c.pending()
+	t := c.now()
 	c.mu.Lock()
-	if c.windowRuns {
+	switch {
+	case !pending:
+		c.mu.Unlock()
+		return []string{"nothing is pending, the window is skipped"}, nil
+	case !now && c.winDrain.IsZero():
+		c.mu.Unlock()
+		return []string{"a fix is pending and no window is announced yet, nothing is done now"},
+			nil
+	case !now && t.Before(c.winDrain):
+		// a start outside the window never ends a VM sold within its drain_by
+		at := c.winDrain.UTC().Format(time.RFC3339)
+		c.mu.Unlock()
+		return []string{fmt.Sprintf("a fix is pending for the window at %s, nothing is done now",
+			at)}, nil
+	case c.windowRuns && !now:
+		c.mu.Unlock()
+		return []string{"a window runs already"}, nil
+	case c.windowRuns:
 		c.mu.Unlock()
 		return nil, errors.New("a window runs already")
 	}
-	c.windowRuns = true
-	c.cordons[cordonWindow] = windowReason
+	gen := c.startWindowLocked()
 	c.mu.Unlock()
+	return c.finishWindow(ctx, gen)
+}
+
+// startWindowLocked cordons for a new run of the window and answers its generation
+func (c *Core) startWindowLocked() int {
+	c.winGen++
+	c.windowRuns = true
+	c.winStarted = c.winDrain
+	c.cordons[cordonWindow] = windowReason
+	return c.winGen
+}
+
+// finishWindow waits for production VMs, then reboots, unless an uncordon or ctx calls it off
+func (c *Core) finishWindow(ctx context.Context, gen int) ([]string, error) {
 	lines := []string{fmt.Sprintf("cordoned for the window, waiting up to %v for production VMs",
 		c.cfg.Window.MaxWait)}
-	left, err := c.awaitProduction(ctx)
+	left, err := c.awaitProduction(ctx, gen)
 	if err != nil {
-		c.mu.Lock()
-		c.windowRuns = false
-		c.mu.Unlock()
+		// a run its caller left is started again by the sweep, a closing core starting none
+		c.endRun(gen, true)
 		return lines, err
 	}
 	switch left {
@@ -135,16 +198,28 @@ func (c *Core) RunWindow(ctx context.Context, now bool) ([]string, error) {
 	}
 	// the window keeps its cordon after the call, as the host goes down with no new start
 	if err := c.d.Reboot(); err != nil {
-		c.mu.Lock()
-		c.windowRuns = false
-		c.mu.Unlock()
+		// a failed reboot is not tried again on its own, its cordon line pages a person
+		c.endRun(gen, false)
 		return lines, fmt.Errorf("reboot: %w", err)
 	}
 	return append(lines, "rebooting"), nil
 }
 
+// endRun lets a later window run, unless an uncordon already handed the window to a newer run
+func (c *Core) endRun(gen int, again bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.winGen != gen {
+		return
+	}
+	c.windowRuns = false
+	if again {
+		c.winStarted = time.Time{}
+	}
+}
+
 // awaitProduction waits for no live production VM or max_wait, -1 when an uncordon calls it off
-func (c *Core) awaitProduction(ctx context.Context) (int, error) {
+func (c *Core) awaitProduction(ctx context.Context, gen int) (int, error) {
 	deadline := c.now().Add(c.cfg.Window.MaxWait)
 	for {
 		c.mu.Lock()
@@ -155,8 +230,11 @@ func (c *Core) awaitProduction(ctx context.Context) (int, error) {
 				left++
 			}
 		}
-		if !on {
-			c.windowRuns = false
+		// an uncordon moves the generation on, so a run it called off never reboots
+		if c.winGen != gen || !on {
+			if c.winGen == gen {
+				c.windowRuns = false
+			}
 			c.mu.Unlock()
 			return -1, nil
 		}
@@ -174,6 +252,11 @@ func (c *Core) awaitProduction(ctx context.Context) (int, error) {
 func (c *Core) look(ctx context.Context) error {
 	if c.testSleep != nil {
 		c.testSleep(windowLook)
+		select {
+		case <-c.closing:
+			return errors.New("the core is closing")
+		default:
+		}
 		return ctx.Err()
 	}
 	t := time.NewTimer(windowLook)
@@ -185,5 +268,39 @@ func (c *Core) look(ctx context.Context) error {
 		return ctx.Err()
 	case <-c.closing:
 		return errors.New("the core is closing")
+	}
+}
+
+// saveWindow writes the window's value whenever it changed, so a core restart keeps it (R39)
+func (c *Core) saveWindow() {
+	if c.d.WindowStore == nil {
+		return
+	}
+	c.winSaveMu.Lock()
+	defer c.winSaveMu.Unlock()
+	c.mu.Lock()
+	drain, boot, same := c.winDrain, c.bootID, c.winDrain.Equal(c.winSaved)
+	c.mu.Unlock()
+	if same {
+		return
+	}
+	err := c.d.WindowStore.SaveWindow(window.Saved{BootID: boot, DrainBy: drain})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.noteLocked("window state", err)
+	if err == nil {
+		c.winSaved = drain
+	}
+}
+
+// restoreWindow takes the window's value an earlier core of this boot saved, a boot clearing it
+func (c *Core) restoreWindow() {
+	if c.d.WindowStore == nil || c.bootID == "" {
+		return
+	}
+	s, err := c.d.WindowStore.LoadWindow()
+	c.noteLocked("window state", err)
+	if err == nil && s.BootID == c.bootID {
+		c.winDrain, c.winSaved = s.DrainBy.UTC(), s.DrainBy.UTC()
 	}
 }
