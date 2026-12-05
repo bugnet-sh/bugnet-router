@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -49,11 +51,46 @@ const (
 	copyBuffer    = 32 << 10
 )
 
+// What requests in flight may hold, sized under the relay unit's MemoryMax of 256 MiB
+const (
+	// MemoryLimit is the relay's soft memory limit, 64 MiB under MemoryMax for code and sockets
+	MemoryLimit = 192 << 20
+	// heldBudget bounds the bytes all requests in flight hold, past it a request gets 503
+	heldBudget = 128 << 20
+	// vmBudget bounds one VM's share, the edge's 96 requests at once with 64 KiB headers each
+	vmBudget = 24 << 20
+	// requestCost is a held request's memory beside its headers, measured at 105 to 163 KiB
+	requestCost = 160 << 10
+	// bigHeader is how much of a header a connection reads before it needs a big read
+	bigHeader = 64 << 10
+	// bigReads bounds the headers past bigHeader read at once, each up to 3 MiB while parsed
+	bigReads = 8
+	// bigWaits bounds the connections that wait for a big read, each holding about 200 KiB
+	bigWaits = 64
+)
+
 // The relay's lines about requests, which a gate can cause on each one, pass this many a window
 const (
 	lineBurst  = 10
 	lineWindow = 10 * time.Second
 )
+
+// The refusals of a request whose memory the relay will not take
+var (
+	errVMFull    = errors.New("the sandbox has too many requests in flight")
+	errRelayFull = errors.New("the relay has too many requests in flight")
+)
+
+// readsFull ends a connection whose big header finds every read and every wait taken
+type readsFull struct{}
+
+func (readsFull) Error() string { return "every big header read and wait is taken" }
+
+// Timeout makes the server end the connection without an answer, as for a header's timeout
+func (readsFull) Timeout() bool { return true }
+
+// Temporary completes net.Error, so crypto/tls keeps Timeout as it passes the error on
+func (readsFull) Temporary() bool { return true }
 
 // logf writes the relay's lines, never a token or a key, a test silences it
 var logf = log.Printf
@@ -70,20 +107,24 @@ type Dialer func(ctx context.Context, a netip.Addr) (net.Conn, error)
 // DialGate dials G(N) on the gate port over IPv4, with no TCP keepalive to hold a VM awake
 func DialGate(ctx context.Context, a netip.Addr) (net.Conn, error) {
 	if !a.Is4() {
-		return nil, fmt.Errorf("relay: gate address %s is not IPv4", a)
+		return nil, fmt.Errorf("gate address %s is not IPv4", a)
 	}
 	d := net.Dialer{Timeout: dialWait, KeepAlive: -1}
 	return d.DialContext(ctx, "tcp4", netip.AddrPortFrom(a, GatePort).String())
 }
 
-// Handler relays a request to its Bugnet-Vm's gate once the token matches, else answers 403 or 502
+// Handler relays a request to its Bugnet-Vm's gate once the token matches, else refuses it
 func Handler(rc RouteClient, dial Dialer) http.Handler {
+	return newHandler(rc, dial, newBudget(heldBudget, vmBudget))
+}
+
+func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
 	lines := newLineLimit(time.Now)
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			t, _ := ctx.Value(targetKey{}).(*target)
 			if t == nil || addr != t.hostPort() {
-				return nil, fmt.Errorf("relay: %q is no gate address", addr)
+				return nil, fmt.Errorf("%q is no gate address", addr)
 			}
 			c, err := dial(ctx, t.rt.Addr)
 			if err != nil {
@@ -102,14 +143,24 @@ func Handler(rc RouteClient, dial Dialer) http.Handler {
 		MaxResponseHeaderBytes: maxGateHeader,
 		ExpectContinueTimeout:  time.Second,
 	}
-	return &handler{rc: rc, lines: lines, proxy: &httputil.ReverseProxy{
+	return &handler{rc: rc, lines: lines, held: held, proxy: &httputil.ReverseProxy{
 		Rewrite:   rewrite,
 		Transport: tr,
-		// a gate's status of 0 to 99 would make WriteHeader panic, so it is no answer
 		ModifyResponse: func(res *http.Response) error {
+			// a gate's status of 0 to 99 would make WriteHeader panic, so it is no answer
 			if res.StatusCode < 100 || res.StatusCode > 999 {
-				return fmt.Errorf("relay: the gate answered status %d", res.StatusCode)
+				return fmt.Errorf("the gate answered status %d", res.StatusCode)
 			}
+			// the gate's header stays in memory while the answer streams, so it joins the charge
+			t, _ := res.Request.Context().Value(targetKey{}).(*target)
+			if t == nil {
+				return errors.New("an answer with no target")
+			}
+			n := int64(len(res.Status)) + headerBytes(res.Header)
+			if err := held.take(t.id, n); err != nil {
+				return err
+			}
+			t.charged += n
 			return nil
 		},
 		FlushInterval: -1,
@@ -119,6 +170,10 @@ func Handler(rc RouteClient, dial Dialer) http.Handler {
 			if r.Context().Err() == nil {
 				lines.logf("relay: %s: %v", r.Header.Get(HeaderVM), err)
 			}
+			if errors.Is(err, errVMFull) || errors.Is(err, errRelayFull) {
+				refuse(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
 			refuse(w, http.StatusBadGateway, "the sandbox's gate does not answer")
 		},
 	}}
@@ -127,16 +182,18 @@ func Handler(rc RouteClient, dial Dialer) http.Handler {
 type handler struct {
 	rc    RouteClient
 	lines *lineLimit
+	held  *budget
 	proxy *httputil.ReverseProxy
 }
 
 // targetKey carries the request's target from the check to the rewrite and the dial
 type targetKey struct{}
 
-// target is the route a request's token matched
+// target is the route a request's token matched and the bytes the request holds of the budget
 type target struct {
-	id string
-	rt routes.Route
+	id      string
+	rt      routes.Route
+	charged int64
 }
 
 // hostPort is the gate address the rewrite names and the dial accepts
@@ -148,10 +205,10 @@ func (t *target) hostPort() string {
 func (t *target) recheck(rc RouteClient) error {
 	rt, found, err := rc.Lookup(t.id)
 	if err != nil {
-		return fmt.Errorf("relay: the second lookup: %w", err)
+		return fmt.Errorf("the second lookup: %w", err)
 	}
 	if !found || rt.ID != t.id || rt.Slot != t.rt.Slot || rt.Addr != t.rt.Addr {
-		return fmt.Errorf("relay: %s left slot %d before its request was sent", t.id, t.rt.Slot)
+		return fmt.Errorf("left slot %d before its request was sent", t.rt.Slot)
 	}
 	return nil
 }
@@ -162,6 +219,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusBadGateway, "no such sandbox")
 		return
 	}
+	// the header is in memory until the request ends, so it is charged before the core is asked
+	t := &target{id: id, charged: requestCost + requestBytes(r)}
+	if err := h.held.take(id, t.charged); err != nil {
+		h.lines.logf("relay: %s: %v", id, err)
+		refuse(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	defer func() { h.held.give(id, t.charged) }()
 	rt, found, err := h.rc.Lookup(id)
 	if err != nil {
 		h.lines.logf("relay: lookup %s: %v", id, err)
@@ -183,7 +248,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	t := &target{id: id, rt: rt}
+	t.rt = rt
 	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, t)))
 }
 
@@ -196,7 +261,7 @@ func rewrite(pr *httputil.ProxyRequest) {
 	pr.Out.URL.Scheme = "http"
 	pr.Out.URL.Host = host
 	pr.Out.Host = pr.In.Host
-	// ReverseProxy drops query parameters it cannot parse, and the app must see the visitor's
+	// ReverseProxy drops query parameters it cannot parse, and the app must see the visitor's bytes
 	pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 }
 
@@ -225,6 +290,62 @@ func tokenMatches(h http.Header, hexHash string) bool {
 	}
 	sum := sha256.Sum256(raw)
 	return subtle.ConstantTimeCompare(sum[:], want) == 1
+}
+
+// headerBytes is about what a header holds in memory, its lines as they came on the wire
+func headerBytes(h http.Header) int64 {
+	n := 0
+	for k, vs := range h {
+		for _, v := range vs {
+			n += len(k) + len(v) + 4
+		}
+	}
+	return int64(n)
+}
+
+// requestBytes is about what a request's line and header hold, the target parsed beside its text
+func requestBytes(r *http.Request) int64 {
+	return int64(2*len(r.RequestURI)+len(r.Method)+len(r.Proto)+len(r.Host)) + headerBytes(r.Header)
+}
+
+// budget counts the bytes requests in flight hold, relay-wide and for each VM
+type budget struct {
+	total int64
+	perVM int64
+	mu    sync.Mutex
+	used  int64
+	byVM  map[string]int64
+}
+
+func newBudget(total, perVM int64) *budget {
+	return &budget{total: total, perVM: perVM, byVM: map[string]int64{}}
+}
+
+// take charges n bytes to VM id, or answers why the relay will not hold them
+func (b *budget) take(id string, n int64) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.byVM[id]+n > b.perVM {
+		return errVMFull
+	}
+	if b.used+n > b.total {
+		return errRelayFull
+	}
+	b.used += n
+	b.byVM[id] += n
+	return nil
+}
+
+// give returns n bytes VM id took, forgetting a VM that holds none
+func (b *budget) give(id string, n int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.used -= n
+	if left := b.byVM[id] - n; left > 0 {
+		b.byVM[id] = left
+	} else {
+		delete(b.byVM, id)
+	}
 }
 
 // refuse answers the relay's own refusal, which carries no Bugnet header
@@ -257,6 +378,8 @@ func (b *buffers) Put(buf []byte) {
 // lineLimit passes lineBurst lines a window and counts the rest, so no gate floods the journal
 type lineLimit struct {
 	now     func() time.Time
+	after   func(time.Duration, func())
+	write   func(string, ...any)
 	mu      sync.Mutex
 	start   time.Time
 	n       int
@@ -264,7 +387,8 @@ type lineLimit struct {
 }
 
 func newLineLimit(now func() time.Time) *lineLimit {
-	return &lineLimit{now: now}
+	return &lineLimit{now: now, write: logf,
+		after: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
 }
 
 // logf writes a line while the window has room, and a past window's dropped count before it
@@ -280,14 +404,31 @@ func (l *lineLimit) logf(format string, args ...any) {
 	if pass {
 		l.n++
 	} else {
+		if l.dropped == 0 {
+			// the window's count is written when it closes, though no later line comes
+			l.after(l.start.Add(lineWindow).Sub(t), l.flush)
+		}
 		l.dropped++
 	}
 	l.mu.Unlock()
 	if dropped > 0 {
-		logf("relay: %d lines about requests were dropped", dropped)
+		l.write("relay: %d lines about requests were dropped", dropped)
 	}
 	if pass {
-		logf(format, args...)
+		l.write(format, args...)
+	}
+}
+
+// flush writes a closed window's dropped count, unless a later line already wrote it
+func (l *lineLimit) flush() {
+	l.mu.Lock()
+	dropped := 0
+	if !l.now().Before(l.start.Add(lineWindow)) {
+		dropped, l.dropped = l.dropped, 0
+	}
+	l.mu.Unlock()
+	if dropped > 0 {
+		l.write("relay: %d lines about requests were dropped", dropped)
 	}
 }
 
@@ -312,6 +453,181 @@ func Server(h http.Handler, cert func(*tls.ClientHelloInfo) (*tls.Certificate, e
 		IdleTimeout:       idleWait,
 		MaxHeaderBytes:    maxHeader,
 		Protocols:         &protos,
+		ConnState:         connState,
 		ErrorLog:          log.New(logWriter{newLineLimit(time.Now)}, "", 0),
 	}
+}
+
+// Serve serves srv over TLS on ln, which it wraps so few large headers are read at once
+func Serve(srv *http.Server, ln net.Listener) error {
+	return srv.ServeTLS(listen(ln, bigReads, bigWaits), "", "")
+}
+
+// connState moves a connection between reading a header and serving its request
+func connState(c net.Conn, s http.ConnState) {
+	if tc, ok := c.(*tls.Conn); ok {
+		c = tc.NetConn()
+	}
+	g, ok := c.(*gatedConn)
+	if !ok {
+		// a listener Serve did not wrap would read every header unbounded, so it serves nothing
+		if s == http.StateNew {
+			_ = c.Close()
+		}
+		return
+	}
+	g.state(s)
+}
+
+// gatedListener hands out connections that share its slots for big header reads and its waits
+type gatedListener struct {
+	net.Listener
+	slots chan struct{}
+	waits chan struct{}
+}
+
+func listen(ln net.Listener, reads, waits int) net.Listener {
+	return &gatedListener{Listener: ln, slots: make(chan struct{}, reads),
+		waits: make(chan struct{}, waits)}
+}
+
+func (l *gatedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &gatedConn{Conn: c, slots: l.slots, waits: l.waits, closed: make(chan struct{}),
+		header: true}, nil
+}
+
+// gatedConn counts what a header read takes and waits for a slot once it passes bigHeader
+type gatedConn struct {
+	net.Conn
+	slots    chan struct{}
+	waits    chan struct{}
+	closed   chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	header   bool
+	read     int
+	held     bool
+	gone     bool
+	failed   error
+	deadline time.Time
+}
+
+func (c *gatedConn) Read(p []byte) (int, error) {
+	if err := c.wait(); err != nil {
+		return 0, err
+	}
+	n, err := c.Conn.Read(p)
+	c.mu.Lock()
+	if c.header {
+		c.read += n
+	}
+	c.mu.Unlock()
+	return n, err
+}
+
+// wait takes a slot for a header past bigHeader, and every read after a failed wait fails alike
+func (c *gatedConn) wait() error {
+	c.mu.Lock()
+	need := c.failed == nil && c.header && !c.held && c.read > bigHeader
+	deadline, failed := c.deadline, c.failed
+	c.mu.Unlock()
+	if !need {
+		// bufio hides an error that comes with buffered bytes, so a failed header must stay failed
+		return failed
+	}
+	err := c.take(deadline)
+	if err != nil {
+		c.mu.Lock()
+		c.failed = err
+		c.mu.Unlock()
+	}
+	return err
+}
+
+// take waits for a slot until the read deadline the server set, among few others that wait
+func (c *gatedConn) take(deadline time.Time) error {
+	select {
+	case c.slots <- struct{}{}:
+		return c.keep()
+	default:
+	}
+	// a waiting connection holds its header so far, so few may wait and the rest end at once
+	select {
+	case c.waits <- struct{}{}:
+		defer func() { <-c.waits }()
+	default:
+		return readsFull{}
+	}
+	var expired <-chan time.Time
+	if !deadline.IsZero() {
+		tm := time.NewTimer(time.Until(deadline))
+		defer tm.Stop()
+		expired = tm.C
+	}
+	select {
+	case c.slots <- struct{}{}:
+		return c.keep()
+	case <-expired:
+		return os.ErrDeadlineExceeded
+	case <-c.closed:
+		return net.ErrClosed
+	}
+}
+
+// keep holds the slot take took, unless the connection closed meanwhile
+func (c *gatedConn) keep() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gone {
+		<-c.slots
+		return net.ErrClosed
+	}
+	c.held = true
+	return nil
+}
+
+// state starts a header read on a new or idle connection and ends it once the server has a request
+func (c *gatedConn) state(s http.ConnState) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.header = s == http.StateNew || s == http.StateIdle
+	c.read = 0
+	c.release()
+}
+
+// release gives back the connection's slot, with c.mu held
+func (c *gatedConn) release() {
+	if c.held {
+		c.held = false
+		<-c.slots
+	}
+}
+
+func (c *gatedConn) SetDeadline(t time.Time) error {
+	c.setDeadline(t)
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *gatedConn) SetReadDeadline(t time.Time) error {
+	c.setDeadline(t)
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *gatedConn) setDeadline(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deadline = t
+}
+
+func (c *gatedConn) Close() error {
+	c.mu.Lock()
+	c.gone = true
+	c.release()
+	c.mu.Unlock()
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
 }

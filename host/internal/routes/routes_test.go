@@ -117,9 +117,16 @@ func TestLookupAndWake(t *testing.T) {
 
 func TestSocketMode(t *testing.T) {
 	path := serveFor(t, &fakeCore{}, os.Getuid())
-	fi, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
+	// the socket shows before Listen's chown and chmod, so its mode is read once they are done
+	var fi os.FileInfo
+	for end := time.Now().Add(time.Second); ; time.Sleep(2 * time.Millisecond) {
+		var err error
+		if fi, err = os.Lstat(path); err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() == 0o660 || time.Now().After(end) {
+			break
+		}
 	}
 	st := fi.Sys().(*syscall.Stat_t)
 	if fi.Mode().Perm() != 0o660 || int(st.Gid) != os.Getgid() {

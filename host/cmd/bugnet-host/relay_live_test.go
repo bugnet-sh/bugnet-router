@@ -5,20 +5,15 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/pem"
 	"errors"
 	"io"
 	"io/fs"
-	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -55,7 +50,7 @@ const (
 	liveSock   = "/run/bugnet-host-relay-test"
 	liveDropIn = "/run/systemd/system/bugnet-host-relay.service.d"
 	liveUnits  = "/etc/systemd/system"
-	liveName   = "h1.hosts.bugnet.sh"
+	liveName   = relayName
 	liveVM     = "vm-0123456789abcdef0123"
 	// relayCertDir is the folder the relay unit binds, host.toml's relay.cert_dir (ruling R37)
 	relayCertDir = "/var/lib/bugnet-host/relay"
@@ -97,7 +92,7 @@ func TestRelayUnitLive(t *testing.T) {
 	}
 
 	relayFolder(t, gid)
-	chainA, keyA, leafA := livePair(t, 1)
+	chainA, keyA, leafA := selfSigned(t, 1)
 	putPair(t, chainA, keyA)
 
 	var gateMu sync.Mutex
@@ -171,7 +166,7 @@ func TestRelayUnitLive(t *testing.T) {
 
 	pool := x509.NewCertPool()
 	pool.AddCert(leafA)
-	chainB, keyB, leafB := livePair(t, 2)
+	chainB, keyB, leafB := selfSigned(t, 2)
 	pool.AddCert(leafB)
 	client := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: liveName},
@@ -425,35 +420,4 @@ func liveToken(t *testing.T) (string, string) {
 	}
 	sum := sha256.Sum256(raw)
 	return base64.RawURLEncoding.EncodeToString(raw), hex.EncodeToString(sum[:])
-}
-
-// livePair is a self-signed certificate for the relay's name, which the test client trusts
-func livePair(t *testing.T, serial int64) ([]byte, []byte, *x509.Certificate) {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(serial),
-		Subject:               pkix.Name{CommonName: liveName},
-		DNSNames:              []string{liveName},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	kder, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	leaf, _ := x509.ParseCertificate(der)
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kder}), leaf
 }

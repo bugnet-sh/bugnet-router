@@ -23,6 +23,9 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
 	"slices"
 	"strings"
 	"sync"
@@ -760,7 +763,7 @@ func tlsRelay(t *testing.T, h http.Handler) (string, *http.Client) {
 		t.Fatal(err)
 	}
 	srv := Server(h, CertSource(dir))
-	go func() { _ = srv.ServeTLS(ln, "", "") }()
+	go func() { _ = Serve(srv, ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
 	pool := x509.NewCertPool()
 	pool.AddCert(leaf)
@@ -903,6 +906,13 @@ func TestLineLimit(t *testing.T) {
 	t.Cleanup(func() { logf = func(string, ...any) {} })
 	clk := &clock{now: time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)}
 	l := newLineLimit(clk.Now)
+	var flushes []func()
+	l.after = func(d time.Duration, f func()) {
+		if d != lineWindow {
+			t.Errorf("the count waits %v, want the window's %v", d, lineWindow)
+		}
+		flushes = append(flushes, f)
+	}
 	for i := range 3 * lineBurst {
 		l.logf("line %d", i)
 	}
@@ -916,6 +926,32 @@ func TestLineLimit(t *testing.T) {
 	want := []string{"relay: 21 lines about requests were dropped", "next"}
 	if got := lines[lineBurst:]; !slices.Equal(got, want) {
 		t.Errorf("the next window wrote %q, want %q", got, want)
+	}
+	if len(flushes) != 1 {
+		t.Fatalf("a window with drops set %d flushes, want 1", len(flushes))
+	}
+	// the first window's count is written, so its flush finds nothing more
+	flushes[0]()
+	if len(lines) != lineBurst+2 {
+		t.Errorf("a late flush wrote %q", lines[lineBurst+2:])
+	}
+	// a flood that ends with its window is counted when the window closes, with no later line
+	for i := range 2 * lineBurst {
+		l.logf("flood %d", i)
+	}
+	if len(flushes) != 2 {
+		t.Fatalf("the second window with drops set %d flushes in all, want 2", len(flushes))
+	}
+	clk.add(lineWindow)
+	flushes[1]()
+	want = []string{"relay: 11 lines about requests were dropped"}
+	if got := lines[2*lineBurst+1:]; !slices.Equal(got, want) {
+		t.Errorf("the closed window wrote %q, want %q", got, want)
+	}
+	clk.add(time.Second)
+	l.logf("after")
+	if got := lines[2*lineBurst+2:]; !slices.Equal(got, []string{"after"}) {
+		t.Errorf("the line after a flush came as %q", got)
 	}
 }
 
@@ -940,6 +976,477 @@ func TestRelayBoundsItsLines(t *testing.T) {
 	if n != lineBurst {
 		t.Errorf("%d failed requests wrote %d lines, want %d", 3*lineBurst, n, lineBurst)
 	}
+}
+
+func TestBudget(t *testing.T) {
+	b := newBudget(10, 6)
+	for _, step := range []struct {
+		id   string
+		n    int64
+		want error
+	}{
+		{vmA, 4, nil}, {vmA, 3, errVMFull}, {vmA, 2, nil}, {vmB, 4, nil}, {vmB, 1, errRelayFull},
+	} {
+		if err := b.take(step.id, step.n); err != step.want {
+			t.Fatalf("taking %d for %s gave %v, want %v", step.n, step.id, err, step.want)
+		}
+	}
+	b.give(vmA, 6)
+	b.give(vmB, 4)
+	if b.used != 0 || len(b.byVM) != 0 {
+		t.Errorf("after every give the budget holds %d bytes for %v", b.used, b.byVM)
+	}
+}
+
+// heldGate holds each request until release closes, counting the requests of each VM
+type heldGate struct {
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	hits    map[string]int
+}
+
+// open lets every held request and every later one through
+func (g *heldGate) open() {
+	g.once.Do(func() { close(g.release) })
+}
+
+func newHeldGate() *heldGate {
+	return &heldGate{release: make(chan struct{}), hits: map[string]int{}}
+}
+
+func (g *heldGate) ServeHTTP(w http.ResponseWriter, q *http.Request) {
+	g.mu.Lock()
+	g.hits[q.Header.Get(HeaderVM)]++
+	g.mu.Unlock()
+	<-g.release
+	w.Header().Set("Bugnet-Gate-Response", "1")
+}
+
+func (g *heldGate) count(id string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.hits[id]
+}
+
+// waitFor polls ok for up to 10 s
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("waited 10 s for %s", what)
+		}
+	}
+}
+
+// twoVMs is a route book with vmA in slot 3 and vmB in slot 4, and their tokens
+func twoVMs(t *testing.T) (*fakeRoutes, string, string) {
+	t.Helper()
+	tokA, hashA := mint(t)
+	tokB, hashB := mint(t)
+	return &fakeRoutes{b: &book{}, routes: map[string]routes.Route{
+		vmA: {ID: vmA, Slot: 3, Addr: gA, Port: GatePort, TokenHash: hashA},
+		vmB: {ID: vmB, Slot: 4, Addr: netip.MustParseAddr("10.12.0.9"), Port: GatePort,
+			TokenHash: hashB},
+	}}, tokA, tokB
+}
+
+// toGate dials every slot's gate at one test server
+func toGate(gate *httptest.Server) Dialer {
+	return func(ctx context.Context, _ netip.Addr) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", gate.Listener.Addr().String())
+	}
+}
+
+func TestRelayRefusesPastItsShare(t *testing.T) {
+	rc, tokA, tokB := twoVMs(t)
+	g := newHeldGate()
+	gate := httptest.NewServer(g)
+	t.Cleanup(gate.Close)
+	t.Cleanup(g.open)
+	// each request carries a 100 KiB cookie, so a VM's share holds three and the relay five
+	cookie := "jar=" + strings.Repeat("c", 100<<10)
+	one := int64(requestCost + len(cookie) + 1<<10)
+	held := newBudget(5*one+one/2, 3*one+one/2)
+	front := httptest.NewServer(newHandler(rc, toGate(gate), held))
+	t.Cleanup(front.Close)
+	send := func(ctx context.Context, id, tok string) (*http.Response, string) {
+		q, _ := http.NewRequestWithContext(ctx, http.MethodGet, front.URL+"/x", nil)
+		q.Header.Set(HeaderVM, id)
+		q.Header.Set(HeaderToken, tok)
+		q.Header.Set("Cookie", cookie)
+		resp, err := front.Client().Do(q)
+		if err != nil {
+			t.Error(err)
+			return nil, ""
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, string(b)
+	}
+	codes := make(chan int, 8)
+	hold := func(id, tok string, n int) {
+		for range n {
+			go func() {
+				if resp, _ := send(context.Background(), id, tok); resp != nil {
+					codes <- resp.StatusCode
+				}
+			}()
+		}
+		waitFor(t, fmt.Sprintf("%d of %s's requests at the gate", n, id),
+			func() bool { return g.count(id) == n })
+	}
+	refused := func(id, tok string, want error) {
+		t.Helper()
+		lookups := rc.b.count("lookup " + id)
+		// a request the budget let through would wait at the gate, so it waits 5 s at most
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resp, body := send(ctx, id, tok)
+		if resp == nil {
+			return
+		}
+		if resp.StatusCode != http.StatusServiceUnavailable || body != want.Error()+"\n" ||
+			resp.Header.Get("Bugnet-Gate-Response") != "" {
+			t.Errorf("%s's request past the budget gave %d %q %v, want 503 %q", id,
+				resp.StatusCode, body, resp.Header, want)
+		}
+		if n := rc.b.count("lookup " + id); n != lookups {
+			t.Errorf("a refused request still asked the core %d times", n-lookups)
+		}
+	}
+	hold(vmA, tokA, 3)
+	refused(vmA, tokA, errVMFull)
+	hold(vmB, tokB, 2)
+	refused(vmB, tokB, errRelayFull)
+	if g.count(vmA) != 3 || g.count(vmB) != 2 {
+		t.Errorf("the gate saw %v, want three of a's and two of b's", g.hits)
+	}
+	g.open()
+	for range 5 {
+		if code := <-codes; code != http.StatusOK {
+			t.Errorf("a held request ended with %d", code)
+		}
+	}
+	waitFor(t, "the budget to empty", func() bool {
+		held.mu.Lock()
+		defer held.mu.Unlock()
+		return held.used == 0 && len(held.byVM) == 0
+	})
+	if resp, _ := send(context.Background(), vmA, tokA); resp == nil ||
+		resp.StatusCode != http.StatusOK {
+		t.Error("a request once the held ones ended was refused")
+	}
+}
+
+func TestGateAnswerJoinsTheCharge(t *testing.T) {
+	rc, tokA, _ := twoVMs(t)
+	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.URL.Path == "/big" {
+			w.Header().Set("Set-Cookie", "jar="+strings.Repeat("h", 200<<10))
+		}
+		w.Header().Set("Bugnet-Gate-Response", "1")
+		_, _ = io.WriteString(w, "from the gate")
+	}))
+	t.Cleanup(gate.Close)
+	// the share takes a request and a small answer, not an answer of 200 KiB
+	held := newBudget(1<<30, requestCost+64<<10)
+	front := httptest.NewServer(newHandler(rc, toGate(gate), held))
+	t.Cleanup(front.Close)
+	for path, want := range map[string]int{"/small": 200, "/big": 503} {
+		q, _ := http.NewRequest(http.MethodGet, front.URL+path, nil)
+		q.Header.Set(HeaderVM, vmA)
+		q.Header.Set(HeaderToken, tokA)
+		resp, err := front.Client().Do(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		marked := resp.Header.Get("Bugnet-Gate-Response") != ""
+		if resp.StatusCode != want || marked != (want == 200) {
+			t.Errorf("%s gave %d with the gate's mark %v, want %d", path, resp.StatusCode,
+				marked, want)
+		}
+	}
+	waitFor(t, "the budget to empty", func() bool {
+		held.mu.Lock()
+		defer held.mu.Unlock()
+		return held.used == 0
+	})
+}
+
+// rawRelay serves h through Server with so many big reads and waits, and the given header wait
+func rawRelay(t *testing.T, h http.Handler, reads, waits int, wait time.Duration) (*gatedListener,
+	func(t *testing.T) *tls.Conn) {
+	t.Helper()
+	dir := t.TempDir()
+	chain, key, leaf := testPair(t, 7)
+	writePair(t, dir, chain, key)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gl := listen(ln, reads, waits).(*gatedListener)
+	srv := Server(h, CertSource(dir))
+	srv.ReadHeaderTimeout = wait
+	go func() { _ = srv.ServeTLS(gl, "", "") }()
+	t.Cleanup(func() { _ = srv.Close() })
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	cfg := &tls.Config{RootCAs: pool, ServerName: "h1.hosts.bugnet.sh"}
+	return gl, func(t *testing.T) *tls.Conn {
+		t.Helper()
+		c, err := tls.Dial("tcp", ln.Addr().String(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+}
+
+// bigStart writes a request line and 100 KiB of a header, short of its end
+func bigStart(t *testing.T, c net.Conn, path string) {
+	t.Helper()
+	_, err := io.WriteString(c, "GET "+path+" HTTP/1.1\r\nHost: h1.hosts.bugnet.sh\r\nCookie: jar="+
+		strings.Repeat("c", 100<<10))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func bigEnd(t *testing.T, c net.Conn) {
+	t.Helper()
+	if _, err := io.WriteString(c, "\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBigHeadersReadFewAtATime(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	saw := func(path string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Contains(seen, path)
+	}
+	gl, dial := rawRelay(t, http.HandlerFunc(func(_ http.ResponseWriter, q *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		seen = append(seen, q.URL.Path)
+	}), 2, 1, 30*time.Second)
+	c1, c2, c3, c4, c5 := dial(t), dial(t), dial(t), dial(t), dial(t)
+	bigStart(t, c1, "/1")
+	bigStart(t, c2, "/2")
+	waitFor(t, "two big reads", func() bool { return len(gl.slots) == 2 })
+	// a third big header waits for a slot, while a small one passes at once
+	bigStart(t, c3, "/3")
+	bigEnd(t, c3)
+	_, err := io.WriteString(c4, "GET /4 HTTP/1.1\r\nHost: h1.hosts.bugnet.sh\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the small header", func() bool { return saw("/4") })
+	waitFor(t, "the one wait", func() bool { return len(gl.waits) == 1 })
+	// with every read and wait taken a fourth big header ends its connection at once
+	bigStart(t, c5, "/5")
+	_ = c5.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := c5.Read(make([]byte, 1)); n != 0 || err == nil ||
+		errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("a big header past every read and wait read %d bytes, %v, want it closed", n,
+			err)
+	}
+	if saw("/3") || len(gl.slots) != 2 {
+		t.Fatalf("a third big header was read while two held the slots: %q", seen)
+	}
+	bigEnd(t, c1)
+	waitFor(t, "the first big header and then the third", func() bool {
+		return saw("/1") && saw("/3")
+	})
+	bigEnd(t, c2)
+	waitFor(t, "the second big header", func() bool { return saw("/2") })
+	waitFor(t, "every slot and wait back", func() bool {
+		return len(gl.slots) == 0 && len(gl.waits) == 0
+	})
+	if saw("/5") {
+		t.Error("the connection ended for a full wait was served")
+	}
+}
+
+func TestBigReadWaitsNoLongerThanTheHeader(t *testing.T) {
+	gl, dial := rawRelay(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("a header was served")
+	}), 1, 1, time.Second)
+	// the waiter's header wait starts first, so it ends while the other still holds the slot
+	waiter := dial(t)
+	time.Sleep(300 * time.Millisecond)
+	holder := dial(t)
+	bigStart(t, holder, "/1")
+	waitFor(t, "the one big read", func() bool { return len(gl.slots) == 1 })
+	bigStart(t, waiter, "/2")
+	bigEnd(t, waiter)
+	_ = waiter.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, err := waiter.Read(make([]byte, 1))
+	if n != 0 || err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("the waiting connection read %d bytes, %v, want it closed", n, err)
+	}
+	waitFor(t, "the slot and the wait back once the holder's wait passed", func() bool {
+		return len(gl.slots) == 0 && len(gl.waits) == 0
+	})
+}
+
+func TestServerServesNoListenerServeDidNotWrap(t *testing.T) {
+	dir := t.TempDir()
+	chain, key, _ := testPair(t, 7)
+	writePair(t, dir, chain, key)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := Server(okGate, CertSource(dir))
+	go func() { _ = srv.ServeTLS(ln, "", "") }()
+	t.Cleanup(func() { _ = srv.Close() })
+	c, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{InsecureSkipVerify: true})
+	if err == nil {
+		_ = c.Close()
+		t.Error("a listener Serve did not wrap finished a handshake")
+	}
+}
+
+// settled is the Go memory the process holds after a collection
+func settled() int64 {
+	runtime.GC()
+	debug.FreeOSMemory()
+	return goMemory()
+}
+
+func goMemory() int64 {
+	s := []metrics.Sample{{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"}}
+	metrics.Read(s)
+	return int64(s[0].Value.Uint64() - s[1].Value.Uint64())
+}
+
+func TestBigHeadersStayInTheBudget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("sends 192 headers of 1 MiB")
+	}
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(MemoryLimit))
+	rc, tokA, tokB := twoVMs(t)
+	var heads atomic.Int64
+	var mu sync.Mutex
+	var gates []net.Conn
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range gates {
+			_ = c.Close()
+		}
+	})
+	// each gate reads a request's header and holds it, as an app that never answers
+	dial := func(context.Context, netip.Addr) (net.Conn, error) {
+		relaySide, gateSide := net.Pipe()
+		mu.Lock()
+		gates = append(gates, gateSide)
+		mu.Unlock()
+		go func() {
+			br := bufio.NewReader(gateSide)
+			for {
+				l, err := br.ReadSlice('\n')
+				if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+					return
+				}
+				if string(l) == "\r\n" {
+					heads.Add(1)
+					_, _ = io.Copy(io.Discard, br)
+					return
+				}
+			}
+		}()
+		return relaySide, nil
+	}
+	addr, client := tlsRelay(t, Handler(rc, dial))
+	cfg := client.Transport.(*http.Transport).TLSClientConfig.Clone()
+	const perVM = 96
+	jar := strings.Repeat("c", 1000<<10)
+	base := settled()
+	var peak atomic.Int64
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			if v := goMemory(); v > peak.Load() {
+				peak.Store(v)
+			}
+		}
+	}()
+	var refused, ended atomic.Int64
+	var wg sync.WaitGroup
+	var conns []net.Conn
+	for _, vm := range []struct{ id, tok string }{{vmA, tokA}, {vmB, tokB}} {
+		req := []byte("GET /x HTTP/1.1\r\nHost: h1.hosts.bugnet.sh\r\nBugnet-Vm: " + vm.id +
+			"\r\nBugnet-Route-Token: " + vm.tok + "\r\nCookie: jar=" + jar + "\r\n\r\n")
+		for range perVM {
+			wg.Go(func() {
+				c, err := tls.Dial("tcp", addr, cfg)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				mu.Lock()
+				conns = append(conns, c)
+				mu.Unlock()
+				// a request the relay refused is answered 503 or, past every read and wait, ended
+				_ = c.SetReadDeadline(time.Now().Add(20 * time.Second))
+				if _, err := c.Write(req); err != nil {
+					ended.Add(1)
+					return
+				}
+				line, err := bufio.NewReader(c).ReadString('\n')
+				switch {
+				case strings.HasPrefix(line, "HTTP/1.1 503 "):
+					refused.Add(1)
+				case err != nil && !errors.Is(err, os.ErrDeadlineExceeded):
+					ended.Add(1)
+				case err == nil:
+					t.Errorf("a request got %q, want a 503 or its connection ended", line)
+				}
+			})
+		}
+	}
+	waitFor(t, "every request held or refused", func() bool {
+		return t.Failed() || heads.Load()+refused.Load()+ended.Load() == 2*perVM
+	})
+	close(stop)
+	held := settled() - base
+	// a VM's share holds about vmBudget over 1 MiB of these, and the rest are refused
+	most := int64(2 * vmBudget / (1000 << 10))
+	t.Logf("%d held, %d refused, %d ended, %.1f MiB held, peak %.1f MiB of Go memory",
+		heads.Load(), refused.Load(), ended.Load(), float64(held)/(1<<20),
+		float64(peak.Load())/(1<<20))
+	if h := heads.Load(); h == 0 || h > most {
+		t.Errorf("%d requests of 1 MiB reached the gates, want 1 to %d", h, most)
+	}
+	// beside two shares the process keeps this test's 192 connections at both ends
+	if held > 2*vmBudget+24<<20 {
+		t.Errorf("the held requests keep %.1f MiB, past two shares", float64(held)/(1<<20))
+	}
+	// the collector keeps the process near MemoryLimit, well under the unit's 256 MiB
+	if p := peak.Load(); p > MemoryLimit+32<<20 {
+		t.Errorf("the process peaked at %.1f MiB while reading", float64(p)/(1<<20))
+	}
+	mu.Lock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	mu.Unlock()
+	wg.Wait()
 }
 
 func TestDialGateDialsTheGatePort(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"syscall"
 	"time"
@@ -56,10 +57,12 @@ func relayMain(ctx context.Context, args []string, stderr io.Writer,
 		_, _ = fmt.Fprintf(stderr, "bugnet-host relay: %v\n", err)
 		return 1
 	}
+	// the relay's budgets assume the collector works to stay under this, below the unit's MemoryMax
+	debug.SetMemoryLimit(relay.MemoryLimit)
 	srv := relay.Server(relay.Handler(&routes.Client{Path: *sock}, relay.DialGate),
 		relay.CertSource(*certDir))
 	done := make(chan error, 1)
-	go func() { done <- srv.ServeTLS(ln, "", "") }()
+	go func() { done <- relay.Serve(srv, ln) }()
 	select {
 	case err := <-done:
 		_, _ = fmt.Fprintf(stderr, "bugnet-host relay: %v\n", err)
