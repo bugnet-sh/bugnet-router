@@ -1,0 +1,37 @@
+# The release check (spec 7.8), Firecracker's newest release into fc-release.json for the core
+# It writes by temp file and rename in the root-owned state folder (R39)
+[Unit]
+Description=Bugnet self host Firecracker release check
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/bugnet/host/current/bugnet-hostctl fc-watch
+TimeoutStartSec=2min
+ReadWritePaths=/var/lib/bugnet-host
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0022
+MemoryMax=64M
+LimitCORE=0

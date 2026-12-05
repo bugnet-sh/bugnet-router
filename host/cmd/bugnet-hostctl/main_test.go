@@ -56,11 +56,11 @@ func TestEveryCommandReachesTheCore(t *testing.T) {
 		"lab destroy":     {"vm-0123456789abcdef0123"},
 		"whois":           {"10108", "2026-12-04T10:00:00Z"},
 		"window now":      nil,
-		"fc-security":     {"1.18.1"},
-		"ping":            nil,
+		"window run":      nil,
 	}
 	for _, c := range ctl.Commands {
-		if c.Local {
+		// ping reaches the core too, then the outside heartbeat, which its own tests cover
+		if c.Local || c.Name == heartbeatCmd {
 			continue
 		}
 		args, ok := samples[c.Name]

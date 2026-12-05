@@ -103,7 +103,13 @@ var Commands = []Command{
 	{Name: "lab destroy", Args: []Param{arg("id", KindVMID)}},
 	{Name: "whois", Args: []Param{arg("port", KindPort), arg("at", KindTime)}},
 	{Name: "window now"},
-	{Name: "fc-security", Args: []Param{arg("version", KindFCVersion)}},
+	// window run is the window timer's, which acts only while a fix is pending (S30)
+	{Name: "window run"},
+	// fc-security writes its mark itself, which the core reads each sweep
+	{Name: "fc-security", Args: []Param{arg("version", KindFCVersion)}, Local: true},
+	// fc-watch reads Firecracker's release feed into fc-release.json, the weekly timer's
+	{Name: "fc-watch", Local: true},
+	// ping asks the core for its problem lines, which bugnet-hostctl sends to the heartbeat
 	{Name: "ping"},
 }
 

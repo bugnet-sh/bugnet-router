@@ -139,9 +139,6 @@ func (c *Core) buildSlot(ctx context.Context, n int, size hostcfg.Size) (_ *slot
 	if sl.exited, err = c.d.Waiters.Exited(sl.pid); err != nil {
 		return sl, fmt.Errorf("watch Firecracker %d: %w", sl.pid, err)
 	}
-	if c.d.Facts != nil {
-		sl.fc, _ = c.d.Facts.FCShipped()
-	}
 	return sl, nil
 }
 

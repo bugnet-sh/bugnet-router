@@ -144,7 +144,7 @@ func (r *rig) coreDeps() core.CoreDeps {
 		Slots: r.slots, Agents: r.agents, Heartbeat: r.beat, Now: r.clock,
 		Facts: fakeFacts{r: r}, Policy: netslot.Policy{},
 		LogsDir: filepath.Join(r.dir, "logs"), HelpersCgroup: "/helpers", Version: "test",
-		Sleep: func(time.Duration) {},
+		FCVersion: "1.18.0", Sleep: func(time.Duration) {},
 	}
 }
 

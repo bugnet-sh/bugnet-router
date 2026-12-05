@@ -1,5 +1,5 @@
 // Command bugnet-hostctl is the operator's tool on the self host, run as root
-// It sends each command to the core's control socket, and runs pool init itself with no core
+// It sends each command to the core's control socket, and runs its local commands itself
 package main
 
 import (
@@ -38,7 +38,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if c.Local {
-		return initPool(p, stdout, stderr)
+		if geteuid() != 0 {
+			_, _ = fmt.Fprintf(stderr, "bugnet-hostctl %s: runs as root alone\n", c.Name)
+			return 1
+		}
+		return locals[c.Name](p, stdout, stderr)
+	}
+	if c.Name == heartbeatCmd {
+		return heartbeat(stderr)
 	}
 	resp, err := call(ctl.Socket, ctl.Request{Cmd: c.Name, Args: rest})
 	if err != nil {
@@ -62,12 +69,15 @@ func usage(w io.Writer) {
 	}
 }
 
+// locals are the commands bugnet-hostctl runs itself, each as root
+var locals = map[string]func(p ctl.Parsed, stdout, stderr io.Writer) int{
+	"pool init":   initPool,
+	"fc-security": markSecurity,
+	"fc-watch":    fcWatch,
+}
+
 // initPool makes the thin pool over two blank devices, as root with no core running
 func initPool(p ctl.Parsed, stdout, stderr io.Writer) int {
-	if geteuid() != 0 {
-		_, _ = fmt.Fprintln(stderr, "bugnet-hostctl pool init: runs as root alone")
-		return 1
-	}
 	if _, err := call(ctl.Socket, ctl.Request{Cmd: "ping"}); err == nil {
 		_, _ = fmt.Fprintln(stderr, "bugnet-hostctl pool init: a core is running, stop it first")
 		return 1

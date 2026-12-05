@@ -1,0 +1,242 @@
+package window
+
+import (
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// files is a Files over a fresh folder, its reboot flag in it
+func files(t *testing.T) Files {
+	t.Helper()
+	dir := t.TempDir()
+	return Files{Dir: dir, RebootFlag: filepath.Join(dir, "reboot-required")}
+}
+
+func put(t *testing.T, f Files, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.Dir, name), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCleanVersion(t *testing.T) {
+	cases := map[string]string{
+		"1.18.1":                "1.18.1",
+		"v1.18.1":               "1.18.1",
+		"Firecracker v1.18.1":   "1.18.1",
+		" 1.18.1\n":             "1.18.1",
+		"\tv1.18.1 \n\n":        "1.18.1",
+		"  Firecracker v1.18.1": "1.18.1",
+		"":                      "",
+		"Firecracker 1.18.1":    "Firecracker 1.18.1",
+		"vv1.18.1":              "v1.18.1",
+	}
+	for in, want := range cases {
+		if got := CleanVersion(in); got != want {
+			t.Errorf("CleanVersion(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, v := range []string{"1.18.1", "0.0.0"} {
+		if !IsVersion(v) {
+			t.Errorf("IsVersion(%q) is false", v)
+		}
+	}
+	for _, v := range []string{"", "v", "1.18", " 1.18.1", "Firecracker v1.18.1"} {
+		if IsVersion(v) {
+			t.Errorf("IsVersion(%q) is true", v)
+		}
+	}
+}
+
+func TestPaddedShippedComparesEqual(t *testing.T) {
+	for _, body := range []string{"1.18.1", "1.18.1\n", "  v1.18.1  \n", "Firecracker v1.18.1\n"} {
+		f := files(t)
+		put(t, f, ShippedFile, body)
+		got, err := f.FCShipped()
+		if err != nil || got != "1.18.1" {
+			t.Errorf("fc-shipped %q reads %q, %v, want 1.18.1", body, got, err)
+		}
+		if c := CompareVersions(got, CleanVersion("v1.18.1")); c != 0 {
+			t.Errorf("fc-shipped %q compares %d against v1.18.1", body, c)
+		}
+		put(t, f, SecurityFile, "1.18.1\n")
+		if sec, err := f.SecurityFC(); err != nil || sec != "1.18.1" {
+			t.Errorf("a mark of 1.18.1 under fc-shipped %q reads %q, %v", body, sec, err)
+		}
+		// every live VM on the shipped version leaves nothing pending, padded as it may be
+		if Pending(false, " v1.18.1\n", []string{"Firecracker v1.18.1", got, "1.18.1\n"}) {
+			t.Errorf("fc-shipped %q with every VM on it reads pending", body)
+		}
+	}
+	for _, body := range []string{"", "\n", "main", "1.18", "1.18.1 1.18.2"} {
+		f := files(t)
+		put(t, f, ShippedFile, body)
+		if got, err := f.FCShipped(); err == nil {
+			t.Errorf("fc-shipped %q reads %q with no error", body, got)
+		}
+	}
+	if _, err := files(t).FCShipped(); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a missing fc-shipped gives %v, want fs.ErrNotExist", err)
+	}
+}
+
+func TestSecurityFCOnceShipped(t *testing.T) {
+	cases := []struct {
+		name, shipped, mark, want string
+		fails                     bool
+	}{
+		{"no mark", "1.18.0", "", "", false},
+		{"a mark not yet shipped", "1.18.0", "1.18.1", "", false},
+		{"a mark shipped", "1.18.1", "1.18.1", "1.18.1", false},
+		{"a mark below the shipped", "1.19.0", "v1.18.1\n", "1.18.1", false},
+		{"a mark with no shipped version", "", "1.18.1", "", true},
+		{"a mark that is no version", "1.18.1", "soon", "", true},
+	}
+	for _, c := range cases {
+		f := files(t)
+		if c.shipped != "" {
+			put(t, f, ShippedFile, c.shipped+"\n")
+		}
+		if c.mark != "" {
+			put(t, f, SecurityFile, c.mark)
+		}
+		got, err := f.SecurityFC()
+		if (err != nil) != c.fails || got != c.want {
+			t.Errorf("%s: SecurityFC = %q, %v, want %q and an error %v", c.name, got, err, c.want,
+				c.fails)
+		}
+	}
+}
+
+func TestMarkSecurity(t *testing.T) {
+	f := files(t)
+	for _, v := range []string{"", "1.18", "main", "1.18.1; rm"} {
+		if err := f.MarkSecurity(v); err == nil {
+			t.Errorf("MarkSecurity(%q) took it", v)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.Dir, SecurityFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a refused mark left a file: %v", err)
+	}
+	if err := f.MarkSecurity("v1.18.1"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(f.Dir, SecurityFile)); err != nil ||
+		string(b) != "1.18.1\n" {
+		t.Errorf("the mark reads %q, %v", b, err)
+	}
+	put(t, f, ShippedFile, "v1.18.1\n")
+	if got, err := f.SecurityFC(); err != nil || got != "1.18.1" {
+		t.Errorf("the shipped mark reads %q, %v", got, err)
+	}
+	leftovers(t, f.Dir)
+}
+
+func TestWriteReleaseByRename(t *testing.T) {
+	f := files(t)
+	r := Release{Latest: "v1.18.1", SeenAt: at(7, 16, 0, 0)}
+	if err := f.WriteRelease(r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.FCRelease()
+	if err != nil || got.Latest != r.Latest || !got.SeenAt.Equal(r.SeenAt) {
+		t.Errorf("the written release reads %+v, %v", got, err)
+	}
+	// a link where the release goes is replaced by the rename, never written through
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(f.Dir, ReleaseFile)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteRelease(r); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Errorf("the write went through the link: %q", b)
+	}
+	if fi, err := os.Lstat(path); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("the release is %v, %v, want a regular file", fi, err)
+	}
+	for _, bad := range []Release{{Latest: "main", SeenAt: r.SeenAt}, {Latest: "v1.18.1"}} {
+		if err := f.WriteRelease(bad); err == nil {
+			t.Errorf("WriteRelease(%+v) took it", bad)
+		}
+	}
+	var on Release
+	b, _ := os.ReadFile(path)
+	if err := json.Unmarshal(b, &on); err != nil || on.Latest != r.Latest {
+		t.Errorf("a refused release changed the file to %q", b)
+	}
+	leftovers(t, f.Dir)
+}
+
+// leftovers fails the test on a temp file a write left in dir
+func leftovers(t *testing.T, dir string) {
+	t.Helper()
+	es, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range es {
+		if strings.HasPrefix(e.Name(), ".") {
+			t.Errorf("a write left %s", e.Name())
+		}
+	}
+}
+
+func TestReadReleaseRefusesALink(t *testing.T) {
+	orig := writeFile(t, `{"latest": "v1.18.1", "seen_at": "2026-12-07T16:00:00Z"}`)
+	link := filepath.Join(t.TempDir(), "fc-release.json")
+	if err := os.Symlink(orig, link); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := ReadRelease(link); err == nil {
+		t.Errorf("a link to a release reads %+v", r)
+	}
+	f := files(t)
+	if err := os.Symlink(orig, filepath.Join(f.Dir, ShippedFile)); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := f.FCShipped(); err == nil {
+		t.Errorf("a linked fc-shipped reads %q", v)
+	}
+}
+
+func TestRebootRequired(t *testing.T) {
+	f := files(t)
+	if on, err := f.RebootRequired(); err != nil || on {
+		t.Errorf("no flag reads %v, %v", on, err)
+	}
+	put(t, f, filepath.Base(f.RebootFlag), "*** System restart required ***\n")
+	if on, err := f.RebootRequired(); err != nil || !on {
+		t.Errorf("the flag reads %v, %v", on, err)
+	}
+	if got := HostFiles(); got.Dir != "/var/lib/bugnet-host" ||
+		got.RebootFlag != "/run/reboot-required" {
+		t.Errorf("HostFiles = %+v", got)
+	}
+}
+
+func TestFilesSeenAtIsUTC(t *testing.T) {
+	f := files(t)
+	local := time.Date(2026, 12, 7, 17, 0, 0, 0, time.FixedZone("plus1", 3600))
+	if err := f.WriteRelease(Release{Latest: "v1.18.1", SeenAt: local}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(f.Dir, ReleaseFile))
+	if err != nil || !strings.Contains(string(b), `"2026-12-07T16:00:00Z"`) {
+		t.Errorf("the release reads %q, %v", b, err)
+	}
+}

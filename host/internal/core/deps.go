@@ -164,6 +164,10 @@ type CoreDeps struct {
 	HelpersCgroup string
 	// Version is the daemon's release, as Host answers it
 	Version string
+	// FCVersion is the version firecracker --version printed at start, every create records it
+	FCVersion string
+	// Reboot asks for a clean reboot, the patch window's last step, SystemReboot in production
+	Reboot func() error
 	// Sleep waits out the balloon and an idle tick's run, time.Sleep unless a test sets it
 	Sleep func(time.Duration)
 	// Random is where tokens and identities come from, crypto/rand unless a test sets it

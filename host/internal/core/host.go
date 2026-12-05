@@ -248,11 +248,7 @@ func (c *Core) computeProblems(now time.Time) {
 				}
 			}
 		}
-		rel, rerr := f.FCRelease()
-		shipped, serr := f.FCShipped()
-		if rerr == nil && serr == nil && window.CompareVersions(rel.Latest, shipped) > 0 {
-			add("Firecracker %s is out, %s is shipped", rel.Latest, shipped)
-		}
+		c.releaseLines(now, add)
 	}
 	// the template lines, the reclaim and host OOM ends of the last hour, from the records
 	var ended []string
@@ -319,6 +315,26 @@ func (c *Core) computeProblems(now time.Time) {
 		add("core %s: %s", what, c.notes[what])
 	}
 	c.problems = lines
+}
+
+// releaseLines raises a line for a newer Firecracker and for a release check that stopped (7.8)
+func (c *Core) releaseLines(now time.Time, add func(format string, args ...any)) {
+	rel, rerr := c.d.Facts.FCRelease()
+	shipped, serr := c.d.Facts.FCShipped()
+	// both versions are cleaned, so a padded fc-shipped equal to the release raises no line (R39)
+	latest, shipped := window.CleanVersion(rel.Latest), window.CleanVersion(shipped)
+	switch {
+	case rerr != nil:
+		add("Firecracker release check unreadable: %v", rerr)
+	case now.Sub(rel.SeenAt) > releaseStale:
+		add("Firecracker release check last ran %s", rel.SeenAt.UTC().Format(time.RFC3339))
+	}
+	if serr != nil {
+		add("fc-shipped unreadable: %v", serr)
+	}
+	if rerr == nil && serr == nil && window.CompareVersions(latest, shipped) > 0 {
+		add("Firecracker v%s is out, v%s is shipped", latest, shipped)
+	}
 }
 
 // Assignments turns records into slot holds for abuse.Whois, a live VM's hold left open (R28)

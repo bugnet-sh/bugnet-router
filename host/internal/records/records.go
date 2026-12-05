@@ -67,7 +67,9 @@ type Record struct {
 	Size         string            `json:"size"`
 	ImageVersion string            `json:"image_version"`
 	TemplateID   string            `json:"template_id,omitempty"`
-	Slot         int               `json:"slot"`
+	// FCVersion is the Firecracker that runs the VM, which the patch window compares (R39)
+	FCVersion string `json:"fc_version,omitempty"`
+	Slot      int    `json:"slot"`
 	// SlotAt and SlotFreedAt bound the VM's hold on its slot, which whois reads (R28)
 	SlotAt      time.Time `json:"slot_at,omitzero"`
 	SlotFreedAt time.Time `json:"slot_freed_at,omitzero"`

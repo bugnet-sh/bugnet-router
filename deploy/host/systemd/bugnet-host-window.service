@@ -1,0 +1,35 @@
+# The patch window (spec 8.5), the core cordons, waits up to max_wait for production VMs, reboots
+# window run acts only while a fix is pending, bugnet-hostctl window now runs it at once
+[Unit]
+Description=Bugnet self host patch window
+After=bugnet-host.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/bugnet/host/current/bugnet-hostctl window run
+TimeoutStartSec=20min
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=64M
+LimitCORE=0

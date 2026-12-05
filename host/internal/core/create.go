@@ -131,7 +131,8 @@ func (c *Core) admit(cl Caller, id string, req *hostv1.CreateVMRequest) (admitte
 		wake: make(chan struct{}, 1), active: now,
 		rec: records.Record{ID: id, Key: req.GetKey(), Deployment: cl.Identity.Deployment,
 			Client: cl.Identity.Name, Labels: req.GetLabels(), Size: size.Name,
-			ImageVersion: version, TemplateID: tpl.ID, CreatedAt: now.UTC(),
+			ImageVersion: version, TemplateID: tpl.ID, FCVersion: c.fcVersion,
+			CreatedAt: now.UTC(),
 			ExpiresAt: now.Add(life).UTC(), State: records.StateCreating,
 			HostBootID: c.bootID}}
 	c.inflight[id] = charge

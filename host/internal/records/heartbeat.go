@@ -18,7 +18,7 @@ func NewHeartbeat(path string) Heartbeat {
 	return Heartbeat{path: path}
 }
 
-// Beat writes now to the second in UTC through one fixed temp file, fsync and rename
+// Beat writes now through one fixed temp file, so it has one writer, the core's sweep (R32)
 func (h Heartbeat) Beat(now time.Time) error {
 	tmp := h.path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)

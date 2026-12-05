@@ -217,7 +217,7 @@ func (l *live) deps(s *records.Store) core.CoreDeps {
 		Facts: liveFacts{}, Policy: l.policy,
 		Heartbeat: records.NewHeartbeat(filepath.Join(l.dir, "heartbeat")),
 		LogsDir:   filepath.Join(l.dir, "logs"), HelpersCgroup: testvm.HelpersCgroup(l.t),
-		Version: "live",
+		Version: "live", FCVersion: testvm.FCVersion(l.t),
 	}
 }
 

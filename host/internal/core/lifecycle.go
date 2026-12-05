@@ -28,6 +28,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/host/internal/records"
 	"github.com/bugnet-sh/bugnet-router/host/internal/routes"
 	"github.com/bugnet-sh/bugnet-router/host/internal/waiter"
+	"github.com/bugnet-sh/bugnet-router/host/internal/window"
 )
 
 // The core's own bounds and rates (spec 3.2, 3.3, 3.9, 3.10)
@@ -57,6 +58,8 @@ const (
 	heldLine = 10 * time.Minute
 	// certLine is how long before its end a certificate is a problem line
 	certLine = 30 * 24 * time.Hour
+	// releaseStale is how old the weekly release check's last run may be before it is a line
+	releaseStale = 15 * 24 * time.Hour
 	// pingsAtOnce caps the helpers the pings start together
 	pingsAtOnce = 16
 	// deleteTries and deleteGap retry a busy volume's delete once its VMM is gone
@@ -76,6 +79,10 @@ const (
 	cordonDisk      = "disk"
 	cordonHostTable = "host table"
 	cordonEscape    = "escape"
+	// cordonWindow is the patch window's, whose reason alone the router's self_window job reads
+	cordonWindow = "window"
+	// cordonFirecracker holds while the core read no Firecracker version at start (R39)
+	cordonFirecracker = "firecracker"
 )
 
 // slot is one jailed Firecracker at its API socket in its netns and scope, pooled or a VM's
@@ -93,8 +100,6 @@ type slot struct {
 	fifos [2]*os.File
 	// exited is closed once Firecracker ends, through its pidfd
 	exited <-chan struct{}
-	// fc is the Firecracker version the slot runs, the shipped one when it was built
-	fc string
 	// bound is true once a VM took the slot and its files carry the VM's id
 	bound bool
 	// made is what a build made so far, which a teardown removes
@@ -198,16 +203,20 @@ type Core struct {
 	cordons      map[string]string
 	opDrain      time.Time
 	winDrain     time.Time
-	devSources   map[netip.Addr]time.Time
-	problems     []string
-	heldSince    time.Time
-	escapes      []string
-	cuts         map[string]string
-	cutAt        map[string]time.Time
-	lastVersion  string
-	reclaiming   bool
-	lastReclaim  time.Time
-	bootID       string
+	// windowRuns is true from a window's cordon until its reboot or an uncordon, never a sweep
+	windowRuns bool
+	// fcVersion is the Firecracker the core read at start, which every create records
+	fcVersion   string
+	devSources  map[netip.Addr]time.Time
+	problems    []string
+	heldSince   time.Time
+	escapes     []string
+	cuts        map[string]string
+	cutAt       map[string]time.Time
+	lastVersion string
+	reclaiming  bool
+	lastReclaim time.Time
+	bootID      string
 
 	// kvmMu makes one load at a time, so a diff of KVM's threads names one VM's own
 	kvmMu sync.Mutex
@@ -257,6 +266,11 @@ func NewCore(d CoreDeps) *Core {
 	}
 	// no create and no pooled slot until recovery adopted or ended every record (R38)
 	c.cordons[cordonRecovery] = "recovery has not finished"
+	// a VM with no Firecracker version would keep a shipped fix pending for good (R39)
+	if c.fcVersion = window.CleanVersion(d.FCVersion); !window.IsVersion(c.fcVersion) {
+		c.cordons[cordonFirecracker] = fmt.Sprintf("the Firecracker version is unread, "+
+			"firecracker --version gave %q", d.FCVersion)
+	}
 	c.holdRecorded()
 	return c
 }
@@ -686,20 +700,27 @@ func (c *Core) Cordon(reason string) {
 	c.cordons[cordonOperator] = reason
 }
 
-// Uncordon clears the operator's and the escape cordons, and a failed disk's once it reads healthy
+// Uncordon clears the operator's, the escape and the window's cordons, a failed disk's once healthy
 func (c *Core) Uncordon() {
 	failed, _, _, _ := c.diskState()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, k := range []string{cordonOperator, cordonDisk, cordonEscape} {
+	for _, k := range []string{cordonOperator, cordonDisk, cordonEscape, cordonWindow} {
 		if k == cordonDisk && failed {
 			continue
 		}
 		delete(c.cordons, k)
 	}
 	c.escapes = nil
-	if !c.opDrain.After(c.now()) {
+	// a running window sees its cordon gone and stops, and a later window may run
+	c.windowRuns = false
+	now := c.now()
+	if !c.opDrain.After(now) {
 		c.opDrain = time.Time{}
+	}
+	// a passed window is cleared, so the next sweep sets the window after it (spec 8.5 step 4)
+	if !c.winDrain.After(now) {
+		c.winDrain = time.Time{}
 	}
 }
 

@@ -134,6 +134,9 @@ func newRigWith(t *testing.T, cfg hostcfg.Config) *rig {
 		Heartbeat: records.NewHeartbeat(filepath.Join(dir, "heartbeat")),
 		Now:       r.clock, Facts: r.facts, Policy: netslot.Policy{},
 		LogsDir: filepath.Join(dir, "logs"), HelpersCgroup: "/helpers", Version: "test",
+		// the first line of firecracker --version, which the core trims to 1.18.0
+		FCVersion: "Firecracker v1.18.0\n",
+		Reboot:    func() error { return r.step("reboot") },
 		Sleep: func(time.Duration) {
 			r.mu.Lock()
 			f := r.onSleep
@@ -775,9 +778,12 @@ type fakeFacts struct {
 	release  window.Release
 	shipped  string
 	security string
-	table    error
-	ioError  string
-	boot     string
+	// releaseErr and shippedErr fail the reads of fc-release.json and fc-shipped
+	releaseErr error
+	shippedErr error
+	table      error
+	ioError    string
+	boot       string
 }
 
 func (f *fakeFacts) lock() func() { f.mu.Lock(); return f.mu.Unlock }
@@ -793,10 +799,16 @@ func (f *fakeFacts) CertExpiries() (map[string]time.Time, error) {
 	defer f.lock()()
 	return f.certs, nil
 }
-func (f *fakeFacts) FCRelease() (window.Release, error) { defer f.lock()(); return f.release, nil }
-func (f *fakeFacts) FCShipped() (string, error)         { defer f.lock()(); return f.shipped, nil }
-func (f *fakeFacts) SecurityFC() (string, error)        { defer f.lock()(); return f.security, nil }
-func (f *fakeFacts) HostTable() error                   { defer f.lock()(); return f.table }
+func (f *fakeFacts) FCRelease() (window.Release, error) {
+	defer f.lock()()
+	return f.release, f.releaseErr
+}
+func (f *fakeFacts) FCShipped() (string, error) {
+	defer f.lock()()
+	return f.shipped, f.shippedErr
+}
+func (f *fakeFacts) SecurityFC() (string, error) { defer f.lock()(); return f.security, nil }
+func (f *fakeFacts) HostTable() error            { defer f.lock()(); return f.table }
 func (f *fakeFacts) DiskIOError() (string, bool) {
 	defer f.lock()()
 	return f.ioError, f.ioError != ""

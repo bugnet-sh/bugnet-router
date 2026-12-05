@@ -161,6 +161,8 @@ func TestCtlRefusesBadRequests(t *testing.T) {
 		{Cmd: "destroy"},
 		{Cmd: "cordon", Args: []string{"--reason", "a\x1b[2Jb"}},
 		{Cmd: "pool init", Args: []string{"--meta", "/dev/sdb1", "--data", "/dev/sdb2"}},
+		{Cmd: "fc-security", Args: []string{"1.18.1"}},
+		{Cmd: "fc-watch"},
 		{Cmd: "allow", Args: []string{"198.51.100.7", "--for", "720h"}},
 	} {
 		resp, err := Call(path, r)
@@ -290,7 +292,9 @@ func TestCommandsParse(t *testing.T) {
 		"lab destroy":      {"vm-0123456789abcdef0123"},
 		"whois":            {"10108", "2026-12-04T10:00:00Z"},
 		"window now":       nil,
+		"window run":       nil,
 		"fc-security":      {"1.18.1"},
+		"fc-watch":         nil,
 		"ping":             nil,
 		"drain-by (clear)": {"clear"},
 	}
@@ -336,6 +340,8 @@ func TestCommandsParse(t *testing.T) {
 		"lab exec":       {"vm-0123456789abcdef0123", "--"},
 		"whois":          {"70000", "2026-12-04T10:00:00Z"},
 		"fc-security":    {"latest"},
+		"fc-watch":       {"now"},
+		"window run":     {"now"},
 		"certs put":      {"gate.pem", "/root/k.pem"},
 	}
 	for name, args := range bad {
