@@ -19,8 +19,8 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"runtime/debug"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -67,6 +67,12 @@ const (
 	vmBudget = 24 << 20
 	// requestCost and the header charges cover a held request, measured at 105 to 163 KiB
 	requestCost = 160 << 10
+	// connCost covers a connection between requests, measured at 45 to 85 KiB, and its last line
+	connCost = 96 << 10
+	// longLine is the longest request line an idle connection keeps, as Go keeps the last one
+	longLine = 8 << 10
+	// lingerWait bounds how long a connection the relay closed itself waits for its peer to close
+	lingerWait = 500 * time.Millisecond
 	// fieldCost is a header line's memory beside its bytes, in the maps the relay keeps of it
 	fieldCost = 512
 	// answerParse is what a gate's answer bytes hold while parsed, a long line's buffer and copy
@@ -129,7 +135,12 @@ func DialGate(ctx context.Context, a netip.Addr) (net.Conn, error) {
 
 // Handler relays a request to its Bugnet-Vm's gate once the token matches, else refuses it
 func Handler(rc RouteClient, dial Dialer) http.Handler {
-	return newHandler(rc, dial, newBudget(heldBudget, vmBudget))
+	held := newBudget(heldBudget, vmBudget)
+	src := newMemorySource(selfCgroup, cgroupRoot)
+	held.mem = newBackstop(src.read, time.Now, debug.FreeOSMemory)
+	_, line, from := src.read()
+	logf("relay: new requests get 503 while %s is past %d MiB", from, line>>20)
+	return newHandler(rc, dial, held)
 }
 
 func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
@@ -186,7 +197,8 @@ func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
 				lines.logf("relay: %s: %v", r.Header.Get(HeaderVM), err)
 			}
 			switch {
-			case errors.Is(err, errVMFull) || errors.Is(err, errRelayFull):
+			case errors.Is(err, errVMFull) || errors.Is(err, errRelayFull) ||
+				errors.Is(err, errMemoryFull):
 				refuse(w, r, http.StatusServiceUnavailable, err.Error())
 			case errors.Is(err, errTrailers):
 				refuse(w, r, http.StatusBadGateway, errTrailers.Error())
@@ -211,6 +223,10 @@ func pass(res *http.Response) error {
 	keys, size := len(res.Trailer), keyBytes(res.Trailer)
 	if !trailersFit(keys, size) {
 		return fmt.Errorf("%w (%d keys of %d bytes)", errTrailers, keys, size)
+	}
+	// Go keeps a long request line with its connection, so that connection ends with its answer
+	if t.long && res.StatusCode != http.StatusSwitchingProtocols {
+		res.Header.Set("Connection", "close")
 	}
 	// Go holds the gate's header now, which stays in memory while the answer streams
 	return t.parsed(keys, size)
@@ -258,6 +274,8 @@ type target struct {
 	commas   int64
 	answered bool
 	failed   error
+	// long is set for a request line past longLine, which ends its connection with its answer
+	long bool
 }
 
 // charge takes n bytes of the budget for the request, unless it has ended
@@ -278,17 +296,36 @@ func (t *target) chargeLocked(n int64) error {
 	return nil
 }
 
-// end gives back what the request holds, and what a late read of its gate would take is refused
+// end finishes the request and gives back what it holds at once
 func (t *target) end() {
+	t.finish()
+	t.free()
+}
+
+// finish closes the request's gate as its handler returns, and a late read of it is refused
+func (t *target) finish() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.ended = true
-	// the transport drains a body closed early for up to 50 ms, holding its answer past the charge
+	// the transport drains a body closed early for up to 50 ms, holding its answer meanwhile
 	if t.gate != nil {
 		_ = t.gate.Close()
 	}
-	t.held.give(t.id, t.charged)
+}
+
+// free gives back what the request holds, once Go's server has let go of it
+func (t *target) free() {
+	t.idle(0)
+}
+
+// idle gives back what the request holds but up to k, which stays charged to the relay alone
+func (t *target) idle(k int64) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	k = min(k, t.charged)
+	t.held.keep(t.id, t.charged, k)
 	t.charged = 0
+	return k
 }
 
 // dialed keeps the gate connection for end to close, unless the request has already ended
@@ -504,25 +541,31 @@ func (t *target) recheck(rc RouteClient) error {
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Go's server keeps a request whose upload it cut short for 500 ms past its handler
-	defer release(r)
+	defer dropRequest(r)
+	// the gate's answer reaches the edge while the upload waits, as no write takes the body's lock
+	_ = http.NewResponseController(w).EnableFullDuplex()
+	if err := h.held.mem.full(0); err != nil {
+		h.shut(w, r, http.StatusServiceUnavailable, err.Error())
+		return
+	}
 	id, ok := only(r.Header, HeaderVM)
 	if !ok || !records.ValidID(id) {
-		refuse(w, r, http.StatusBadGateway, "no such sandbox")
+		h.shut(w, r, http.StatusBadGateway, "no such sandbox")
 		return
 	}
 	// the request holds each announced trailer key and the transport writes them again, so few fit
 	if !trailersFit(len(r.Trailer), keyBytes(r.Trailer)) {
-		refuse(w, r, http.StatusRequestHeaderFieldsTooLarge, errRequestTrailers.Error())
+		h.shut(w, r, http.StatusRequestHeaderFieldsTooLarge, errRequestTrailers.Error())
 		return
 	}
-	// the header is in memory until the request ends, so it is charged before the core is asked
-	t := &target{id: id, held: h.held}
+	// the header is in memory until Go lets go of it, so it is charged before the core is asked
+	t := &target{id: id, held: h.held, long: lineBytes(r) > longLine}
 	if err := t.charge(requestCost + requestBytes(r)); err != nil {
 		h.lines.logf("relay: %s: %v", id, err)
-		refuse(w, r, http.StatusServiceUnavailable, err.Error())
+		h.shut(w, r, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	defer t.end()
+	defer hold(r, t)
 	rt, found, err := h.rc.Lookup(id)
 	if err != nil {
 		h.lines.logf("relay: lookup %s: %v", id, err)
@@ -545,15 +588,78 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	t.rt = rt
-	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, t)))
+	h.proxy.ServeHTTP(flushed{w}, r.WithContext(context.WithValue(r.Context(), targetKey{}, t)))
 }
 
-// release lets go of a request's header and line once its handler has given back its charge
-func release(r *http.Request) {
+// flushed sends a final answer's header at once, as the proxy flushes only after a body write
+type flushed struct{ http.ResponseWriter }
+
+func (f flushed) WriteHeader(code int) {
+	f.ResponseWriter.WriteHeader(code)
+	// an empty body never flushes, and the proxy's close of an idle upload holds its handler
+	if code >= http.StatusOK {
+		_ = http.NewResponseController(f.ResponseWriter).Flush()
+	}
+}
+
+// Unwrap lets the proxy flush and take the connection through a ResponseController
+func (f flushed) Unwrap() http.ResponseWriter { return f.ResponseWriter }
+
+// hold keeps a request's charge until Go's server lets go of its connection
+func hold(r *http.Request, t *target) {
+	t.finish()
+	if g, _ := r.Context().Value(connKey{}).(*gatedConn); g != nil {
+		g.hold(t)
+		return
+	}
+	// a server that Server did not make says nothing of its connection, so the charge goes now
+	t.free()
+}
+
+// dropRequest lets go of a request's header and URL as its handler returns
+func dropRequest(r *http.Request) {
 	r.Header, r.Trailer, r.Host = nil, nil, ""
-	// the method, target and proto are cuts of the request line, up to maxHeader long
-	r.Method, r.Proto = strings.Clone(r.Method), strings.Clone(r.Proto)
+	// the method stays a cut of the line Go keeps anyway, while the URL may hold copies of it
 	r.RequestURI, r.URL = "", &url.URL{}
+}
+
+// lineBytes is the length of a request's line, which Go keeps with its connection
+func lineBytes(r *http.Request) int {
+	return len(r.Method) + len(r.RequestURI) + len(r.Proto) + 2
+}
+
+// shut answers a refusal the relay holds no charge for and ends the connection, so Go keeps none
+func (h *handler) shut(w http.ResponseWriter, r *http.Request, code int, msg string) {
+	if r.ContentLength != 0 {
+		// Go would read the unsent upload or wait 500 ms past the handler, keeping the request
+		if c, _, err := http.NewResponseController(w).Hijack(); err == nil {
+			go answerAndClose(c, h.held, code, msg)
+			return
+		}
+	}
+	w.Header().Set("Connection", "close")
+	refuse(w, r, code, msg)
+}
+
+// answerAndClose writes a refusal on a connection taken from Go and closes it once its peer does
+func answerAndClose(c net.Conn, held *budget, code int, msg string) {
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(lingerWait))
+	_, err := fmt.Fprintf(c, "HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\n"+
+		"Cache-Control: no-store\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s\n",
+		code, http.StatusText(code), len(msg)+1, msg)
+	// the wait holds the connection alone, and only while the relay can hold it
+	if err != nil || held.take("", connCost) != nil {
+		return
+	}
+	defer held.give("", connCost)
+	raw := c
+	if tc, ok := c.(*tls.Conn); ok {
+		_ = tc.CloseWrite()
+		raw = tc.NetConn()
+	}
+	// a peer that still sends gets the answer before any reset, as Go's own close wait intends
+	_, _ = io.CopyN(io.Discard, raw, maxHeader)
 }
 
 // rewrite sends the request to G(N) as the edge sent it, keeping the edge's Host and query bytes
@@ -611,39 +717,54 @@ func requestBytes(r *http.Request) int64 {
 	return int64(n)
 }
 
-// budget counts the bytes requests in flight hold, relay-wide and for each VM
+// budget counts the bytes requests and their connections hold, relay-wide and for each VM
 type budget struct {
 	total int64
 	perVM int64
-	mu    sync.Mutex
-	used  int64
-	byVM  map[string]int64
+	// mem refuses every charge while the relay's memory is past its line, nil for no backstop
+	mem  *backstop
+	mu   sync.Mutex
+	used int64
+	byVM map[string]int64
 }
 
 func newBudget(total, perVM int64) *budget {
 	return &budget{total: total, perVM: perVM, byVM: map[string]int64{}}
 }
 
-// take charges n bytes to VM id, or answers why the relay will not hold them
+// take charges n bytes to VM id, or to the relay alone for no id, or answers why it will not
 func (b *budget) take(id string, n int64) error {
+	if err := b.mem.full(n); err != nil {
+		return err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.byVM[id]+n > b.perVM {
+	if id != "" && b.byVM[id]+n > b.perVM {
 		return errVMFull
 	}
 	if b.used+n > b.total {
 		return errRelayFull
 	}
 	b.used += n
-	b.byVM[id] += n
+	if id != "" {
+		b.byVM[id] += n
+	}
 	return nil
 }
 
-// give returns n bytes VM id took, forgetting a VM that holds none
+// give returns n bytes VM id took, or the relay alone for no id
 func (b *budget) give(id string, n int64) {
+	b.keep(id, n, 0)
+}
+
+// keep returns n bytes VM id took but k, which stay charged to the relay alone
+func (b *budget) keep(id string, n, k int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.used -= n
+	b.used -= n - k
+	if id == "" {
+		return
+	}
 	if left := b.byVM[id] - n; left > 0 {
 		b.byVM[id] = left
 	} else {
@@ -657,16 +778,14 @@ func refuse(w http.ResponseWriter, r *http.Request, code int, msg string) {
 	h.Set("Content-Type", "text/plain; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Content-Length", strconv.Itoa(len(msg)+1))
-	// unless the connection closes, Go reads a body nobody sent before it answers, past the charge
-	if r.ContentLength != 0 {
+	// a body nobody reads ends the connection, and so does a long line Go would keep while it idles
+	if r.ContentLength != 0 || lineBytes(r) > longLine {
 		h.Set("Connection", "close")
 	}
 	w.WriteHeader(code)
 	_, _ = io.WriteString(w, msg+"\n")
 	// the proxy may still wait on the body as it returns, so the edge has its answer now
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
+	_ = http.NewResponseController(w).Flush()
 }
 
 // buffers reuses the proxy's copy buffers
@@ -765,8 +884,23 @@ func Server(h http.Handler, cert func(*tls.ClientHelloInfo) (*tls.Certificate, e
 		MaxHeaderBytes:    maxHeader,
 		Protocols:         &protos,
 		ConnState:         connState,
+		ConnContext:       connContext,
 		ErrorLog:          log.New(logWriter{newLineLimit(time.Now)}, "", 0),
 	}
+}
+
+// connKey carries a request's connection from the server to its handler
+type connKey struct{}
+
+// connContext names the connection to its requests, which hand it their charges as they end
+func connContext(ctx context.Context, c net.Conn) context.Context {
+	if tc, ok := c.(*tls.Conn); ok {
+		c = tc.NetConn()
+	}
+	if g, ok := c.(*gatedConn); ok {
+		return context.WithValue(ctx, connKey{}, g)
+	}
+	return ctx
 }
 
 // Serve serves srv over TLS on ln, which it wraps so few large headers are read at once
@@ -788,6 +922,7 @@ func connState(c net.Conn, s http.ConnState) {
 		return
 	}
 	g.state(s)
+	g.settle(s)
 }
 
 // gatedListener hands out connections that share its slots for big header reads and its waits
@@ -825,6 +960,60 @@ type gatedConn struct {
 	gone     bool
 	failed   error
 	deadline time.Time
+	// req is the request whose handler returned, charged until Go's server lets go of it
+	req *target
+	// idle is what the connection holds of budget between requests
+	idle     int64
+	budget   *budget
+	hijacked bool
+}
+
+// hold takes a request as its handler returns, and gives its charge back once Go has let go
+func (c *gatedConn) hold(t *target) {
+	c.mu.Lock()
+	if c.hijacked || c.gone {
+		// Go keeps nothing of a taken or closed connection once the handler returns
+		c.mu.Unlock()
+		t.free()
+		return
+	}
+	prev := c.req
+	c.req, c.budget = t, t.held
+	c.mu.Unlock()
+	if prev != nil {
+		prev.free()
+	}
+}
+
+// settle gives back the charges the server no longer needs as the connection moves to s
+func (c *gatedConn) settle(s http.ConnState) {
+	if s == http.StateNew {
+		return
+	}
+	c.mu.Lock()
+	req, idle, held := c.req, c.idle, c.budget
+	c.req, c.idle = nil, 0
+	c.hijacked = c.hijacked || s == http.StateHijacked
+	c.mu.Unlock()
+	if idle > 0 {
+		held.give("", idle)
+	}
+	if req == nil {
+		return
+	}
+	if s != http.StateIdle {
+		req.free()
+		return
+	}
+	// Go keeps the connection and its last line while it idles, which connCost covers
+	k := req.idle(connCost)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gone {
+		held.give("", k)
+		return
+	}
+	c.idle = k
 }
 
 func (c *gatedConn) Read(p []byte) (int, error) {
@@ -949,7 +1138,15 @@ func (c *gatedConn) Close() error {
 	c.mu.Lock()
 	c.gone = true
 	c.release()
+	req, idle, held := c.req, c.idle, c.budget
+	c.req, c.idle = nil, 0
 	c.mu.Unlock()
+	if idle > 0 {
+		held.give("", idle)
+	}
+	if req != nil {
+		req.free()
+	}
 	c.once.Do(func() { close(c.closed) })
 	return c.Conn.Close()
 }

@@ -197,7 +197,7 @@ func FuzzGateAnswer(f *testing.F) {
 	rc := &fakeRoutes{b: &book{}, routes: map[string]routes.Route{}}
 	tok, hash := mint(f)
 	rc.routes[vmA] = routes.Route{ID: vmA, Slot: 3, Addr: gA, Port: 29417, TokenHash: hash}
-	h := Handler(rc, gate.dial)
+	h := newHandler(rc, gate.dial, newBudget(heldBudget, vmBudget))
 
 	// the handler runs in process, so no input costs a port, and each panic is its own input's
 	f.Fuzz(func(t *testing.T, answer []byte) {

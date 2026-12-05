@@ -24,12 +24,10 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"net/textproto"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"runtime/metrics"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +35,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
+	"weak"
 
 	"golang.org/x/net/websocket"
 
@@ -154,7 +154,7 @@ func newRig(t *testing.T, gate http.Handler) *rig {
 		gate.ServeHTTP(w, q)
 	}))
 	t.Cleanup(r.gate.Close)
-	r.relay = httptest.NewServer(Handler(r.rc, r.dial))
+	r.relay = httptest.NewServer(newHandler(r.rc, r.dial, newBudget(heldBudget, vmBudget)))
 	t.Cleanup(r.relay.Close)
 	return r
 }
@@ -740,7 +740,7 @@ func TestNoWriteTimeout(t *testing.T) {
 			}
 		}
 	}))
-	addr, client := tlsRelay(t, Handler(r.rc, r.dial))
+	addr, client := tlsRelay(t, newHandler(r.rc, r.dial, newBudget(heldBudget, vmBudget)))
 	q, _ := http.NewRequest(http.MethodGet, "https://"+addr+"/stream", nil)
 	q.Header = r.routed()
 	start := time.Now()
@@ -841,7 +841,7 @@ func TestOneStalledUploadHoldsNoOtherVM(t *testing.T) {
 		var d net.Dialer
 		return d.DialContext(ctx, "tcp", gateB.Listener.Addr().String())
 	}
-	addr, client := tlsRelay(t, Handler(rc, dial))
+	addr, client := tlsRelay(t, newHandler(rc, dial, newBudget(heldBudget, vmBudget)))
 	post := func(ctx context.Context, id, tok string, body io.Reader) (*http.Response, error) {
 		q, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+"/up", body)
 		if err != nil {
@@ -885,7 +885,7 @@ func TestOneStalledUploadHoldsNoOtherVM(t *testing.T) {
 
 func TestRelayTakesTheEdgesHeaderSize(t *testing.T) {
 	r := newRig(t, okGate)
-	addr, client := tlsRelay(t, Handler(r.rc, r.dial))
+	addr, client := tlsRelay(t, newHandler(r.rc, r.dial, newBudget(heldBudget, vmBudget)))
 	// the edge takes a request header of 1 MiB, a full cookie jar among them
 	cookie := "jar=" + strings.Repeat("c", 900<<10)
 	for _, conn := range []string{"a new connection", "a warm connection"} {
@@ -1660,32 +1660,69 @@ func TestRefusalNeverWaitsForTheBody(t *testing.T) {
 
 func TestRequestLetsGoOfItsHeaderAsItEnds(t *testing.T) {
 	rc, tokA, _ := twoVMs(t)
-	gate := httptest.NewServer(okGate)
-	t.Cleanup(gate.Close)
-	h := newHandler(rc, toGate(gate), newBudget(1<<30, 1<<30))
-	// Go's server keeps a request whose upload it cut short for 500 ms, so its bytes go first
-	for name, keys := range map[string]string{"refused": trailerKeys(17), "relayed": "K0"} {
-		q := httptest.NewRequest(http.MethodPost, "/x?q="+strings.Repeat("q", 100<<10),
-			strings.NewReader("body"))
-		q.Header.Set(HeaderVM, vmA)
-		q.Header.Set(HeaderToken, tokA)
-		q.Header.Set("Cookie", strings.Repeat("c", 100<<10))
-		q.Trailer = http.Header{}
-		for _, k := range strings.Split(keys, ", ") {
-			q.Trailer[k] = nil
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, q)
-		if want := map[string]int{"refused": http.StatusRequestHeaderFieldsTooLarge,
-			"relayed": http.StatusOK}[name]; rec.Code != want {
-			t.Errorf("%s: the request gave %d, want %d", name, rec.Code, want)
-		}
-		if q.Header != nil || q.Trailer != nil || q.Host != "" || q.RequestURI != "" ||
-			*q.URL != (url.URL{}) || q.Method != http.MethodPost || q.Proto != "HTTP/1.1" {
-			t.Errorf("%s: the ended request keeps %d fields, %d trailer keys, host %q, target "+
-				"of %d bytes and URL %q, method %q and proto %q", name, len(q.Header),
-				len(q.Trailer), q.Host, len(q.RequestURI), q.URL, q.Method, q.Proto)
-		}
+	// the gate answers at once and closes, so the upload is cut short and Go waits 500 ms
+	g := newScriptGate(t, "HTTP/1.1 200 OK\r\nBugnet-Gate-Response: 1\r\nContent-Length: 2\r\n"+
+		"Connection: close\r\n\r\nok")
+	held := newBudget(1<<30, 1<<30)
+	h := newHandler(rc, g.dial, held)
+	lines := make(chan weak.Pointer[byte], 1)
+	kept := make(chan string, 1)
+	addr, cfg := relayConfig(t, http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		// the method opens the request line, one string Go keeps with its connection
+		lines <- weak.Make(unsafe.StringData(q.Method))
+		h.ServeHTTP(w, q)
+		kept <- fmt.Sprintf("%d fields, %d trailer keys, host %q, target of %d bytes, URL %q, "+
+			"method %q, proto %q", len(q.Header), len(q.Trailer), q.Host, len(q.RequestURI),
+			q.URL, q.Method, q.Proto)
+	}))
+	query := strings.Repeat("q", 100<<10)
+	for _, c := range []struct {
+		name, extra string
+		chunked     bool
+		want        int
+	}{
+		{"relayed", "Content-Length: 1048576\r\n", false, http.StatusOK},
+		{"refused", "Transfer-Encoding: chunked\r\nTrailer: " + trailerKeys(17) + "\r\n", true,
+			http.StatusRequestHeaderFieldsTooLarge},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			req := []byte("POST /x?q=" + query + " HTTP/1.1\r\nHost: h1.hosts.bugnet.sh\r\n" +
+				"Bugnet-Vm: " + vmA + "\r\nBugnet-Route-Token: " + tokA + "\r\nCookie: " +
+				strings.Repeat("c", 100<<10) + "\r\n" + c.extra + "\r\n")
+			code, err := cutUpload(addr, cfg, req, c.chunked, 10*time.Millisecond)
+			if err != nil || code != c.want {
+				t.Fatalf("the request gave %d (%v), want %d", code, err, c.want)
+			}
+			line := <-lines
+			waits := inCloseWait()
+			if got, want := <-kept, "0 fields, 0 trailer keys, host \"\", target of 0 bytes, "+
+				"URL \"\", method \"POST\", proto \"HTTP/1.1\""; got != want {
+				t.Errorf("the ended request keeps %s, want %s", got, want)
+			}
+			// Go's server keeps the line while it holds the connection, and so the charge stays
+			var uncharged time.Time
+			for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+				charged := held.usedNow() >= int64(len(query))
+				runtime.GC()
+				if line.Value() == nil {
+					break
+				}
+				if !charged && uncharged.IsZero() {
+					uncharged = time.Now()
+				}
+				if !uncharged.IsZero() && time.Since(uncharged) > 100*time.Millisecond {
+					t.Fatalf("Go kept the request line %v past its charge",
+						time.Since(uncharged).Round(time.Millisecond))
+				}
+				if time.Now().After(end) {
+					t.Fatal("Go kept the request line for 5 s")
+				}
+			}
+			if c.name == "relayed" && waits == 0 {
+				t.Error("the relayed request never reached Go's close wait, so nothing was shown")
+			}
+			waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+		})
 	}
 }
 
@@ -2178,13 +2215,6 @@ func settled() int64 {
 	return goMemory()
 }
 
-func goMemory() int64 {
-	s := []metrics.Sample{{Name: "/memory/classes/total:bytes"},
-		{Name: "/memory/classes/heap/released:bytes"}}
-	metrics.Read(s)
-	return int64(s[0].Value.Uint64() - s[1].Value.Uint64())
-}
-
 func TestBigHeadersStayInTheBudget(t *testing.T) {
 	if testing.Short() {
 		t.Skip("sends 192 headers of 1 MiB for each of two shapes")
@@ -2193,8 +2223,7 @@ func TestBigHeadersStayInTheBudget(t *testing.T) {
 	for _, c := range []struct{ name, request string }{
 		// the edge's 1 MiB header, as a cookie that a gate reads and holds
 		{"cookie", "GET /x HTTP/1.1\r\nCookie: jar=" + strings.Repeat("c", 1000<<10) + "\r\n"},
-		// the same bytes as two trailer keys, which the transport writes again to a gate that
-		// never reads
+		// the same bytes as two trailer keys, to a gate that never reads
 		{"trailer keys", "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTrailer: Xa" + half +
 			", Xb" + half + "\r\n"},
 	} {
@@ -2244,7 +2273,7 @@ func bigHeadersStayInTheBudget(t *testing.T, kind, head string) {
 		}()
 		return relaySide, nil
 	}
-	addr, client := tlsRelay(t, Handler(rc, dial))
+	addr, client := tlsRelay(t, newHandler(rc, dial, newBudget(heldBudget, vmBudget)))
 	cfg := client.Transport.(*http.Transport).TLSClientConfig.Clone()
 	const perVM = 96
 	base := settled()

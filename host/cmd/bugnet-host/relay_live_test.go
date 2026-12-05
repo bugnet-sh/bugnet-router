@@ -210,6 +210,26 @@ func TestRelayUnitLive(t *testing.T) {
 			t.Errorf("the gate saw %v", hits)
 		}
 	})
+	t.Run("reads its own cgroup's memory", func(t *testing.T) {
+		// under the unit's sandbox the backstop reads memory.current, not Go's own count
+		id, err := systemctl(t, "show", "-p", "InvocationID", "--value",
+			"bugnet-host-relay.service")
+		if err != nil || strings.TrimSpace(id) == "" {
+			t.Fatalf("no invocation of the relay: %q %v", id, err)
+		}
+		want := "relay: new requests get 503 while " +
+			"/sys/fs/cgroup/system.slice/bugnet-host-relay.service/memory.current is past 208 MiB"
+		var out []byte
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); {
+			out, _ = exec.Command("journalctl", "_SYSTEMD_INVOCATION_ID="+strings.TrimSpace(id),
+				"-o", "cat", "--no-pager").CombinedOutput()
+			if bytes.Contains(out, []byte(want)) {
+				return
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		t.Errorf("the relay's journal lacks %q\n%s", want, out)
+	})
 	t.Run("refuses a bad token and a gone VM", func(t *testing.T) {
 		other, _ := liveToken(t)
 		if resp := send(t, liveVM, other); resp.StatusCode != http.StatusForbidden ||
