@@ -36,7 +36,7 @@ func (c *Core) takePooledLocked(size string) *slot {
 		select {
 		case <-sl.exited:
 			// a pooled Firecracker that ended is torn down off the create path
-			c.bg.Go(func() { c.dropSlot(sl) })
+			c.bg.Go(func() { _ = c.dropSlot(sl) })
 			continue
 		default:
 		}
@@ -71,7 +71,7 @@ func (c *Core) FillPool() {
 				defer cancel()
 				sl, err := c.buildSlot(ctx, n, s)
 				if err != nil && sl != nil {
-					c.dropSlot(sl)
+					_ = c.dropSlot(sl)
 				}
 				c.mu.Lock()
 				defer c.mu.Unlock()
@@ -205,17 +205,18 @@ func (c *Core) waiterSaid(path string) string {
 	return waiter.Tail(f)
 }
 
-// dropSlot tears down a pooled slot that never took a VM and frees its number once it is gone
-func (c *Core) dropSlot(sl *slot) {
+// dropSlot tears down a slot no VM holds and frees its number once it is gone
+func (c *Core) dropSlot(sl *slot) error {
 	err := c.teardownSlot(sl)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.noteLocked("teardown "+sl.name, err)
 	if err != nil {
 		c.leftovers = append(c.leftovers, sl)
-		return
+		return err
 	}
 	delete(c.held, sl.n)
+	return nil
 }
 
 // teardownSlot kills the slot's processes first, then removes each part it made, in order

@@ -88,12 +88,12 @@ func (l *liveTemplates) Reload() error {
 	return errors.Join(errs...)
 }
 
-func (l *liveTemplates) Volumes() []uint32 {
+func (l *liveTemplates) Volumes() ([]uint32, error) {
 	var out []uint32
 	for _, b := range l.built {
 		out = append(out, b.ThinID)
 	}
-	return out
+	return out, nil
 }
 
 // liveFacts reads a healthy host, the server's own facts are Task 22's
@@ -131,7 +131,6 @@ type live struct {
 	policy netslot.Policy
 	exe    string
 	hash   string
-	boot   string
 }
 
 // quiet fails unless the host holds no VM part, so recovery here never takes another's
@@ -190,13 +189,11 @@ func newLive(t *testing.T) *live {
 	if err != nil {
 		t.Fatalf("bugnet_host: %v", err)
 	}
-	boot, err := bootID()
-	if err != nil {
+	if _, err := bootID(); err != nil {
 		t.Fatal(err)
 	}
 	return &live{t: t, cfg: cfg, dir: t.TempDir(), tpls: tpls, policy: policy, exe: exe,
-		agents: core.NewAgents(cfg, testvm.Exe(t), testvm.HelpersCgroup(t)), hash: hash,
-		boot: boot}
+		agents: core.NewAgents(cfg, testvm.Exe(t), testvm.HelpersCgroup(t)), hash: hash}
 }
 
 // store opens the state folder's records, as each core's start does
@@ -248,7 +245,7 @@ func (l *live) recover() (*core.Core, *records.Store, Report) {
 		Slots: core.SystemSlots{}, Jails: core.SystemJails{},
 		Parts: NewParts(l.cfg, testvm.HelpersCgroup(l.t)), Core: c,
 		HostHash: netslot.HostHash, HostTableHash: l.hash, Mount: ReadMount,
-		ClockSynced: ClockSynced, BootID: l.boot,
+		ClockSynced: ClockSynced,
 	})
 	if err != nil {
 		l.t.Fatalf("recovery: %v", err)
@@ -302,7 +299,7 @@ func (l *live) noLeftovers(keep ...records.Record) {
 			}
 		}
 	}
-	tpls := l.tpls.Volumes()
+	tpls, _ := l.tpls.Volumes()
 	for _, v := range testvm.Pool(l.t).Volumes() {
 		if !slices.Contains(tpls, v.ID) && !slices.Contains(thins, v.ID) {
 			l.t.Errorf("volume %d stays", v.ID)

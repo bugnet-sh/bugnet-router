@@ -101,6 +101,8 @@ type slot struct {
 	made struct{ netns, jail, files, scope bool }
 	// shared is an earlier VM's slot whose number a later VM holds, its netns that VM's
 	shared bool
+	// kept is a recorded VM's scope alone, its jail and netns held as no slot of this config
+	kept bool
 }
 
 // vmmLeaf is the group Firecracker runs in, which way C's copy and kvm-pit join (R27)

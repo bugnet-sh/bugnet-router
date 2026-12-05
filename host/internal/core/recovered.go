@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"path/filepath"
 	"slices"
 	"time"
@@ -23,21 +24,26 @@ const (
 	cordonHold     = "hold "
 )
 
-// ErrNotTaken is an EndRecord the core refused before it took the VM, so nothing retries it
-var ErrNotTaken = errors.New("the core did not take the record")
+// ErrNotTaken is an EndRecord whose slot the core did not take, so nothing retries its teardown
+var ErrNotTaken = errors.New("the core did not take the record's slot")
 
-// holdRecorded holds every number a record's unfreed slot names, the latest SlotAt its owner (R38)
+// holdRecorded holds the numbers the records name as the core starts, a failed read a line
 func (c *Core) holdRecorded() {
 	all, err := c.d.Records.All()
-	if err != nil {
-		c.note("records", err)
-		return
+	c.note("records", err)
+	if err == nil {
+		c.HoldRecorded(all)
 	}
+}
+
+// HoldRecorded holds each number an unfreed slot of all names and no one holds yet (R38)
+func (c *Core) HoldRecorded(all []records.Record) {
 	owner := map[int]records.Record{}
 	for _, r := range all {
 		if r.SlotAt.IsZero() || !r.SlotFreedAt.IsZero() {
 			continue
 		}
+		// two records on one number leave it to the later SlotAt
 		if o, ok := owner[r.Slot]; !ok || r.SlotAt.After(o.SlotAt) {
 			owner[r.Slot] = r
 		}
@@ -45,8 +51,15 @@ func (c *Core) holdRecorded() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for n, r := range owner {
-		c.held[n], c.recordHolds[n] = true, r.ID
+		if !c.held[n] {
+			c.held[n], c.recordHolds[n] = true, r.ID
+		}
 	}
+}
+
+// BootID is the boot id the core read as it started, empty when it read none
+func (c *Core) BootID() string {
+	return c.bootID
 }
 
 // recordedSlot rebuilds the slot a record holds from its jail and scope, nil once it was freed
@@ -66,9 +79,12 @@ func (c *Core) recordedSlot(r records.Record, size hostcfg.Size) (*slot, error) 
 	spec := jail.Spec{ID: name, UID: r.UID, GID: r.UID,
 		ChrootBase: filepath.Join(fc.JailDir, name), NetNS: ns.NS,
 		ParentCgroup: waiter.VMMCgroup(scope), ExecFile: filepath.Join(fc.Dir, "firecracker")}
-	if err := spec.Check(); err != nil || spec.Root() != r.Jail || scope.Rel() != r.Cgroup {
-		return nil, fmt.Errorf("VM %s's jail %s and scope %s are not a slot's: %v", r.ID, r.Jail,
-			r.Cgroup, err)
+	if err := spec.Check(); err != nil {
+		return nil, fmt.Errorf("VM %s's jail is no slot's: %w", r.ID, err)
+	}
+	if spec.Root() != r.Jail || scope.Rel() != r.Cgroup {
+		return nil, fmt.Errorf("VM %s's jail %s and scope %s are not a slot's", r.ID, r.Jail,
+			r.Cgroup)
 	}
 	sl := &slot{n: r.Slot, name: name, size: size, net: ns, spec: spec, scope: scope, bound: true}
 	sl.made.netns, sl.made.jail, sl.made.files, sl.made.scope = true, true, true, true
@@ -89,11 +105,14 @@ func (c *Core) EndRecord(r records.Record, reason string, at time.Time) error {
 		return nil
 	}
 	size, _ := c.cfg.SizeNamed(r.Size)
-	sl, err := c.recordedSlot(r, size)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrNotTaken, err)
-	}
 	gone := r.State == records.StateGone
+	sl, slotErr := c.recordedSlot(r, size)
+	if slotErr != nil {
+		// a VM this config cannot rebuild a slot for still ends by its scope, its parts held
+		if sl = keptSlot(r); gone || sl == nil {
+			return fmt.Errorf("%w: %w", ErrNotTaken, slotErr)
+		}
+	}
 	vctx, cancel := context.WithCancel(context.Background())
 	v := &vm{id: r.ID, rec: r, size: size, slot: sl, thin: r.ThinID, ctx: vctx, cancel: cancel,
 		ready: make(chan struct{}), done: make(chan struct{}), wake: make(chan struct{}, 1),
@@ -122,12 +141,57 @@ func (c *Core) EndRecord(r records.Record, reason string, at time.Time) error {
 	}
 	c.mu.Unlock()
 	if !gone {
-		return c.end(v, reason, nil, at)
+		err := c.end(v, reason, nil, at)
+		if slotErr != nil {
+			err = errors.Join(fmt.Errorf("%w: VM %s ended, its jail and netns stay: %w",
+				ErrNotTaken, r.ID, slotErr), err)
+		}
+		return err
 	}
 	cancel()
 	close(v.done)
 	// a tombstone's disk is recovery's, which alone knows every live record's (spec 3.11)
 	return c.finishTomb(v)
+}
+
+// keptSlot is a record's scope alone, which an end kills while its jail and netns stay held
+func keptSlot(r records.Record) *slot {
+	scope := cgroup.Scope{Unit: path.Base(r.Cgroup), Slice: cgroup.VMSlice}
+	if r.SlotAt.IsZero() || !r.SlotFreedAt.IsZero() || r.Cgroup == "" ||
+		scope.Rel() != r.Cgroup {
+		return nil
+	}
+	sl := &slot{n: r.Slot, name: scope.Unit, scope: scope, bound: true, kept: true}
+	sl.made.scope = true
+	return sl
+}
+
+// ReclaimNetns tears down a netns no record holds, its number kept from every slot until it goes
+func (c *Core) ReclaimNetns(n int) error {
+	ns := netslot.New(n, c.cfg.Admission.MaxVMs)
+	c.mu.Lock()
+	if c.held[n] {
+		c.mu.Unlock()
+		return fmt.Errorf("slot %d is held, so %s is no orphan", n, ns.NS)
+	}
+	c.held[n] = true
+	c.mu.Unlock()
+	sl := &slot{n: n, name: ns.NS, net: ns}
+	sl.made.netns = true
+	// a teardown that fails stays a leftover, which each sweep tears down again
+	return c.dropSlot(sl)
+}
+
+// DeleteVolume deletes a volume no record holds, a sweep retrying it while it fails
+func (c *Core) DeleteVolume(id uint32) error {
+	err := c.deleteDisk(id)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.noteLocked(fmt.Sprintf("volume %d", id), err)
+	if err != nil && !slices.Contains(c.pendingDisks, id) {
+		c.pendingDisks = append(c.pendingDisks, id)
+	}
+	return err
 }
 
 // HoldWhile keeps admission closed while check fails, each sweep checking again, its error back

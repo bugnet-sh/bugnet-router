@@ -82,17 +82,24 @@ func (c *Core) noteLocked(what string, err error) {
 }
 
 // dropNotesLocked clears each note that names a VM last once nothing about it stands
-func (c *Core) dropNotesLocked(live map[string]bool) {
+func (c *Core) dropNotesLocked(recs map[string]records.Record, now time.Time) {
 	for what := range c.notes {
 		i := strings.LastIndexByte(what, ' ')
 		if i < 0 || !records.ValidID(what[i+1:]) {
 			continue
 		}
 		id, keep := what[i+1:], false
+		r, known := recs[id]
+		live := r.State == records.StateRunning || r.State == records.StateDegraded
 		switch {
 		case strings.HasPrefix(what, "adopt "):
 			// a record left to recovery stays a line until recovery ended it
-			keep = live == nil || live[id]
+			keep = recs == nil || live
+		case strings.HasPrefix(what, "recovery "):
+			// recovery's line stays while its record holds a part, then an hour past its end
+			keep = recs == nil || c.vms[id] != nil || c.tombs[id] != nil || known &&
+				(r.State != records.StateGone || !r.SlotAt.IsZero() && r.SlotFreedAt.IsZero() ||
+					now.Sub(r.EndedAt) <= recentEnds)
 		case strings.HasPrefix(what, "tombstone "):
 			keep = c.tombs[id] != nil || c.vms[id] != nil
 		default:
@@ -249,7 +256,7 @@ func (c *Core) computeProblems(now time.Time) {
 	}
 	// the template lines, the reclaim and host OOM ends of the last hour, from the records
 	var ended []string
-	live := map[string]bool{}
+	recs := map[string]records.Record{}
 	all, aerr := c.allRecords()
 	for _, r := range all {
 		if r.State == records.StateGone && now.Sub(r.EndedAt) <= recentEnds &&
@@ -257,14 +264,14 @@ func (c *Core) computeProblems(now time.Time) {
 			ended = append(ended, fmt.Sprintf("VM %s ended %s in the last hour", r.ID,
 				r.EndReason))
 		}
-		live[r.ID] = r.State == records.StateRunning || r.State == records.StateDegraded
+		recs[r.ID] = r
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if aerr != nil {
-		live = nil
+		recs = nil
 	}
-	c.dropNotesLocked(live)
+	c.dropNotesLocked(recs, now)
 	if r, err := c.readLocked(now); err == nil {
 		if free := admit.Free(r, c.cfg.Admission); free < c.cfg.Admission.HostFloorMiB {
 			add("memory under the floor: %d MiB free, floor %d MiB", free,

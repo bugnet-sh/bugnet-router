@@ -198,6 +198,39 @@ func TestEndRecordTearsDownWhatItNames(t *testing.T) {
 			t.Errorf("after a sweep freed at %v with %d held", got.SlotFreedAt, c.slotsHeld())
 		}
 	})
+	t.Run("a slot no config rebuilds ends by its scope and keeps the rest", func(t *testing.T) {
+		r := newRig(t)
+		a := r.create(r.prod(), "a", "canary", time.Hour)
+		// a jail outside the jail folder is no slot's, as a moved jail_dir leaves it
+		rec := r.record(a.ID)
+		rec.Jail = "/elsewhere" + rec.Jail
+		if err := r.store.Put(rec); err != nil {
+			t.Fatal(err)
+		}
+		c := restarted(t, r)
+		c.EndRecovery()
+		r.clearLog()
+		err := c.EndRecord(rec, records.EndVMMCrash, time.Time{})
+		if !errors.Is(err, ErrNotTaken) {
+			t.Fatalf("EndRecord answered %v, want the slot not taken", err)
+		}
+		got := r.record(a.ID)
+		if got.State != records.StateGone || got.EndReason != records.EndVMMCrash ||
+			!got.SlotFreedAt.IsZero() {
+			t.Errorf("the record reads %s %s freed at %v, want vmm_crash and unfreed", got.State,
+				got.EndReason, got.SlotFreedAt)
+		}
+		steps := r.steps()
+		if !subsequence(steps, []string{"kill", "remove scope", "delete disk"}) ||
+			slices.Contains(steps, "remove jail") || slices.Contains(steps, "netns removed") {
+			t.Errorf("the end did %v, want the scope and disk alone", steps)
+		}
+		c.Sweep()
+		if c.slotsHeld() != 1 || !r.record(a.ID).SlotFreedAt.IsZero() {
+			t.Errorf("a sweep left %d held and freed at %v, want the number kept", c.slotsHeld(),
+				r.record(a.ID).SlotFreedAt)
+		}
+	})
 	t.Run("a later VM keeps its number and its netns", func(t *testing.T) {
 		r := newRig(t)
 		a := r.create(r.prod(), "a", "canary", time.Hour)

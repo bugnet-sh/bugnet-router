@@ -205,7 +205,10 @@ func (c *Core) finishTomb(v *vm) error {
 			return err
 		}
 		c.mu.Lock()
-		v.torn, v.rec.SlotFreedAt = true, c.now().UTC()
+		v.torn = true
+		if !sl.kept {
+			v.rec.SlotFreedAt = c.now().UTC()
+		}
 		c.mu.Unlock()
 	}
 	return c.settle(v)
@@ -248,7 +251,7 @@ func (c *Core) retryLeftovers() {
 		c.mu.Unlock()
 	}
 	for _, sl := range slots {
-		c.dropSlot(sl)
+		_ = c.dropSlot(sl)
 	}
 	for _, id := range disks {
 		err := c.d.Disks.Delete(id)

@@ -1397,7 +1397,7 @@ func (c *Core) emptyPool() {
 	}
 	c.mu.Unlock()
 	for _, sl := range all {
-		c.dropSlot(sl)
+		_ = c.dropSlot(sl)
 	}
 }
 

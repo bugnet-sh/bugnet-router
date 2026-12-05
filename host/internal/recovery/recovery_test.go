@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/cgroup"
 	"github.com/bugnet-sh/bugnet-router/host/internal/core"
+	"github.com/bugnet-sh/bugnet-router/host/internal/netslot"
 	"github.com/bugnet-sh/bugnet-router/host/internal/records"
 	"github.com/bugnet-sh/bugnet-router/host/internal/waiter"
 )
@@ -319,7 +322,7 @@ func TestAdmissionWaitsForChrony(t *testing.T) {
 			rep.Reason)
 	}
 	// every other step is done, the templates read back and recovery over
-	if slices.Contains(r.steps(), "reload templates") == false {
+	if !slices.Contains(r.steps(), "reload templates") {
 		t.Error("the templates were not read back")
 	}
 	for range 3 {
@@ -564,16 +567,20 @@ func TestRecoveryBeforePoolFill(t *testing.T) {
 	}
 	// the core retries the stuck teardown under its own line, recovery adds none
 	if lines := c.Problems(); !hasLine(lines, "core teardown bn1-") ||
-		hasLine(lines, "recovery "+stuck.ID) {
+		hasLine(lines, "recovery end "+stuck.ID) {
 		t.Errorf("the lines for the stuck teardown read %v", lines)
 	}
 }
+
+// noBoot is a host whose boot id did not read
+type noBoot struct{ fakeFacts }
+
+func (noBoot) BootID() (string, error) { return "", errors.New("boot_id: permission denied") }
 
 func TestRunNeedsItsParts(t *testing.T) {
 	r := newRig(t)
 	r.start()
 	for name, breakIt := range map[string]func(d *Deps){
-		"no boot id": func(d *Deps) { d.BootID = "" },
 		"no pool":    func(d *Deps) { d.Pool = nil },
 		"no core":    func(d *Deps) { d.Core = nil },
 		"no records": func(d *Deps) { d.Records = nil },
@@ -588,34 +595,70 @@ func TestRunNeedsItsParts(t *testing.T) {
 		!strings.Contains(h.CordonReason, "recovery") {
 		t.Errorf("a failed recovery left the core cordoned %v %q", h.Cordoned, h.CordonReason)
 	}
+	t.Run("a core that read no boot id", func(t *testing.T) {
+		r := newRig(t)
+		live := r.vm(spec{key: "live", slot: 0, alive: true})
+		cd := r.coreDeps()
+		cd.Facts = noBoot{fakeFacts{r: r}}
+		r.core = core.NewCore(cd)
+		t.Cleanup(r.core.Close)
+		if _, err := Run(context.Background(), r.deps()); err == nil ||
+			!strings.Contains(err.Error(), "boot id") {
+			t.Errorf("Run answered %v, want no boot id", err)
+		}
+		// no record is told from a reboot's, so none ends
+		if got := r.record(live.ID); got.State != records.StateRunning ||
+			!slices.Contains(r.parts.list("scope"), unitOf(live)) {
+			t.Errorf("the live VM reads %s with steps %v", got.State, r.steps())
+		}
+	})
 }
 
 func TestARefusedEndIsALineAndKeepsItsSlot(t *testing.T) {
 	r := newRig(t)
 	bad := r.vm(spec{key: "bad", slot: 0})
-	// a jail outside the jail folder is no slot's, so the core takes no end of it
+	// a jail outside the jail folder is no slot's, so the core ends it and takes no slot of it
 	bad.Jail = "/elsewhere/bn0-00000001/firecracker/bn0-00000001/root"
 	if err := r.store.Put(bad); err != nil {
 		t.Fatal(err)
 	}
+	// a tombstone whose cgroup is no VM scope's is refused whole
+	odd := r.vm(spec{key: "odd", slot: 1})
+	odd.Cgroup = "system.slice/other.scope"
+	odd.State, odd.EndReason, odd.EndedAt = records.StateGone, records.EndDestroyed, t0
+	if err := r.store.Put(odd); err != nil {
+		t.Fatal(err)
+	}
 	rep := r.recover()
-	if _, ok := rep.Ended[bad.ID]; ok {
-		t.Errorf("the report ends the record the core refused: %+v", rep)
+	if rep.Ended[bad.ID] != records.EndDaemonLost {
+		t.Errorf("the report reads %+v, want the bad VM ended", rep)
 	}
+	got := r.record(bad.ID)
+	if got.State != records.StateGone || !got.SlotFreedAt.IsZero() {
+		t.Errorf("the bad record reads %s freed at %v, want gone and unfreed", got.State,
+			got.SlotFreedAt)
+	}
+	if !slices.Contains(r.steps(), "kill "+unitOf(bad)) ||
+		!slices.Contains(r.parts.list("netns"), "bn0") {
+		t.Errorf("the end did %v and left netns %v, want its scope killed and bn0 kept",
+			r.steps(), r.parts.list("netns"))
+	}
+	r.advance(2 * time.Hour)
 	r.core.Sweep()
-	if !hasLine(r.core.Problems(), "recovery "+bad.ID+" end") {
-		t.Errorf("no line for the refused end: %v", r.core.Problems())
-	}
-	if got := r.record(bad.ID); got.State != records.StateRunning {
-		t.Errorf("the refused record reads %s", got.State)
+	for _, id := range []string{bad.ID, odd.ID} {
+		if !hasLine(r.core.Problems(), "recovery end "+id) {
+			t.Errorf("no line for the slot kept of %s: %v", id, r.core.Problems())
+		}
 	}
 	r.core.FillPool()
 	deadline := time.Now().Add(10 * time.Second)
 	for len(r.slots.built()) < len(r.cfg.Sizes) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if built := r.slots.built(); slices.Contains(built, bad.Slot) || len(built) == 0 {
-		t.Errorf("the pool built %v, which must skip number %d", built, bad.Slot)
+	if built := r.slots.built(); slices.Contains(built, bad.Slot) ||
+		slices.Contains(built, odd.Slot) || len(built) == 0 {
+		t.Errorf("the pool built %v, which must skip numbers %d and %d", built, bad.Slot,
+			odd.Slot)
 	}
 }
 
@@ -644,4 +687,426 @@ func TestHeartbeatUnread(t *testing.T) {
 			t.Errorf("no line for the unread heartbeat: %v", r.core.Problems())
 		}
 	})
+}
+
+// errFiles is a read of the host that failed, as EMFILE or EIO would fail it
+var errFiles = errors.New("too many open files")
+
+// flaky fails a read n times, or for good when n is below zero
+type flaky struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (f *flaky) fail() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.n == 0 {
+		return false
+	}
+	if f.n > 0 {
+		f.n--
+	}
+	return true
+}
+
+func (f *flaky) set(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.n = n
+}
+
+// flakyCgroups fails recovery's reads of cgroup.events as pop says
+type flakyCgroups struct {
+	*fakeCgroups
+	pop *flaky
+}
+
+func (g flakyCgroups) Populated(s cgroup.Scope) (bool, error) {
+	if g.pop.fail() {
+		return false, errFiles
+	}
+	return g.fakeCgroups.Populated(s)
+}
+
+// flakyWaiters fails reads of /proc and of the status files as start and status say
+type flakyWaiters struct {
+	core.Waiters
+	start, status *flaky
+	// late answers no status on that many first reads of each file, as a waiter still writing it
+	late int
+	mu   sync.Mutex
+	seen map[string]int
+}
+
+func (w *flakyWaiters) StartTime(pid int) (uint64, error) {
+	if w.start != nil && w.start.fail() {
+		return 0, errFiles
+	}
+	return w.Waiters.StartTime(pid)
+}
+
+func (w *flakyWaiters) Status(path string) (waiter.Status, bool, error) {
+	if w.status != nil && w.status.fail() {
+		return waiter.Status{}, false, errors.New("read status: input/output error")
+	}
+	w.mu.Lock()
+	if w.seen == nil {
+		w.seen = map[string]int{}
+	}
+	w.seen[path]++
+	early := w.seen[path] <= w.late
+	w.mu.Unlock()
+	if early {
+		return waiter.Status{}, false, nil
+	}
+	return w.Waiters.Status(path)
+}
+
+func (w *flakyWaiters) Exited(pid int) (<-chan struct{}, error) {
+	if w.status != nil && w.status.fail() {
+		return nil, errors.New("pidfd_open: too many open files")
+	}
+	return w.Waiters.Exited(pid)
+}
+
+// adopted checks the core holds a VM running, its VMM never killed
+func adopted(t *testing.T, r *rig, rec records.Record) {
+	t.Helper()
+	if got, err := r.core.Get(r.prod(), rec.ID); err != nil ||
+		got.State != records.StateRunning {
+		t.Errorf("the core reads VM %s %s, %v, want it adopted running", rec.ID, got.State, err)
+	}
+	if slices.Contains(r.steps(), "kill "+unitOf(rec)) {
+		t.Errorf("VM %s was killed: %v", rec.ID, r.steps())
+	}
+}
+
+func TestUnreadReadsKeepTheVM(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		pop, start int
+	}{
+		{"a scope that does not read once", 1, 0},
+		{"a scope that never reads, its VMM matching", -1, 0},
+		{"a start time that does not read once", 0, 1},
+		{"a start time that does not read twice", 0, readTries - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			rec := r.vm(spec{key: "k", slot: 0, alive: true})
+			r.start()
+			d := r.deps()
+			d.Cgroups = flakyCgroups{r.cgroups, &flaky{n: tc.pop}}
+			d.Waiters = &flakyWaiters{Waiters: r.waiters, start: &flaky{n: tc.start}}
+			rep, err := Run(context.Background(), d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Adopted != 1 || len(rep.Ended) != 0 || rep.Cordoned {
+				t.Errorf("the report reads %+v, want the VM adopted", rep)
+			}
+			adopted(t, r, rec)
+		})
+	}
+	t.Run("a start time that never reads holds admission until it does", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.vm(spec{key: "k", slot: 0, alive: true})
+		r.start()
+		start := &flaky{n: -1}
+		d := r.deps()
+		d.Waiters = &flakyWaiters{Waiters: r.waiters, start: start}
+		rep, err := Run(context.Background(), d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rep.Cordoned || !strings.Contains(rep.Reason, "VMM "+strconv.Itoa(rec.PID)+
+			" of "+rec.ID+" unread") || rep.Adopted != 0 || len(rep.Ended) != 0 {
+			t.Fatalf("the report reads %+v, want a hold for the unread VM", rep)
+		}
+		r.advance(10 * time.Second)
+		r.core.Sweep()
+		if got := r.record(rec.ID); got.State != records.StateRunning || admits(r) {
+			t.Errorf("the VM reads %s, admits %v, want it kept and admission closed",
+				got.State, admits(r))
+		}
+		if slices.Contains(r.steps(), "kill "+unitOf(rec)) {
+			t.Fatalf("the unread VM was killed: %v", r.steps())
+		}
+		if !hasLine(r.core.Problems(), rec.ID+" unread") {
+			t.Errorf("no line for the unread VM: %v", r.core.Problems())
+		}
+		start.set(0)
+		r.advance(10 * time.Second)
+		r.core.Sweep()
+		adopted(t, r, rec)
+		if !admits(r) {
+			t.Errorf("admission stays closed once the VM read: %v", r.core.Problems())
+		}
+	})
+	t.Run("an overdue VM that does not read ends by its lifetime", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.vm(spec{key: "k", slot: 0, alive: true, life: 30 * time.Minute})
+		r.start()
+		d := r.deps()
+		d.Waiters = &flakyWaiters{Waiters: r.waiters, start: &flaky{n: -1}}
+		if _, err := Run(context.Background(), d); err != nil {
+			t.Fatal(err)
+		}
+		gone(t, r, rec.ID, records.EndLifetime, r.clock())
+	})
+}
+
+func TestUnreadableStatusNeverPaysDaemonLost(t *testing.T) {
+	stAt := t0.Add(-10 * time.Minute)
+	for _, tc := range []struct {
+		name   string
+		fails  int
+		ev     cgroup.MemEvents
+		want   string
+		at     time.Time
+		waiter bool
+	}{
+		{"a status that does not read once", 1, cgroup.MemEvents{}, records.EndGuestExit, stAt,
+			false},
+		{"a status that never reads", -1, cgroup.MemEvents{}, records.EndVMMCrash, time.Time{},
+			false},
+		{"a status that never reads after an oom", -1, cgroup.MemEvents{OOM: 1},
+			records.EndOOM, time.Time{}, false},
+		{"a status that never reads with the waiter holding", -1, cgroup.MemEvents{},
+			records.EndVMMCrash, time.Time{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			// the guest powered off and the waiter wrote exit 0, which may not read back
+			rec := r.vm(spec{key: "k", slot: 0, waiter: tc.waiter})
+			r.waiters.end(rec, &waiter.Status{PID: rec.PID, At: stAt})
+			r.cgroups.setEvents(unitOf(rec), tc.ev)
+			r.start()
+			d := r.deps()
+			d.Waiters = &flakyWaiters{Waiters: r.waiters, status: &flaky{n: tc.fails}}
+			rep, err := Run(context.Background(), d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := tc.at
+			if at.IsZero() {
+				at = r.clock()
+			}
+			gone(t, r, rec.ID, tc.want, at)
+			if rep.Ended[rec.ID] == records.EndDaemonLost {
+				t.Error("a status that exists but did not read paid daemon_lost")
+			}
+			r.core.Sweep()
+			if tc.fails < 0 && !hasLine(r.core.Problems(), "recovery status "+rec.ID) {
+				t.Errorf("no line for the unread status: %v", r.core.Problems())
+			}
+		})
+	}
+	t.Run("a scope that never reads with no status is no daemon's loss", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.vm(spec{key: "k", slot: 0})
+		r.start()
+		d := r.deps()
+		d.Cgroups = flakyCgroups{r.cgroups, &flaky{n: -1}}
+		if _, err := Run(context.Background(), d); err != nil {
+			t.Fatal(err)
+		}
+		gone(t, r, rec.ID, records.EndVMMCrash, r.clock())
+	})
+}
+
+func TestStatusLandsLate(t *testing.T) {
+	r := newRig(t)
+	// the guest powered off a moment ago, its waiter holds the scope and writes exit 0 now
+	rec := r.vm(spec{key: "k", slot: 0, waiter: true})
+	at := r.clock().Add(-time.Second)
+	r.waiters.end(rec, &waiter.Status{PID: rec.PID, At: at})
+	r.start()
+	d := r.deps()
+	// ten reads at 20 ms are 200 ms, within the 5 s the core's own watch waits
+	d.Waiters = &flakyWaiters{Waiters: r.waiters, late: 10}
+	if _, err := Run(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	gone(t, r, rec.ID, records.EndGuestExit, at)
+}
+
+func TestAdoptTriedAgain(t *testing.T) {
+	t.Run("an adoption that fails once", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.vm(spec{key: "k", slot: 0, alive: true})
+		cd := r.coreDeps()
+		cd.Waiters = &flakyWaiters{Waiters: r.waiters, status: &flaky{n: 1}}
+		r.core = core.NewCore(cd)
+		t.Cleanup(r.core.Close)
+		rep, err := Run(context.Background(), r.deps())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Adopted != 1 {
+			t.Errorf("the report reads %+v, want the VM adopted on a second try", rep)
+		}
+		adopted(t, r, rec)
+		r.core.Sweep()
+		if hasLine(r.core.Problems(), "recovery adopt") {
+			t.Errorf("a line stays for the adoption that passed: %v", r.core.Problems())
+		}
+	})
+	t.Run("a size host.toml dropped ends the VM and its line clears", func(t *testing.T) {
+		r := newRig(t)
+		rec := r.vm(spec{key: "old", slot: 0, alive: true})
+		rec.Size = "2x9"
+		if err := r.store.Put(rec); err != nil {
+			t.Fatal(err)
+		}
+		rep := r.recover()
+		gone(t, r, rec.ID, records.EndVMMCrash, r.clock())
+		if rep.Ended[rec.ID] != records.EndVMMCrash {
+			t.Errorf("the report reads %+v", rep)
+		}
+		r.core.Sweep()
+		if !hasLine(r.core.Problems(), "recovery adopt "+rec.ID) {
+			t.Errorf("no line for the VM the core could not take: %v", r.core.Problems())
+		}
+		r.advance(2 * time.Hour)
+		r.core.Sweep()
+		if hasLine(r.core.Problems(), rec.ID) {
+			t.Errorf("a line for the ended VM stays: %v", r.core.Problems())
+		}
+	})
+	t.Run("a slot past a lowered max_vms ends the VM and keeps its parts", func(t *testing.T) {
+		r := newRig(t)
+		high := r.vm(spec{key: "high", slot: 6, alive: true})
+		r.cfg.Admission.MaxVMs = 4
+		rep := r.recover()
+		got := r.record(high.ID)
+		if got.State != records.StateGone || got.EndReason != records.EndVMMCrash ||
+			!got.SlotFreedAt.IsZero() || rep.Ended[high.ID] != records.EndVMMCrash {
+			t.Errorf("the VM reads %s %s freed at %v, want vmm_crash and unfreed", got.State,
+				got.EndReason, got.SlotFreedAt)
+		}
+		r.waiters.mu.Lock()
+		_, running := r.waiters.start[high.PID]
+		r.waiters.mu.Unlock()
+		if running {
+			t.Error("the VMM on the slot no config rebuilds still runs")
+		}
+		for kind, name := range map[string]string{"netns": "bn6",
+			"jail": filepath.Base(filepath.Dir(high.Jail))} {
+			if !slices.Contains(r.parts.list(kind), name) {
+				t.Errorf("the %s %s went, which only a slot's teardown removes", kind, name)
+			}
+		}
+		r.advance(2 * time.Hour)
+		r.core.Sweep()
+		if !hasLine(r.core.Problems(), "recovery end "+high.ID) {
+			t.Errorf("no line for the kept parts: %v", r.core.Problems())
+		}
+	})
+}
+
+// refusing is the production netslot.Setup rule, a slot whose netns stands is refused
+type refusing struct{ *fakeSlots }
+
+func (s refusing) Setup(sl netslot.Slot, p netslot.Policy) error {
+	if slices.Contains(s.r.parts.list("netns"), sl.NS) {
+		return errors.New("netslot: slot is in use, " + sl.NS + " exists")
+	}
+	return s.fakeSlots.Setup(sl, p)
+}
+
+func TestStuckOrphansRetried(t *testing.T) {
+	r := newRig(t)
+	r.parts.add("netns", "bn0")
+	r.slots.setStuck(0, true)
+	vol := r.pool.add(false)
+	// the volume stays busy past the core's 50 tries, as a device a killed VMM still held
+	r.pool.busy = 51
+	cd := r.coreDeps()
+	cd.Slots = refusing{r.slots}
+	r.core = core.NewCore(cd)
+	t.Cleanup(r.core.Close)
+	rep, err := Run(context.Background(), r.deps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Orphans != 0 {
+		t.Errorf("the report counts %d orphans, none of them gone", rep.Orphans)
+	}
+	r.core.Sweep()
+	for i := range 3 {
+		if _, err := r.core.Create(context.Background(), r.prod(),
+			req("k"+strconv.Itoa(i), "canary", time.Hour)); err != nil {
+			t.Errorf("a create after recovery: %v", err)
+		}
+	}
+	if lines := r.core.Problems(); !hasLine(lines, "core teardown bn0") ||
+		!hasLine(lines, "core volume "+strconv.Itoa(int(vol))) {
+		t.Errorf("the lines read %v, want the stuck netns and volume", lines)
+	}
+	r.slots.setStuck(0, false)
+	r.core.Sweep()
+	if slices.Contains(r.parts.list("netns"), "bn0") || slices.Contains(r.pool.ids(), vol) {
+		t.Errorf("a sweep left the netns %v and volumes %v", r.parts.list("netns"),
+			r.pool.ids())
+	}
+	r.core.Sweep()
+	if lines := r.core.Problems(); hasLine(lines, "bn0") || hasLine(lines, "volume") {
+		t.Errorf("the lines stay once the orphans went: %v", lines)
+	}
+	if _, err := r.core.Create(context.Background(), r.prod(),
+		req("k3", "canary", time.Hour)); err != nil {
+		t.Errorf("a create once number 0 was freed: %v", err)
+	}
+}
+
+func TestTemplateVolumesUnread(t *testing.T) {
+	r := newRig(t)
+	orphan := r.pool.add(false)
+	r.tpls.volsErr = errors.New("template 2026.12.1/2x2: unexpected end of JSON input")
+	rep := r.recover()
+	if vols := r.pool.ids(); !slices.Contains(vols, 7) || !slices.Contains(vols, orphan) {
+		t.Errorf("the volumes left are %v, want every one with the template list unread", vols)
+	}
+	if rep.Orphans != 0 {
+		t.Errorf("the report counts %d orphans", rep.Orphans)
+	}
+	r.core.Sweep()
+	if !hasLine(r.core.Problems(), "recovery orphan volumes") {
+		t.Errorf("no line for the unread template list: %v", r.core.Problems())
+	}
+}
+
+func TestRecoveryHoldsNumbersTheCoreMissed(t *testing.T) {
+	r := newRig(t)
+	// a tombstone the core refuses, so nothing but the start's hold keeps its number
+	odd := r.vm(spec{key: "odd", slot: 0})
+	odd.Cgroup = "system.slice/other.scope"
+	odd.State, odd.EndReason, odd.EndedAt = records.StateGone, records.EndDestroyed, t0
+	if err := r.store.Put(odd); err != nil {
+		t.Fatal(err)
+	}
+	// a torn record fails the core's own read at its start
+	torn := filepath.Join(r.dir, "vms",
+		records.VMID(core.SelfClient, core.MainDeployment, "torn")+".json")
+	if err := os.WriteFile(torn, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.start()
+	if err := os.Remove(torn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Run(context.Background(), r.deps()); err != nil {
+		t.Fatal(err)
+	}
+	r.core.Sweep()
+	r.core.FillPool()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(r.slots.built()) < len(r.cfg.Sizes) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if built := r.slots.built(); slices.Contains(built, odd.Slot) || len(built) == 0 {
+		t.Errorf("the pool built %v, which must skip number %d", built, odd.Slot)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -181,7 +182,7 @@ func (r *rig) deps() Deps {
 			defer r.mu.Unlock()
 			return r.synced, nil
 		},
-		BootID: thisBoot, Now: r.clock,
+		Now: r.clock, Sleep: func(time.Duration) {},
 	}
 }
 
@@ -566,7 +567,7 @@ func (w *fakeWaiters) StartTime(pid int) (uint64, error) {
 	defer w.mu.Unlock()
 	st, ok := w.start[pid]
 	if !ok {
-		return 0, fmt.Errorf("no process %d", pid)
+		return 0, fmt.Errorf("no process %d: %w", pid, fs.ErrNotExist)
 	}
 	return st, nil
 }
@@ -707,9 +708,10 @@ type fakeTemplates struct {
 	r    *rig
 	mu   sync.Mutex
 	vols []uint32
-	// reloadErr fails Reload, onReload runs in it
+	// reloadErr fails Reload, onReload runs in it, volsErr fails Volumes
 	reloadErr error
 	onReload  func()
+	volsErr   error
 }
 
 func (f *fakeTemplates) Ready(version, _ string) bool { return version == testVersion }
@@ -736,10 +738,13 @@ func (f *fakeTemplates) Reload() error {
 	return err
 }
 
-func (f *fakeTemplates) Volumes() []uint32 {
+func (f *fakeTemplates) Volumes() ([]uint32, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return slices.Clone(f.vols)
+	if f.volsErr != nil {
+		return nil, f.volsErr
+	}
+	return slices.Clone(f.vols), nil
 }
 
 // fakeParts keeps the names of what the fakes made, by kind

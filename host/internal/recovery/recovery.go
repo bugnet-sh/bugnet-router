@@ -1,5 +1,4 @@
 // Package recovery brings the host back at core start, before the slot pool and admission (3.11)
-// It decides each record's end or adoption, the core's own paths act on it (S26, R38)
 package recovery
 
 import (
@@ -15,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/bugnet-sh/bugnet-run/agentwire"
@@ -26,19 +26,26 @@ import (
 	"github.com/bugnet-sh/bugnet-router/host/internal/hostcfg"
 	"github.com/bugnet-sh/bugnet-router/host/internal/jail"
 	"github.com/bugnet-sh/bugnet-router/host/internal/memory"
-	"github.com/bugnet-sh/bugnet-router/host/internal/netslot"
 	"github.com/bugnet-sh/bugnet-router/host/internal/records"
 	"github.com/bugnet-sh/bugnet-router/host/internal/waiter"
 )
 
 // Core is what recovery asks of the core it runs before, *core.Core in production (S26)
 type Core interface {
+	// BootID is the boot id the core read, which tells this boot's records from a reboot's
+	BootID() string
+	// HoldRecorded holds every number the records' unfreed slots name, the core's read missing
+	HoldRecorded(all []records.Record)
 	// Adopt takes on a VM whose process runs, arming its lifetime, its exit watch and its pings
 	Adopt(r records.Record) error
 	// EndRecord ends a record the core does not hold through the core's destroy path
 	EndRecord(r records.Record, reason string, at time.Time) error
 	// HoldWhile keeps admission closed while check fails, each sweep checking again
 	HoldWhile(what string, check func() error) error
+	// ReclaimNetns tears down an orphan netns, its number held until a sweep removed it
+	ReclaimNetns(n int) error
+	// DeleteVolume deletes an orphan volume, a sweep retrying it while it fails
+	DeleteVolume(id uint32) error
 	// Note keeps a failure as a problem line
 	Note(what string, err error)
 	// EndRecovery lets admission and the slot pool start
@@ -66,8 +73,8 @@ type Cgroups interface {
 type Templates interface {
 	// Reload pre-reads every ready template's files from the cache cgroup
 	Reload() error
-	// Volumes names the thin volumes the templates' disks are, which never are orphans
-	Volumes() []uint32
+	// Volumes names every template's thin volume, an error when any template did not read
+	Volumes() ([]uint32, error)
 }
 
 // Parts lists what the host holds of VMs by name, each kind where the core makes it
@@ -111,9 +118,10 @@ type Deps struct {
 	Mount func(target string) (Mount, error)
 	// ClockSynced reads whether chrony synced the clock, ClockSynced in production
 	ClockSynced func() (bool, error)
-	// BootID is this boot's id, as the core reads it
-	BootID string
-	Now    func() time.Time
+	// StatusWait is how long a VM whose waiter may still write its status waits for it
+	StatusWait time.Duration
+	Now        func() time.Time
+	Sleep      func(time.Duration)
 }
 
 // Report is what recovery did, the end reason of each record it ended by id
@@ -124,7 +132,7 @@ type Report struct {
 	Reason                     string
 }
 
-// The jail tmpfs of spec 3.1, as check-host.sh checks it, and the slot netns names (Task 13)
+// The jail tmpfs of spec 3.1 as check-host.sh checks it, the slot netns names and the jail names
 var (
 	jailWant = []string{"nosuid", "mode=711", "size=12582912k"}
 	jailDeny = []string{"nodev", "noexec"}
@@ -132,7 +140,7 @@ var (
 	jailRE   = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
 )
 
-// The prefixes of the files a crash leaves, the relay's certificate and way C's copies
+// gateTemp starts the name of a temp file the relay's certificate leaves in a crash (R38)
 const gateTemp = ".gate-"
 
 // Pings while adopting, as many at once as helpers the host starts lightly, each bounded
@@ -141,10 +149,13 @@ const (
 	pingWait    = 5 * time.Second
 )
 
-// deleteTries and deleteGap retry a volume whose device a killed VMM still held
+// A failed read or adoption is tried again, and a status waited for as the core's watch waits
 const (
-	deleteTries = 50
-	deleteGap   = 100 * time.Millisecond
+	readTries  = 3
+	readGap    = 100 * time.Millisecond
+	adoptTries = 3
+	statusGap  = 20 * time.Millisecond
+	statusWait = 5 * time.Second
 )
 
 // recov is one recovery's state, the report it fills and the heartbeat it read
@@ -152,12 +163,15 @@ type recov struct {
 	d       Deps
 	rep     Report
 	reasons []string
+	boot    string
+	// waits are the status polls left, which every VM's wait shares so silent waiters cost it once
+	waits int
 	// beat is the earlier core's last heartbeat, when VMs that died unseen ended
 	beat    time.Time
 	beatErr error
 }
 
-// Run recovers the host as spec 3.11 says, an error leaving the core cordoned
+// Run decides each record's end or adoption by spec 3.11, the core's paths act, an error cordons
 func Run(ctx context.Context, d Deps) (Report, error) {
 	if err := d.check(); err != nil {
 		return Report{}, err
@@ -165,7 +179,14 @@ func Run(ctx context.Context, d Deps) (Report, error) {
 	if d.Now == nil {
 		d.Now = time.Now
 	}
-	r := &recov{d: d, rep: Report{Ended: map[string]string{}}}
+	if d.Sleep == nil {
+		d.Sleep = time.Sleep
+	}
+	if d.StatusWait <= 0 {
+		d.StatusWait = statusWait
+	}
+	r := &recov{d: d, rep: Report{Ended: map[string]string{}}, boot: d.Core.BootID(),
+		waits: int(d.StatusWait / statusGap)}
 	// 1, the host table and the jail tmpfs, each a hold until it reads right
 	r.hold("host table", r.checkHostTable)
 	r.hold("jail tmpfs", r.checkJailMount)
@@ -173,6 +194,8 @@ func Run(ctx context.Context, d Deps) (Report, error) {
 	if err != nil {
 		return r.rep, fmt.Errorf("recovery: records: %w", err)
 	}
+	// the core's own read at its start may have failed, so no recorded number goes unheld
+	d.Core.HoldRecorded(all)
 	r.beat, r.beatErr = d.Heartbeat.Last()
 	// 2 to 6, each record ended or adopted by the core's own paths
 	r.records(ctx, all)
@@ -196,8 +219,8 @@ func (d Deps) check() error {
 		return errors.New("recovery: a part of its deps is missing")
 	case d.HostHash == nil || d.Mount == nil || d.ClockSynced == nil:
 		return errors.New("recovery: a reader of the host is missing")
-	case d.BootID == "":
-		return errors.New("recovery: no boot id, so no record can be told from a reboot's")
+	case d.Core.BootID() == "":
+		return errors.New("recovery: the core read no boot id, so no record tells a reboot's")
 	}
 	return nil
 }
@@ -306,6 +329,8 @@ type fate struct {
 	alive  bool
 	reason string
 	at     time.Time
+	// unread is a read that kept failing, so whether the VMM runs is not known
+	unread error
 }
 
 // scopeOf is the scope a record names, false when its cgroup is no VM scope's
@@ -314,28 +339,87 @@ func scopeOf(rec records.Record) (cgroup.Scope, bool) {
 	return s, rec.Cgroup != "" && s.Rel() == rec.Cgroup
 }
 
+// retried reads again after a failure, a few times, answering the last error
+func retried[T any](r *recov, read func() (T, error)) (T, error) {
+	var v T
+	var err error
+	for i := range readTries {
+		if v, err = read(); err == nil {
+			return v, nil
+		}
+		if i < readTries-1 {
+			r.d.Sleep(readGap)
+		}
+	}
+	return v, err
+}
+
+// vmmRuns says whether pid still is the VMM started at start, an error when that stays unread
+func (r *recov) vmmRuns(pid int, start uint64) (bool, error) {
+	if pid <= 0 {
+		return false, nil
+	}
+	return retried(r, func() (bool, error) {
+		st, err := r.d.Waiters.StartTime(pid)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return false, nil
+		}
+		return err == nil && st == start, err
+	})
+}
+
+// status reads a VM's waiter status, polling while its waiter may still write it (spec 3.11)
+func (r *recov) status(id string, wait bool) (waiter.Status, bool, error) {
+	tries, gap := readTries, readGap
+	if wait {
+		tries, gap = max(readTries, r.waits), statusGap
+	}
+	var err error
+	for i := range tries {
+		var st waiter.Status
+		var ok bool
+		if st, ok, err = r.d.Waiters.Status(r.d.Records.ExitPath(id)); err == nil &&
+			(ok || !wait) {
+			return st, ok, nil
+		}
+		if i < tries-1 {
+			r.d.Sleep(gap)
+			if wait && r.waits > 0 {
+				r.waits--
+			}
+		}
+	}
+	return waiter.Status{}, false, err
+}
+
 // fateOf reads a VM's process, its waiter's status and its memory.events (spec 3.11 steps 4, 5)
 func (r *recov) fateOf(rec records.Record, now time.Time) fate {
 	scope, scoped := scopeOf(rec)
-	up := false
+	up, upErr := false, error(nil)
 	if scoped {
-		up, _ = r.d.Cgroups.Populated(scope)
+		up, upErr = retried(r, func() (bool, error) { return r.d.Cgroups.Populated(scope) })
 	}
-	if rec.PID > 0 {
-		if st, err := r.d.Waiters.StartTime(rec.PID); err == nil && st == rec.PIDStartTime {
-			if up {
-				return fate{alive: true}
+	runs, err := r.vmmRuns(rec.PID, rec.PIDStartTime)
+	switch {
+	case err != nil:
+		// a VM whose process did not read is never ended for it
+		return fate{unread: fmt.Errorf("VMM %d of %s unread: %w", rec.PID, rec.ID, err)}
+	case runs && (up || upErr != nil):
+		// pid and start time match, so a scope that did not read keeps the VM
+		return fate{alive: true}
+	case runs:
+		// a VMM no scope holds is one no cgroup.kill ends, so admission waits for its end
+		pid, start := rec.PID, rec.PIDStartTime
+		r.hold("stray "+rec.ID, func() error {
+			switch runs, err := r.vmmRuns(pid, start); {
+			case err != nil:
+				return fmt.Errorf("VMM %d of %s unread: %w", pid, rec.ID, err)
+			case runs:
+				return fmt.Errorf("VMM %d of %s runs outside its scope", pid, rec.ID)
 			}
-			// a VMM no scope holds is one no cgroup.kill ends, so admission waits for its end
-			pid, start := rec.PID, rec.PIDStartTime
-			r.hold("stray "+rec.ID, func() error {
-				if st, err := r.d.Waiters.StartTime(pid); err == nil && st == start {
-					return fmt.Errorf("VMM %d of %s runs outside its scope", pid, rec.ID)
-				}
-				return nil
-			})
-			return fate{reason: records.EndVMMCrash, at: now}
-		}
+			return nil
+		})
+		return fate{reason: records.EndVMMCrash, at: now}
 	}
 	var ev cgroup.MemEvents
 	evOK := false
@@ -357,11 +441,21 @@ func (r *recov) fateOf(rec records.Record, now time.Time) fate {
 		}
 		return records.EndVMMCrash
 	}
-	st, ok, err := r.d.Waiters.Status(r.d.Records.ExitPath(rec.ID))
-	if err == nil && ok {
+	// a waiter that may hold its scope writes the status just after its VMM ended
+	holding := up || upErr != nil
+	st, ok, err := r.status(rec.ID, holding)
+	switch {
+	case err != nil:
+		// a status that does not read is no status, as the core's own watch reads it
+		r.note("status "+rec.ID, err)
+		return fate{reason: why(nil), at: now}
+	case ok:
 		return fate{reason: why(&st), at: st.At}
-	}
-	if up {
+	case upErr != nil:
+		// the waiter may hold its scope, so its end is no daemon's loss
+		r.note("scope "+rec.ID, upErr)
+		return fate{reason: why(nil), at: now}
+	case up:
 		// the waiter holds its scope and wrote no status, its VMM gone (R31)
 		return fate{reason: why(nil), at: now}
 	}
@@ -378,12 +472,29 @@ func (r *recov) end(rec records.Record, reason string, at time.Time) {
 	}
 }
 
-// finish hands a record to the core's destroy path, a refusal a line since nothing retries it
+// finish hands a record to the core's destroy path, a slot it did not take a line
 func (r *recov) finish(rec records.Record, reason string, at time.Time) {
-	// a failure after the core took the VM is the core's to retry, with its own line
+	// a failure after the core took the slot is the core's to retry, with its own line
 	if err := r.d.Core.EndRecord(rec, reason, at); errors.Is(err, core.ErrNotTaken) {
-		r.note(rec.ID+" end", err)
+		r.note("end "+rec.ID, err)
 	}
+}
+
+// overdue ends a VM at or past its expiry by its lifetime, unless it ended on its own before
+func (r *recov) overdue(rec records.Record, f fate, now time.Time) bool {
+	if now.Before(rec.ExpiresAt) {
+		return false
+	}
+	at := f.at
+	switch {
+	case f.alive || f.unread != nil:
+		// no lifetime timer ran while the core was down, its end is now
+		at = now
+	case f.at.Before(rec.ExpiresAt):
+		return false
+	}
+	r.end(rec, records.EndLifetime, at)
+	return true
 }
 
 // records ends or adopts every record in the order of spec 3.11
@@ -403,21 +514,19 @@ func (r *recov) records(ctx context.Context, all []records.Record) {
 			}
 		case rec.State == records.StateCreating:
 			creating = append(creating, rec)
-		case rec.HostBootID != r.d.BootID:
+		case rec.HostBootID != r.boot:
 			// 2, a VM of an earlier boot died with the host
 			r.end(rec, records.EndHostReboot, r.beatFor(rec))
 		default:
 			f := r.fateOf(rec, now)
 			// 3, no lifetime timer ran while the core was down, so overdue VMs end first
-			if !now.Before(rec.ExpiresAt) && (f.alive || !f.at.Before(rec.ExpiresAt)) {
-				at := f.at
-				if f.alive {
-					at = now
-				}
-				r.end(rec, records.EndLifetime, at)
-				continue
+			switch {
+			case r.overdue(rec, f, now):
+			case f.unread != nil:
+				r.later(rec)
+			default:
+				live = append(live, found{rec, f})
 			}
-			live = append(live, found{rec, f})
 		}
 	}
 	// 4, the VMs that run, pinged together, then adopted
@@ -475,7 +584,7 @@ func (r *recov) ping(ctx context.Context, recs []records.Record) map[string]bool
 	return answered
 }
 
-// adopt hands a running VM to the core, running when its agent answered or it is paused
+// adopt writes a running VM's state, running when its agent answered or it is paused, then takes it
 func (r *recov) adopt(rec records.Record, answered bool, now time.Time) {
 	next := rec
 	switch {
@@ -490,24 +599,76 @@ func (r *recov) adopt(rec records.Record, answered bool, now time.Time) {
 	}
 	if next.State != rec.State || !next.LastPing.Equal(rec.LastPing) {
 		if err := r.d.Records.Put(next); err != nil {
-			r.note(rec.ID+" state", err)
+			r.note("state "+rec.ID, err)
 			next = rec
 		}
 	}
-	if err := r.d.Core.Adopt(next); err != nil {
-		r.note(rec.ID+" adopt", err)
-		// a VM the core cannot take back ends now, by why its VMM ended if it did
-		if f := r.fateOf(next, now); f.alive {
-			r.end(next, records.EndVMMCrash, now)
-		} else {
-			r.end(next, f.reason, f.at)
+	if err := r.take(next, now); err != nil {
+		r.later(next)
+	}
+}
+
+// take hands a running VM to the core, trying again, and ends one the core cannot take back
+func (r *recov) take(rec records.Record, now time.Time) error {
+	var err error
+	for i := range adoptTries {
+		if err = r.d.Core.Adopt(rec); err == nil {
+			r.rep.Adopted++
+			if rec.State == records.StateDegraded {
+				r.rep.Degraded++
+			}
+			r.note("adopt "+rec.ID, nil)
+			return nil
 		}
-		return
+		if i < adoptTries-1 {
+			r.d.Sleep(readGap)
+		}
 	}
-	r.rep.Adopted++
-	if next.State == records.StateDegraded {
-		r.rep.Degraded++
+	r.note("adopt "+rec.ID, err)
+	// a VM the core cannot take back ends now, by why its VMM ended if it did
+	switch f := r.fateOf(rec, now); {
+	case f.unread != nil:
+		return f.unread
+	case f.alive:
+		r.end(rec, records.EndVMMCrash, now)
+	default:
+		r.end(rec, f.reason, f.at)
 	}
+	return nil
+}
+
+// later holds admission for a VM whose process did not read, each sweep reading it again
+func (r *recov) later(rec records.Record) {
+	id, first := rec.ID, true
+	r.hold("vm "+id, func() error {
+		// a sweep's check reports to no one, so the report Run answered stays as it was
+		l := r
+		if first {
+			first = false
+		} else {
+			l = &recov{d: r.d, rep: Report{Ended: map[string]string{}}, boot: r.boot,
+				waits: int(r.d.StatusWait / statusGap), beat: r.beat, beatErr: r.beatErr}
+		}
+		got, ok, err := l.d.Records.Get(id)
+		switch {
+		case err != nil:
+			return fmt.Errorf("VM %s unread: %w", id, err)
+		case !ok || got.State != records.StateRunning && got.State != records.StateDegraded:
+			return nil
+		}
+		now := l.d.Now()
+		f := l.fateOf(got, now)
+		switch {
+		case l.overdue(got, f, now):
+		case f.unread != nil:
+			return f.unread
+		case f.alive:
+			return l.take(got, now)
+		default:
+			l.end(got, f.reason, f.at)
+		}
+		return nil
+	})
 }
 
 // held is what the records that still hold parts name, every part of the host besides orphaned
@@ -590,16 +751,12 @@ func (r *recov) orphans() {
 		if h.slots[n] {
 			continue
 		}
-		r.removed("netns "+ns, r.d.Slots.Teardown(netslot.New(n, r.d.Cfg.Admission.MaxVMs)))
-	}
-	tpls := r.d.Templates.Volumes()
-	for _, v := range r.d.Pool.Volumes() {
-		// a pending delete goes again too (R31)
-		if h.thins[v.ID] || slices.Contains(tpls, v.ID) {
-			continue
+		// the core keeps the number from every slot until a sweep removed the netns
+		if r.d.Core.ReclaimNetns(n) == nil {
+			r.rep.Orphans++
 		}
-		r.removed(fmt.Sprintf("volume %d", v.ID), r.deleteVolume(v.ID))
 	}
+	r.orphanVolumes(h)
 	groups, err := r.d.Parts.Helpers()
 	for _, g := range found("helpers", groups, err) {
 		r.removed("helper "+filepath.Base(g), r.d.Cgroups.RemoveGroup(g))
@@ -623,16 +780,24 @@ func (r *recov) removed(what string, err error) {
 	r.rep.Orphans++
 }
 
-// deleteVolume deletes a volume, retrying while a VMM just killed still holds its device (R28)
-func (r *recov) deleteVolume(id uint32) error {
-	var err error
-	for range deleteTries {
-		if err = r.d.Pool.Delete(id); !errors.Is(err, disk.ErrBusy) {
-			return err
-		}
-		time.Sleep(deleteGap)
+// orphanVolumes deletes each volume no live record or template names, a pending delete too (R31)
+func (r *recov) orphanVolumes(h held) {
+	tpls, err := r.d.Templates.Volumes()
+	if err != nil {
+		// a template's disk no list names is never taken for an orphan
+		r.note("orphan volumes", err)
+		return
 	}
-	return err
+	r.note("orphan volumes", nil)
+	for _, v := range r.d.Pool.Volumes() {
+		if h.thins[v.ID] || slices.Contains(tpls, v.ID) {
+			continue
+		}
+		// the core retries a delete a killed VMM's device still holds, with its own line
+		if r.d.Core.DeleteVolume(v.ID) == nil {
+			r.rep.Orphans++
+		}
+	}
 }
 
 // removeFiles removes the regular files of dir whose names start with prefix
@@ -682,19 +847,24 @@ func (r *recov) removeCopies() {
 				continue
 			}
 			dir := filepath.Join(root, v.Name(), s.Name())
-			n := 0
-			if es, err := os.ReadDir(dir); err == nil {
-				for _, e := range es {
-					if e.Type().IsRegular() && strings.HasPrefix(e.Name(), memory.CopyPrefix) {
-						n++
-					}
-				}
-			}
-			if err := memory.Sweep(dir); err != nil {
-				r.note("orphan copies "+v.Name()+"/"+s.Name(), err)
-				continue
-			}
-			r.rep.Orphans += n
+			before := copies(dir)
+			r.note("orphan copies "+v.Name()+"/"+s.Name(), memory.Sweep(dir))
+			r.rep.Orphans += max(before-copies(dir), 0)
 		}
 	}
+}
+
+// copies counts way C's copies in a template folder
+func copies(dir string) int {
+	es, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range es {
+		if e.Type().IsRegular() && strings.HasPrefix(e.Name(), memory.CopyPrefix) {
+			n++
+		}
+	}
+	return n
 }
