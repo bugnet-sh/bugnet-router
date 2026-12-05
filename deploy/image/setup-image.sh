@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The one setup script of the Bugnet base image, run as root on every provider
 #   setup-image.sh build  --target oci|boxd|boat --channel dev|prod --inputs <sha256>
-#   setup-image.sh finish --target e2b|boxd
+#   setup-image.sh finish --target e2b|boxd|self
+#   setup-image.sh self-etc --root DIR
 #   setup-image.sh probe
 set -euo pipefail
 
@@ -231,6 +232,42 @@ step12_check() {
     rm -f "$MARKER"
 }
 
+# self_etc writes the self guest's resolver, name and hosts under root, never through a link
+self_etc() { # self_etc ROOT
+    local root="$1" f r
+    [ -d "$root/etc" ] || die "$root/etc is not a folder"
+    [ -n "${SELF_RESOLVERS:-}" ] || die "pins.conf has no SELF_RESOLVERS"
+    # a link goes, a regular file is written in place, as a container mounts all three
+    for f in resolv.conf hostname hosts; do
+        f="$root/etc/$f"
+        if [ -L "$f" ]; then
+            rm -f "$f"
+        elif [ -e "$f" ] && [ ! -f "$f" ]; then
+            die "$f is not a regular file"
+        fi
+    done
+    for r in $SELF_RESOLVERS; do
+        [[ "$r" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "SELF_RESOLVERS holds $r"
+        echo "nameserver $r"
+    done >"$root/etc/resolv.conf"
+    echo bugnet >"$root/etc/hostname"
+    printf '127.0.0.1 localhost\n127.0.1.1 bugnet\n' \
+        >"$root/etc/hosts"
+    chmod 0644 "$root/etc/resolv.conf" "$root/etc/hostname" "$root/etc/hosts"
+}
+
+# step_self readies the tree for a self guest, whose PID 1 is bugnet-run init (spec 4.2)
+step_self() {
+    self_etc /
+    ln -sfn "$LIB/bugnet-run" /sbin/bugnet-init
+    rm -f /etc/ssh/ssh_host_* /var/lib/systemd/random-seed
+    : >/etc/machine-id
+    chmod 0444 /etc/machine-id
+    # /tmp stays on the root disk, open to all and empty (R14)
+    mkdir -p /tmp
+    chmod 1777 /tmp
+}
+
 step13_manifest() {
     local target="$1" runner sbx cas used disk home tools
     # The tools run in a throwaway home, since hf writes its update markers there
@@ -304,14 +341,28 @@ cmd_build() {
 
 cmd_finish() {
     parse_args "$@"
-    case "$TARGET" in e2b | boxd) ;; *) die "--target must be e2b or boxd" ;; esac
+    case "$TARGET" in e2b | boxd | self) ;; *) die "--target must be e2b, boxd or self" ;; esac
     [ "$(id -u)" = 0 ] || die "must run as root"
     [ -f "$STATE" ] || die "no image was built here"
     # shellcheck disable=SC1090
     . "$STATE"
     step9_sshd "$TARGET"
     step11_clean
+    if [ "$TARGET" = self ]; then step_self; fi
     step13_manifest "$TARGET"
+}
+
+# cmd_self_etc writes the three files of self_etc into an exported tree, as self-base.sh does
+cmd_self_etc() {
+    local root=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --root) root="${2:-}"; shift 2 ;;
+            *) die "unknown argument $1" ;;
+        esac
+    done
+    [[ "$root" == /* ]] || die "--root must be an absolute folder"
+    self_etc "$root"
 }
 
 main() {
@@ -320,8 +371,9 @@ main() {
     case "$sub" in
         build) cmd_build "$@" ;;
         finish) cmd_finish "$@" ;;
+        self-etc) cmd_self_etc "$@" ;;
         probe) cmd_probe ;;
-        *) die "usage: setup-image.sh build|finish|probe" ;;
+        *) die "usage: setup-image.sh build|finish|self-etc|probe" ;;
     esac
 }
 

@@ -139,3 +139,18 @@ func TestReadRefusesAMalformedManifest(t *testing.T) {
 	eq(t, ok, true)
 	eq(t, m.Channel, "prod")
 }
+
+func TestImageTargetSelf(t *testing.T) {
+	good := string(golden(t, "manifest.json"))
+	self := strings.Replace(good, `"target": "boxd"`, `"target": "self"`, 1)
+	if self == good {
+		t.Fatal("the golden manifest names no target boxd to replace")
+	}
+	m, err := image.Parse([]byte(self))
+	eq(t, err, nil)
+	eq(t, m.Target, "self")
+	if _, err := image.Parse([]byte(strings.Replace(good, `"target": "boxd"`,
+		`"target": "selfish"`, 1))); err == nil {
+		t.Error("an unknown target parsed")
+	}
+}

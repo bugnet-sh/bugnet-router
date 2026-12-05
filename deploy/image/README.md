@@ -8,7 +8,8 @@ script. The Dockerfile runs it for E2B and Koyeb, and a builder sandbox runs it 
 | `VERSION` | The image version, such as `2026.11.1` |
 | `pins.conf` | Every pin, `KEY=VALUE` lines, no secret |
 | `Dockerfile` | The pinned base image, the payload and `setup-image.sh build --target oci` |
-| `setup-image.sh` | `build`, `finish` and `probe`, run as root |
+| `setup-image.sh` | `build`, `finish`, `self-etc` and `probe`, run as root |
+| `self-base.sh` | The self provider's base disk from a pushed image, its push and its record |
 | `build.sh` | The payload, its scan, the OCI build, the image scan, the push and the record |
 | `inputs.sha256` | The hash of every input and the version it was taken at |
 | `builds/` | One JSON record per channel and version, committed |
@@ -28,14 +29,14 @@ tests give each build a tag of its own.
 
 ## sbx-server
 
-From 2026.11.4 every target (OCI, E2B, boxd and Boat) holds `sbx-server`, which the HF adapter
+From 2026.12.1 every target (OCI, E2B, boxd, Boat and self) holds `sbx-server`, which the HF adapter
 runs as each Job's PID 1. `setup-image.sh` downloads the build the pins `SBX_SERVER_VERSION`,
 `SBX_SERVER_SHA256_AMD64` and `SBX_SERVER_URL_AMD64` name, HF's public bucket and the same build
 `hf.sbx_server = "fetch"` downloads at boot, checks it with `fetch_checked` and installs it at
 `/usr/local/lib/bugnet/sbx-server`, owned by root, mode 0755. The manifest records its SHA-256 as
 `sbx_server_sha256.amd64`. With `hf.sbx_server = "baked"` a Job's command checks that file
 against `hf.sbx_server_sha256` with `sha256sum -c` and execs it, with no download. The router
-refuses `baked` while `images.hf.version` is older than 2026.11.4, so the switch comes with the
+refuses `baked` while `images.hf.version` is older than 2026.12.1, so the switch comes with the
 first such build's digest in `images.hf.ref`.
 
 ## Inputs and versions
@@ -94,9 +95,42 @@ Rolling back puts the previous version's blocks back from its record and restart
 placement runs on it, or a placement became ready on it in the last hour. Keep the current and
 the previous version per channel, which is at most 4 Boat saved snapshots. Registry tags stay.
 
+### The self base disk
+
+The self provider boots each image version from an ext4 base disk on Bugnet's own server (spec
+4.2). CI's `self-base` job makes it on a disposable runner right after the `build` job pushed the
+image, so nothing from the image runs on the server outside a jailed VM:
+
+1. `self-base.sh --channel C --image <digest>` runs `setup-image.sh finish --target self` in a
+   container of the image with `--network none`. It writes `/etc/resolv.conf` with the two
+   resolvers of `SELF_RESOLVERS`, `/etc/hostname` reading `bugnet` and the `/etc/hosts` line
+   `127.0.1.1 bugnet`, links `/sbin/bugnet-init` to `bugnet-run`, deletes the SSH host keys and
+   `random-seed`, empties `/etc/machine-id`, leaves `/tmp` empty and 1777, and rewrites the
+   manifest with target `self`.
+2. It scans the result as `build.sh` scans every image, exports the tree and extracts it as root.
+   A container mounts its own resolver, name and hosts, so `setup-image.sh self-etc` writes the
+   three files into the tree again, and the tree is checked for every item of step 1.
+3. `mke2fs -t ext4 -d <tree>` makes the base, gzip compresses it, and `oras` (pinned by
+   `ORAS_VERSION` and `ORAS_SHA256_AMD64`) pushes the gzip to `SELF_REPOSITORY` as
+   `<version>-<channel>`, one blob of type `SELF_MEDIA_TYPE`.
+4. The record gains `self.digest` (the blob's), `self.base_sha256`, `self.blob_sha256` and
+   `self.kernel_sha256`, the guest kernel of `deploy/host/pins.conf` the templates must boot.
+
+On the server, `scripts/image.sh build self --channel C` runs over admin SSH: `bugnet-hostctl
+image pull` fetches the blob by its digest as `bnimage`, checks both SHA-256 and stores the base
+read-only, then `bugnet-hostctl template build` boots each size from it with no network and
+snapshots it. The record's `self.templates` gains each size's memory and non-zero bytes.
+`scripts/image.sh check self` clones each template twice and fails when two clones read the same
+random bytes, machine id, boot id or host key, or when a clone's `/tmp`, hostname or hosts line is
+wrong. `scripts/image.sh retire self --version V` removes a version's templates once no create
+uses them, and its base once no VM of the version is left. `BUGNET_SELF_SSH` holds the ssh
+arguments, `-i ~/.ssh/bugnet_sandbox -o BatchMode=yes bugnet@62.210.129.131` by default.
+
 ### The build record
 
 `builds/<channel>-<version>.json` holds `version`, `channel`, `inputs_sha256`, `runner_sha256`,
 `oci.ref`, and a section per provider: `e2b.templates` (name, size and id), `boxd.refs` (size to
-snapshot), `koyeb.ref` and `boat.ref`, each with the `os` and `tools` that `image check` measured.
+snapshot), `koyeb.ref` and `boat.ref`, each with the `os` and `tools` that `image check` measured,
+and `self` with `digest`, `base_sha256`, `blob_sha256`, `kernel_sha256` and `templates` (each
+size's `mem_bytes` and `non_zero_bytes`).
 It names no secret.
