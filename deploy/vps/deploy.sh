@@ -12,13 +12,10 @@
 #   sudo ./deploy.sh x402-index --router <index.json>
 #                                                 allowed_shared_hosts from it, then roll router-api
 #
-# Every step is idempotent. It never prints a secret. RUNBOOK.md is the order of operations. A
-# deploy, a rollback included, stops before any change when its config/router.toml drops a
-# provider that still has live placements (spec 8.2), against the installed list and the
-# providers line of /etc/bugnet/deployed, which a deploy widens by its list before it installs its
-# configs and narrows to its list once check.sh passes and the old router-api's starts have had
-# time to land, keeping a dropped provider a router may still reach. x402-index --router runs the
-# same guard before it rolls. A test sources this file for its functions.
+# Every step is idempotent and never prints a secret, and RUNBOOK.md is the order of operations
+# A deploy or x402-index --router refuses to drop a provider with live placements (spec 8.2)
+# The providers line of /etc/bugnet/deployed keeps each provider a router may still reach
+# A test sources this file for its functions
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -67,8 +64,10 @@ declare -A provider_seed=([lium]=LIUM_SSH_SEED)
 # The files under /etc/bugnet each listed provider needs, made by deploy.sh mtls-host for self
 declare -A provider_files=([self]="self-ca.pem self-client.pem keys/self-client-key.pem")
 database_url='postgres://bugnet_router@/bugnet?host=/var/run/postgresql&pool_max_conns=48'
-# Seconds from the roll to the count after check.sh, the saga's 30 s placingBudget plus 10 s
+# Seconds from the roll to the count after check.sh, statsWriteTimeout plus placingBudget
 drain_wait=40
+# The clock the wait reads, seconds since boot, which no time step moves
+uptime_file=/proc/uptime
 
 die() {
 	printf 'deploy.sh: %s\n' "$*" >&2
@@ -183,11 +182,21 @@ SQL
 	printf '%s\n' "$n"
 }
 
-# wait_drain sleeps until drain_wait seconds have passed since $1, a time date +%s.%N printed
+# uptime_now prints the seconds since boot uptime_file holds
+uptime_now() {
+	local up _
+	{ read -r up _ <"$uptime_file"; } 2>/dev/null || return 1
+	[[ $up =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
+	printf '%s\n' "$up"
+}
+
+# wait_drain sleeps out drain_wait from $1, an uptime_now reading, all of it when either read failed
 wait_drain() {
-	local left
-	left=$(awk -v since="$1" -v now="$(date +%s.%N)" -v wait="$drain_wait" \
-		'BEGIN { l = since + wait - now; if (l > 0) printf "%.3f\n", l }')
+	local now left=$drain_wait
+	if [[ -n $1 ]] && now=$(uptime_now); then
+		left=$(awk -v since="$1" -v now="$now" -v wait="$drain_wait" \
+			'BEGIN { l = since + wait - now; if (l > 0) printf "%.3f\n", l }')
+	fi
 	[[ -z $left ]] || sleep "$left"
 }
 
@@ -263,29 +272,29 @@ remember_providers() {
 	write_deployed "$cur" "$prev" "$1"
 }
 
-# guard_providers refuses a bundle whose providers, the list $1, drop one that still has live
-# placements, since without it the router can neither reach nor end them (spec 8.2). The live list
-# is the installed router.toml's and the providers line's together, since a deploy that fails
-# leaves a router-api placing on a provider the installed file may no longer list, and the line
-# keeps every list a router of a failed deploy may serve. It compares the lists first and counts
-# only for a dropped provider, so a rollback that drops none needs no database. $2 names the file
-# whose list $1 is, config/router.toml when it is left out
+# guard_providers refuses the list $1 of file $2 when it drops a provider with live placements
 guard_providers() {
-	local old p n dropped=() file=${2:-config/router.toml}
+	local old p n what installed="" dropped=() file=${2:-config/router.toml}
+	# A failed deploy leaves a router on a provider only the providers line may still name
 	old=$(known_providers) || exit 1
 	[[ -n $old ]] || return 0
 	while read -r p; do
 		[[ " $1 " == *" $p "* ]] || dropped+=("$p")
 	done <<<"$old"
+	# Only a dropped provider is counted, so a rollback that drops none needs no database
 	((${#dropped[@]} > 0)) || return 0
+	[[ ! -f $etc/router.toml ]] || installed=$(providers_of "$etc/router.toml" | paste -sd' ' -)
 	for p in "${dropped[@]}"; do
+		what="$file drops provider $p, which"
+		# A provider the installed file lacks is there from the providers line alone
+		[[ " $installed " == *" $p "* ]] ||
+			what="provider $p, on the providers= line of $deployed but not in $file,"
 		n=$(live_placements "$p") ||
-			die "$file drops provider $p and its live placements cannot be counted, so" \
-				"nothing was changed"
+			die "$what has live placements that cannot be counted, so nothing was changed"
 		((n == 0)) ||
-			die "$file drops provider $p, which still has live placements: $n." \
-				"Nothing was changed. Drain $p first or fix forward (RUNBOOK 10.1)"
-		say "$file drops provider $p, which has no live placement"
+			die "$what still has live placements: $n. Nothing was changed. Drain $p first or" \
+				"fix forward (RUNBOOK 10.1)"
+		say "$what has no live placement"
 	done
 }
 
@@ -833,7 +842,7 @@ cmd_deploy() {
 	fi
 	# roll leaves each old router-api draining, and the count after check.sh waits from here
 	local rolled
-	rolled=$(date +%s.%N)
+	rolled=$(uptime_now) || rolled=""
 	flip_current router edge ssh egress
 	restart_worker
 	write_deployed "$version" "$previous" "$wide"
@@ -849,8 +858,13 @@ cmd_deploy() {
 		[[ " $listed " == *" $p "* ]] || dropped+=("$p")
 	done
 	if ((${#dropped[@]} > 0)); then
-		# An old router-api takes no new start, but one it took tries on until its placingBudget
+		# The old router-api takes starts until its stats feed shuts, statsWriteTimeout at most
+		# It abandons its placings shutdownTimeout after its HTTP drain, leaving their rows placing
+		# The placing rule keeps both, since each start it took has a row by the count
+		say "waiting until $drain_wait s after the roll, since a start the old router-api took" \
+			"may still land on ${dropped[*]}, which $version drops, then counting their placements"
 		wait_drain "$rolled"
+		# Placing is counted first, so a start leaving it before a live count shows in that count
 		placing=$(placing_placements) || placing=unknown
 	fi
 	# A dropped provider stays on the line while it has a live placement or a start may land on it
@@ -864,7 +878,10 @@ cmd_deploy() {
 		elif [[ $placing == unknown ]]; then
 			say "warning: the placements still placing cannot be counted and one may yet land on" \
 				"provider $p, which $version dropped, so the providers line keeps $p"
-		elif ((placing > 0)); then
+		elif ((placing == 1)); then
+			say "warning: 1 placement is still placing and may yet land on provider $p, which" \
+				"$version dropped, so the providers line keeps $p"
+		elif ((placing > 1)); then
 			say "warning: $placing placements are still placing and one may yet land on provider" \
 				"$p, which $version dropped, so the providers line keeps $p"
 		else
@@ -999,7 +1016,10 @@ cmd_x402_index() {
 		shift
 	fi
 	[[ $# -eq 1 && -f $1 ]] || die "$usage"
-	index=$1
+	index=$(cd "$(dirname -- "$1")" && pwd) || die "cannot open the folder of $1"
+	index+=/$(basename -- "$1")
+	# psql and runuser start in the working directory, which a service user may not enter
+	cd /
 	bugnet_dev=$opt/router/current/bugnet-dev
 	[[ -x $bugnet_dev ]] || die "no router is deployed yet, run a deploy first"
 	# allowed-hosts parses the index, so a broken file stops here

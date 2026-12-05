@@ -158,6 +158,9 @@ func serve(ctx context.Context, log *slog.Logger, cfg config.Config, read vkinfo
 	if err != nil {
 		return err
 	}
+	// A sweep reaches a provider a deploy dropped while the settings can still build its adapter
+	unlisted := providers.NewUnlisted(cfg, vk, tel)
+	defer func() { _ = unlisted.Close() }()
 	if err := api.CheckHooks(cfg.Hooks, cfg.HookSecrets, reg); err != nil {
 		return err
 	}
@@ -262,6 +265,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg config.Config, read vkinfo
 		}),
 		ReadyTimeouts:    cfg.ReadyTimeouts,
 		GPUPlacingBudget: cfg.GPUPlacingBudget,
+		Unlisted:         unlisted.Get,
 	}, cfg)
 	if err != nil {
 		return err

@@ -67,71 +67,11 @@ func Build(cfg config.Config, vk valkey.Client, tel *telemetry.Telemetry, opts .
 		}
 	}()
 	for _, name := range cfg.Providers {
-		switch name {
-		case "local":
-			p, err := local.Open(cfg.LocalEnabled, local.Options{
-				Name:             "local",
-				Root:             cfg.LocalRoot,
-				Sizes:            []provider.Size{localSize},
-				HourlyCostMicros: cfg.LocalHourlyMicros,
-				Increment:        time.Second,
-				RunnerPath:       cfg.LocalRunnerPath,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "boxd":
-			key := cfg.ProviderKeys["boxd"]
-			if key == "" {
-				return nil, fmt.Errorf("providers: boxd needs BOXD_API_KEY")
-			}
-			p, err := boxd.New(boxdOptions(cfg, key))
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "e2b":
-			p, err := buildE2B(cfg, cfg.ProviderKeys["e2b"])
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "koyeb":
-			p, err := buildKoyeb(cfg, cfg.ProviderKeys["koyeb"])
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "boat":
-			p, err := buildBoat(
-				cfg.Boat, cfg.ProviderKeys["boat"], vk, cfg.ValkeyPrefix, cfg.Hooks.BoatWindow,
-				cfg.Images.Boat.Ref)
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "lium":
-			p, err := buildLium(cfg)
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "hf":
-			p, err := buildHF(cfg, vk, o.packages)
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "self":
-			p, err := buildSelf(cfg, os.LookupEnv)
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		default:
-			return nil, fmt.Errorf("providers: %s has no adapter", name)
+		p, err := build(cfg, name, vk, o)
+		if err != nil {
+			return nil, fmt.Errorf("providers: %w", err)
 		}
+		ps = append(ps, p)
 	}
 	if tel.Enabled() {
 		tr := tel.Tracer("bugnet-router/provider")
@@ -144,6 +84,52 @@ func Build(cfg config.Config, vk valkey.Client, tel *telemetry.Telemetry, opts .
 		return nil, fmt.Errorf("providers: %w", err)
 	}
 	return reg, nil
+}
+
+// build makes the adapter of the provider name from the settings
+func build(cfg config.Config, name string, vk valkey.Client, o options) (
+	provider.Provider, error) {
+	switch name {
+	case "local":
+		return adapter(local.Open(cfg.LocalEnabled, local.Options{
+			Name:             "local",
+			Root:             cfg.LocalRoot,
+			Sizes:            []provider.Size{localSize},
+			HourlyCostMicros: cfg.LocalHourlyMicros,
+			Increment:        time.Second,
+			RunnerPath:       cfg.LocalRunnerPath,
+		}))
+	case "boxd":
+		key := cfg.ProviderKeys["boxd"]
+		if key == "" {
+			return nil, errors.New("boxd needs BOXD_API_KEY")
+		}
+		return adapter(boxd.New(boxdOptions(cfg, key)))
+	case "e2b":
+		return adapter(buildE2B(cfg, cfg.ProviderKeys["e2b"]))
+	case "koyeb":
+		return adapter(buildKoyeb(cfg, cfg.ProviderKeys["koyeb"]))
+	case "boat":
+		return adapter(buildBoat(
+			cfg.Boat, cfg.ProviderKeys["boat"], vk, cfg.ValkeyPrefix, cfg.Hooks.BoatWindow,
+			cfg.Images.Boat.Ref))
+	case "lium":
+		return adapter(buildLium(cfg))
+	case "hf":
+		return adapter(buildHF(cfg, vk, o.packages))
+	case "self":
+		return adapter(buildSelf(cfg, os.LookupEnv))
+	default:
+		return nil, fmt.Errorf("%s has no adapter", name)
+	}
+}
+
+// adapter is p as a provider, nil with err so no refusal carries a typed nil
+func adapter[P provider.Provider](p P, err error) (provider.Provider, error) {
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 // closeAll closes every provider in ps that has a Close
