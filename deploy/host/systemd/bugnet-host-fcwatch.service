@@ -14,6 +14,7 @@ ReadWritePaths=/var/lib/bugnet-host
 InaccessiblePaths=-/var/lib/bugnet-host/keys
 ReadOnlyPaths=-/var/lib/bugnet-host/templates -/var/lib/bugnet-host/vms
 ReadOnlyPaths=-/var/lib/bugnet-host/relay -/var/lib/bugnet-host/logs
+ReadOnlyPaths=-/var/lib/bugnet-host/images
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes

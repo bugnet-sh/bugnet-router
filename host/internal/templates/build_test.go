@@ -13,23 +13,24 @@ import (
 )
 
 func TestBuildRefusesWhatItCannotUse(t *testing.T) {
-	agent := func(context.Context, agentwire.Request) (envelope.End, error) {
+	agent := func(context.Context, agentwire.Request,
+		func(envelope.Envelope) error) (envelope.End, error) {
 		return envelope.End{}, nil
 	}
-	good := Build{ID: "2026.12.1/2x2", Size: hostcfg.Size{Name: "2x2", VCPU: 2, MemoryMiB: 2048},
+	good := Boot{ID: "2026.12.1/2x2", Size: hostcfg.Size{Name: "2x2", VCPU: 2, MemoryMiB: 2048},
 		Agent: agent, Jail: os.Stdin, UID: 200511, Kernel: "/opt/bugnet/host/current/vmlinux",
 		Dir:   "/var/lib/bugnet-host/templates/2026.12.1/2x2",
 		Stage: "/var/lib/bugnet-host/templates"}
 	if err := good.check(); err == nil || !strings.Contains(err.Error(), "VMM") {
 		t.Fatalf("a build with no VMM: %v", err)
 	}
-	for name, bad := range map[string]func(b *Build){
-		"root uid":      func(b *Build) { b.UID = 0 },
-		"no vCPU":       func(b *Build) { b.Size.VCPU = 0 },
-		"relative dir":  func(b *Build) { b.Dir = "templates/2x2" },
-		"dotted stage":  func(b *Build) { b.Stage = "/var/lib/../tmp" },
-		"no agent":      func(b *Build) { b.Agent = nil },
-		"kernel on rel": func(b *Build) { b.Kernel = "vmlinux" },
+	for name, bad := range map[string]func(b *Boot){
+		"root uid":      func(b *Boot) { b.UID = 0 },
+		"no vCPU":       func(b *Boot) { b.Size.VCPU = 0 },
+		"relative dir":  func(b *Boot) { b.Dir = "templates/2x2" },
+		"dotted stage":  func(b *Boot) { b.Stage = "/var/lib/../tmp" },
+		"no agent":      func(b *Boot) { b.Agent = nil },
+		"kernel on rel": func(b *Boot) { b.Kernel = "vmlinux" },
 	} {
 		b := good
 		bad(&b)
@@ -41,7 +42,8 @@ func TestBuildRefusesWhatItCannotUse(t *testing.T) {
 
 func TestRunWantsExitZero(t *testing.T) {
 	answer := envelope.End{HasExit: true, Exit: 1}
-	agent := func(_ context.Context, req agentwire.Request) (envelope.End, error) {
+	agent := func(_ context.Context, req agentwire.Request,
+		_ func(envelope.Envelope) error) (envelope.End, error) {
 		if req.Call != agentwire.CallExec || len(req.Argv) == 0 {
 			t.Errorf("request %+v", req)
 		}

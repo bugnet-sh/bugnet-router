@@ -274,14 +274,16 @@ func TestCtlServeEndsWithContext(t *testing.T) {
 
 func TestCommandsParse(t *testing.T) {
 	ok := map[string][]string{
-		"status":           nil,
-		"cordon":           {"--reason", "kernel update"},
-		"uncordon":         nil,
-		"drain-by":         {"2026-12-08T04:00:00Z"},
-		"destroy":          {"vm-0123456789abcdef0123"},
-		"pool init":        {"--meta", "/dev/disk/by-id/a-part1", "--data=/dev/disk/by-id/a-part2"},
-		"image pull":       {"sha256:" + strings.Repeat("ab", 32)},
+		"status":    nil,
+		"cordon":    {"--reason", "kernel update"},
+		"uncordon":  nil,
+		"drain-by":  {"2026-12-08T04:00:00Z"},
+		"destroy":   {"vm-0123456789abcdef0123"},
+		"pool init": {"--meta", "/dev/disk/by-id/a-part1", "--data=/dev/disk/by-id/a-part2"},
+		"image pull": {"sha256:" + strings.Repeat("ab", 32), "--version", "2026.12.1",
+			"--base-sha256", strings.Repeat("cd", 32), "--kernel-sha256", strings.Repeat("ef", 32)},
 		"template build":   {"--version", "2026.12.1"},
+		"template check":   {"--version", "2026.12.1", "--size", "2x2"},
 		"template retire":  {"2026.12.1"},
 		"template list":    nil,
 		"allow":            {"198.51.100.7", "--for", "2h"},

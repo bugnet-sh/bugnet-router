@@ -3,16 +3,16 @@
 package templates
 
 import (
-	"context"
 	"errors"
-
-	"github.com/bugnet-sh/bugnet-router/host/internal/memory"
+	"os"
 )
 
-// BootAndSnapshot fails off Linux, which alone has jails and hole punching
-func BootAndSnapshot(_ context.Context, b Build) (memory.Template, error) {
-	if err := b.check(); err != nil {
-		return memory.Template{}, err
-	}
-	return memory.Template{}, errors.New("templates: builds need Linux")
-}
+// errLinux is a build off Linux, which alone has jails and hole punching
+var errLinux = errors.New("templates: builds need Linux")
+
+type systemFiles struct{}
+
+func (systemFiles) Bind(*os.File, string, string, bool) error { return errLinux }
+func (systemFiles) Unbind(*os.File, string) error             { return errLinux }
+func (systemFiles) Dig(string) (int64, error)                 { return 0, errLinux }
+func (systemFiles) Chown(string, int) error                   { return errLinux }

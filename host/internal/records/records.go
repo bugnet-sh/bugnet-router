@@ -106,6 +106,14 @@ func ValidID(id string) bool {
 	return idRE.MatchString(id)
 }
 
+// imageVersionRE is an image version such as 2026.12.1, the one shape a path is built from (R40)
+var imageVersionRE = regexp.MustCompile(`^[0-9]{4}\.[0-9]{2}\.[0-9]{1,6}$`)
+
+// ValidImageVersion reports whether v is an image version, as the API, ctl and templates check it
+func ValidImageVersion(v string) bool {
+	return imageVersionRE.MatchString(v)
+}
+
 // Store is the vms folder of the state directory
 type Store struct {
 	vms, tmp string

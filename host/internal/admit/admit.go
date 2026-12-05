@@ -244,6 +244,7 @@ func UsedMiB(dirs []string) (int64, error) {
 }
 
 // TemplatesMiB is what the files under dir take on disk in MiB, holes out, links not followed
+// A dot name is a way C copy, its VM's own, or a build's stage, so none of them counts (R32)
 func TemplatesMiB(dir string) (int64, error) {
 	fi, err := os.Lstat(dir)
 	if err != nil {
@@ -260,6 +261,12 @@ func TemplatesMiB(dir string) (int64, error) {
 				return nil
 			}
 			return err
+		}
+		if path != dir && strings.HasPrefix(d.Name(), ".") {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if !d.Type().IsRegular() {
 			return nil

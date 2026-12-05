@@ -125,9 +125,32 @@ func TestHeartbeatAndReleaseUnits(t *testing.T) {
 			ro = append(ro, strings.Fields(v)...)
 		}
 	}
-	for _, d := range []string{"templates", "vms", "relay", "logs"} {
+	for _, d := range []string{"templates", "vms", "relay", "logs", "images"} {
 		if !has(ro, "-/var/lib/bugnet-host/"+d) {
 			t.Errorf("bugnet-host-fcwatch.service can write /var/lib/bugnet-host/%s", d)
 		}
+	}
+}
+
+// TestCoreUnitKeepsTheHostsView holds the core's unit to the host's own mounts, users and
+// namespaces, as the jailer, the waiters and the scopes need them (R32, Task 10, Task 12)
+func TestCoreUnitKeepsTheHostsView(t *testing.T) {
+	lines := unitLines(t, "systemd/bugnet-host.service")
+	wantLines(t, "bugnet-host.service", lines,
+		"ExecStart=/opt/bugnet/host/current/bugnet-host core -config /etc/bugnet-host/host.toml",
+		"EnvironmentFile=/etc/bugnet-host/host.env", "Delegate=yes", "KillMode=process",
+		"OOMScoreAdjust=-900")
+	for _, key := range []string{"PrivateMounts", "ProtectSystem", "PrivateTmp",
+		"NoNewPrivileges", "SystemCallFilter", "CapabilityBoundingSet", "RestrictNamespaces",
+		"MountFlags"} {
+		for _, l := range lines {
+			if strings.HasPrefix(l, key+"=") {
+				t.Errorf("bugnet-host.service sets %q, which takes the core's view of the host", l)
+			}
+		}
+	}
+	// the core is root, its helpers and pulls run in a group of their own outside its unit
+	if v := value(t, "bugnet-host.service", lines, "User"); v != "" {
+		t.Errorf("bugnet-host.service runs as %s", v)
 	}
 }

@@ -97,7 +97,13 @@ func (c *Core) slotName(n int) (string, error) {
 }
 
 // buildSlot makes slot n for size, on a failure answering what it made for the caller to tear down
-func (c *Core) buildSlot(ctx context.Context, n int, size hostcfg.Size) (_ *slot, err error) {
+func (c *Core) buildSlot(ctx context.Context, n int, size hostcfg.Size) (*slot, error) {
+	return c.buildSlotWith(ctx, n, size, 0)
+}
+
+// buildSlotWith is buildSlot with extraMiB more in the scope's memory.max, a builder's headroom
+func (c *Core) buildSlotWith(ctx context.Context, n int, size hostcfg.Size,
+	extraMiB int64) (_ *slot, err error) {
 	name, err := c.slotName(n)
 	if err != nil {
 		return nil, err
@@ -107,7 +113,7 @@ func (c *Core) buildSlot(ctx context.Context, n int, size hostcfg.Size) (_ *slot
 	ns := netslot.New(n, c.cfg.Admission.MaxVMs)
 	ns.UID = uid
 	scope := cgroup.VMScope(name, cgroup.LimitsFor(size,
-		c.cfg.Admission.OverheadFor(size.MemoryMiB), c.cfg.IO))
+		c.cfg.Admission.OverheadFor(size.MemoryMiB)+extraMiB, c.cfg.IO))
 	spec := jail.Spec{ID: name, UID: uid, GID: uid,
 		ChrootBase: filepath.Join(fc.JailDir, name), NetNS: ns.NS,
 		ParentCgroup: waiter.VMMCgroup(scope), ExecFile: filepath.Join(fc.Dir, "firecracker")}

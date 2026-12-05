@@ -39,13 +39,15 @@ func runArgs(args ...string) (int, string, string) {
 
 func TestEveryCommandReachesTheCore(t *testing.T) {
 	samples := map[string][]string{
-		"status":          nil,
-		"cordon":          {"--reason", "kernel"},
-		"uncordon":        nil,
-		"drain-by":        {"clear"},
-		"destroy":         {"vm-0123456789abcdef0123"},
-		"image pull":      {"sha256:" + strings.Repeat("0f", 32)},
+		"status":   nil,
+		"cordon":   {"--reason", "kernel"},
+		"uncordon": nil,
+		"drain-by": {"clear"},
+		"destroy":  {"vm-0123456789abcdef0123"},
+		"image pull": {"sha256:" + strings.Repeat("0f", 32), "--version", "2026.12.1",
+			"--base-sha256", strings.Repeat("1a", 32), "--kernel-sha256", strings.Repeat("2b", 32)},
 		"template build":  {"--version", "2026.12.1", "--size", "2x2"},
+		"template check":  {"--version", "2026.12.1"},
 		"template retire": {"2026.12.1"},
 		"template list":   nil,
 		"allow":           {"198.51.100.7", "--for", "2h"},
