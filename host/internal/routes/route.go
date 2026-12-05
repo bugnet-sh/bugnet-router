@@ -1,5 +1,5 @@
 // Package routes is what the core tells the gate relay about a VM's gate (spec 5.2)
-// The relay reads routes over a read-only socket and never learns a token, only its hash
+// The relay reads routes over a socket only it and root may open, and never learns a token
 package routes
 
 import "net/netip"
@@ -7,13 +7,15 @@ import "net/netip"
 // Route takes the relay to one VM's gate through its slot's DNAT, while its token hash matches
 type Route struct {
 	// ID is the VM the route reaches
-	ID string
+	ID string `json:"id"`
 	// Slot is the VM's slot number, whose netns end Addr is
-	Slot int
+	Slot int `json:"slot"`
 	// Addr is G(N), which the slot DNATs to the guest's gate port
-	Addr netip.Addr
+	Addr netip.Addr `json:"addr"`
 	// Port is the port the guest's gate listens on
-	Port int
+	Port int `json:"port"`
 	// TokenHash is the lowercase hex SHA-256 of the decoded 32-byte route token (S25)
-	TokenHash string
+	TokenHash string `json:"token_hash"`
+	// Paused says the VM's vCPUs were paused when the route was read, so the relay wakes it
+	Paused bool `json:"paused,omitempty"`
 }

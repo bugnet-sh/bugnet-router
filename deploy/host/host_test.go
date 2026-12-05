@@ -310,6 +310,9 @@ func TestRelayUnitSandbox(t *testing.T) {
 		if tc.user == "bnlogs" {
 			wantLines(t, tc.unit, lines, "ReadWritePaths=/var/lib/bugnet-host/logs")
 		}
+		if tc.user == "bnrelay" {
+			relayUnitSeesItsFolderAlone(t, lines)
+		}
 		for _, l := range lines {
 			if strings.HasPrefix(l, "CapabilityBoundingSet=") && l != "CapabilityBoundingSet=" {
 				t.Errorf("%s grants capabilities: %q", tc.unit, l)
@@ -327,6 +330,34 @@ func TestRelayUnitSandbox(t *testing.T) {
 		}
 		if strings.HasPrefix(l, "Listen") && l != "ListenStream=62.210.129.131:443" {
 			t.Errorf("the socket also listens on %q", l)
+		}
+	}
+}
+
+// relayUnitSeesItsFolderAlone checks R37, of /var/lib/bugnet-host the relay sees its folder alone
+func relayUnitSeesItsFolderAlone(t *testing.T, lines []string) {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^\[relay\]\ncert_dir = "([^"]+)"$`).
+		FindStringSubmatch(read(t, "host.toml"))
+	if m == nil {
+		t.Fatal("host.toml has no [relay] cert_dir")
+	}
+	dir := m[1]
+	wantLines(t, "bugnet-host-relay.service", lines,
+		"TemporaryFileSystem=/var/lib/bugnet-host:ro", "BindReadOnlyPaths="+dir,
+		"ExecStart=/opt/bugnet/host/current/bugnet-host relay -cert-dir "+dir)
+	if filepath.Dir(dir) != "/var/lib/bugnet-host" {
+		t.Errorf("the relay's folder %s is not in the folder the unit hides", dir)
+	}
+	for _, l := range lines {
+		for _, key := range []string{"ReadWritePaths=", "ReadOnlyPaths=", "BindPaths=",
+			"SupplementaryGroups=", "DynamicUser="} {
+			if strings.HasPrefix(l, key) {
+				t.Errorf("the relay unit sets %q", l)
+			}
+		}
+		if v, ok := strings.CutPrefix(l, "BindReadOnlyPaths="); ok && v != dir {
+			t.Errorf("the relay unit also binds %q", v)
 		}
 	}
 }
