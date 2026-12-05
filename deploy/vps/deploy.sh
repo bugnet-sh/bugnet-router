@@ -16,8 +16,9 @@
 # deploy, a rollback included, stops before any change when its config/router.toml drops a
 # provider that still has live placements (spec 8.2), against the installed list and the
 # providers line of /etc/bugnet/deployed, which a deploy widens by its list before it installs its
-# configs and narrows to its list once check.sh passes, keeping a dropped provider still live. A
-# test sources this file for its functions.
+# configs and narrows to its list once check.sh passes and the old router-api's starts have had
+# time to land, keeping a dropped provider a router may still reach. x402-index --router runs the
+# same guard before it rolls. A test sources this file for its functions.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -66,6 +67,8 @@ declare -A provider_seed=([lium]=LIUM_SSH_SEED)
 # The files under /etc/bugnet each listed provider needs, made by deploy.sh mtls-host for self
 declare -A provider_files=([self]="self-ca.pem self-client.pem keys/self-client-key.pem")
 database_url='postgres://bugnet_router@/bugnet?host=/var/run/postgresql&pool_max_conns=48'
+# Seconds from the roll to the count after check.sh, the saga's 30 s placingBudget plus 10 s
+drain_wait=40
 
 die() {
 	printf 'deploy.sh: %s\n' "$*" >&2
@@ -168,6 +171,26 @@ SQL
 	printf '%s\n' "$n"
 }
 
+# placing_placements prints how many placements are still placing, on any provider or none yet
+placing_placements() {
+	local n
+	n=$(runuser -u postgres -- psql -XAtq -w -h /var/run/postgresql -d bugnet \
+		-v ON_ERROR_STOP=1 <<'SQL'
+select count(*) from placements where state = 'placing'
+SQL
+	) || return 1
+	[[ $n =~ ^[0-9]+$ ]] || return 1
+	printf '%s\n' "$n"
+}
+
+# wait_drain sleeps until drain_wait seconds have passed since $1, a time date +%s.%N printed
+wait_drain() {
+	local left
+	left=$(awk -v since="$1" -v now="$(date +%s.%N)" -v wait="$drain_wait" \
+		'BEGIN { l = since + wait - now; if (l > 0) printf "%.3f\n", l }')
+	[[ -z $left ]] || sleep "$left"
+}
+
 # last_providers prints the providers line of $deployed, one a line, nothing when the file or the
 # line is missing, and fails on an entry no provider name could be
 last_providers() {
@@ -245,9 +268,10 @@ remember_providers() {
 # is the installed router.toml's and the providers line's together, since a deploy that fails
 # leaves a router-api placing on a provider the installed file may no longer list, and the line
 # keeps every list a router of a failed deploy may serve. It compares the lists first and counts
-# only for a dropped provider, so a rollback that drops none needs no database
+# only for a dropped provider, so a rollback that drops none needs no database. $2 names the file
+# whose list $1 is, config/router.toml when it is left out
 guard_providers() {
-	local old p n dropped=()
+	local old p n dropped=() file=${2:-config/router.toml}
 	old=$(known_providers) || exit 1
 	[[ -n $old ]] || return 0
 	while read -r p; do
@@ -256,12 +280,12 @@ guard_providers() {
 	((${#dropped[@]} > 0)) || return 0
 	for p in "${dropped[@]}"; do
 		n=$(live_placements "$p") ||
-			die "config/router.toml drops provider $p and its live placements cannot be" \
-				"counted, so nothing was changed"
+			die "$file drops provider $p and its live placements cannot be counted, so" \
+				"nothing was changed"
 		((n == 0)) ||
-			die "config/router.toml drops provider $p, which still has live placements: $n." \
+			die "$file drops provider $p, which still has live placements: $n." \
 				"Nothing was changed. Drain $p first or fix forward (RUNBOOK 10.1)"
-		say "config/router.toml drops provider $p, which has no live placement"
+		say "$file drops provider $p, which has no live placement"
 	done
 }
 
@@ -518,6 +542,14 @@ shared_hosts_line() {
 	"$1" x402 allowed-hosts --index "$etc/router-x402-index.json" --config "$2"
 }
 
+# with_shared_hosts prints the router.toml $2 with allowed_shared_hosts in [x402] as the line $1
+with_shared_hosts() {
+	awk -v line="$1" '
+		/^[[:space:]]*\[/ { sec = $0 }
+		sec ~ /^\[x402\]/ && /^allowed_shared_hosts[[:space:]]*=/ { print line; next }
+		{ print }' "$2"
+}
+
 install_configs() {
 	local f tmp line
 	for f in router edge secrets-route sessions ssh egress; do
@@ -525,10 +557,7 @@ install_configs() {
 		cp "$here/config/$f.toml" "$tmp"
 		if [[ $f == router && -f $etc/router-x402-index.json ]]; then
 			line=$(shared_hosts_line "$opt/router/$version/bugnet-dev" "$tmp")
-			awk -v line="$line" '
-				/^[[:space:]]*\[/ { sec = $0 }
-				sec ~ /^\[x402\]/ && /^allowed_shared_hosts[[:space:]]*=/ { print line; next }
-				{ print }' "$here/config/$f.toml" >"$tmp"
+			with_shared_hosts "$line" "$here/config/$f.toml" >"$tmp"
 		fi
 		if [[ -f $etc/$f.toml ]] && ! cmp -s "$tmp" "$etc/$f.toml"; then
 			install -d -m 0700 "$etc/previous"
@@ -802,6 +831,9 @@ cmd_deploy() {
 			mv -Tf "$opt/run/current.new" "$opt/run/current"; }
 		exit 1
 	fi
+	# roll leaves each old router-api draining, and the count after check.sh waits from here
+	local rolled
+	rolled=$(date +%s.%N)
 	flip_current router edge ssh egress
 	restart_worker
 	write_deployed "$version" "$previous" "$wide"
@@ -811,21 +843,34 @@ cmd_deploy() {
 		die "check.sh failed, so the deploy failed. $version serves; to go back, run" \
 			"deploy.sh ${previous:-<old version>} with that version's bundle"
 	fi
-	# The old router-api placed until roll stopped it, so a dropped provider it placed on stays on
-	# the line, and the next deploy that drops it refuses
-	local still=$listed p n all=()
+	local still=$listed p n placing="" all=() dropped=()
 	read -ra all <<<"$wide"
 	for p in "${all[@]}"; do
-		[[ " $listed " != *" $p "* ]] || continue
+		[[ " $listed " == *" $p "* ]] || dropped+=("$p")
+	done
+	if ((${#dropped[@]} > 0)); then
+		# An old router-api takes no new start, but one it took tries on until its placingBudget
+		wait_drain "$rolled"
+		placing=$(placing_placements) || placing=unknown
+	fi
+	# A dropped provider stays on the line while it has a live placement or a start may land on it
+	for p in "${dropped[@]}"; do
 		if ! n=$(live_placements "$p"); then
 			say "warning: the live placements of provider $p, which $version dropped, cannot be" \
 				"counted, so the providers line keeps $p"
-			still+=" $p"
 		elif ((n > 0)); then
 			say "warning: provider $p, which $version dropped, still has live placements: $n." \
 				"No router reaches them, so the providers line keeps $p. Fix forward (RUNBOOK 10.1)"
-			still+=" $p"
+		elif [[ $placing == unknown ]]; then
+			say "warning: the placements still placing cannot be counted and one may yet land on" \
+				"provider $p, which $version dropped, so the providers line keeps $p"
+		elif ((placing > 0)); then
+			say "warning: $placing placements are still placing and one may yet land on provider" \
+				"$p, which $version dropped, so the providers line keeps $p"
+		else
+			continue
 		fi
+		still+=" $p"
 	done
 	remember_providers "$still"
 	say "deployed $version"
@@ -958,7 +1003,8 @@ cmd_x402_index() {
 	bugnet_dev=$opt/router/current/bugnet-dev
 	[[ -x $bugnet_dev ]] || die "no router is deployed yet, run a deploy first"
 	# allowed-hosts parses the index, so a broken file stops here
-	"$bugnet_dev" x402 allowed-hosts --index "$index" --config "$etc/router.toml" >/dev/null
+	local line
+	line=$("$bugnet_dev" x402 allowed-hosts --index "$index" --config "$etc/router.toml")
 	if ((router == 0)); then
 		local owner=root
 		id -u bugnet-payments >/dev/null 2>&1 && owner=bugnet-payments
@@ -969,16 +1015,16 @@ cmd_x402_index() {
 		say "Payments has the index; run x402-index --router next, then deploy the gateway"
 		return
 	fi
-	install -o root -g root -m 0644 "$index" "$etc/router-x402-index.json"
 	version=$(env_value "$deployed" current)
 	[[ -n $version ]] || die "$deployed names no current version"
-	local tmp line
+	# The guard reads the router.toml this roll installs, and the providers line stays as it is
+	local tmp listed
+	listed=$(providers_of <(with_shared_hosts "$line" "$etc/router.toml") | paste -sd' ' -) ||
+		die "$etc/router.toml has no providers list on one line, so nothing was changed"
+	guard_providers "$listed" "$etc/router.toml"
+	install -o root -g root -m 0644 "$index" "$etc/router-x402-index.json"
 	tmp=$(mktemp)
-	line=$(shared_hosts_line "$bugnet_dev" "$etc/router.toml")
-	awk -v line="$line" '
-		/^[[:space:]]*\[/ { sec = $0 }
-		sec ~ /^\[x402\]/ && /^allowed_shared_hosts[[:space:]]*=/ { print line; next }
-		{ print }' "$etc/router.toml" >"$tmp"
+	with_shared_hosts "$line" "$etc/router.toml" >"$tmp"
 	install -o root -g root -m 0644 "$tmp" "$etc/router.toml"
 	rm -f "$tmp"
 	say "router.toml: $line"

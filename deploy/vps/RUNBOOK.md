@@ -812,7 +812,10 @@ check.sh: ...
 ```
 
 A broken file stops at the first command and changes nothing. Later router deploys keep the line,
-generated from `/etc/bugnet/router-x402-index.json`.
+generated from `/etc/bugnet/router-x402-index.json`. The `--router` step runs the deploy's
+provider guard first: while a provider that only the `providers=` line of `/etc/bugnet/deployed`
+names still has live placements, it stops before any change, since its roll would stop the old
+router-api that reaches them. Fix forward first (10.1).
 
 Index now (2026-11-16): the gateway index of 13 services (unchanged from `400d608` to `4ef8d70`) (sha256 `8428c2db…3750`) is in
 all three. Payments took it on 2026-11-14. The router's copy went in with the
@@ -972,8 +975,8 @@ steps:
 Every shipped bundle stays in `~/bugnet-deploy/<version>/` on the VPS, and
 `/etc/bugnet/deployed` holds `current=<v>`, `previous=<old>` and, from bundles that carry the
 provider guard, `providers=<every provider a router may serve>`: the last deploy that passed
-`check.sh` narrows it to its list, keeping a dropped provider that still has a live placement, and
-a deploy that failed once it began installing its configs leaves its own list added.
+`check.sh` narrows it to its list, keeping a dropped provider a router may still reach, and a
+deploy that failed once it began installing its configs leaves its own list added.
 Deploy the old bundle again; it rolls every unit and puts back that version's settings:
 
 ```sh
@@ -984,10 +987,13 @@ The last line must be `deploy.sh: deployed <old>`. A version that is already run
 instance named `<old>_r<timestamp>`.
 
 A deploy that drops a provider stops before any change while that provider has a live placement,
-and a deploy that passes warns when the old router-api placed there during it, keeping the
-provider on the `providers=` line. Either way, fix forward: put the provider back in
-`config/router.toml` and ship that, so the router can reach and end those placements, then drop it
-again once they have ended. The next deploy counts them again.
+and so does `x402-index --router` for a provider only the `providers=` line names. A deploy that
+passes waits until 40 s have passed since its roll, the time a draining router-api's start may
+still try a dropped provider, then warns and keeps the provider on the `providers=` line when it
+has a live placement, while any placement is still placing, or when a count fails. Either way,
+fix forward: put the provider back in `config/router.toml` and ship that, so the router can reach
+and end those placements, then drop it again once they have ended. The next deploy counts them
+again.
 
 Across a database migration: the old bundle's `deploy.sh` runs the old `router-api migrate`,
 which applies nothing, because goose skips versions newer than the ones it ships. The old code

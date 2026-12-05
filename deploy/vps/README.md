@@ -222,14 +222,22 @@ the installed list alone. When the bundle drops one, it counts that provider's p
 not `terminated` (those still placing on it included) with `psql` as `postgres` on the local
 socket, and stops naming the provider while any is live: without it in `providers` the router can
 neither reach nor end them (spec 8.2). Drain the provider first or fix forward. After `check.sh`
-passes it counts each dropped provider again, since the old router-api placed until the roll
-stopped it, and keeps on the line, with a warning, one that still has a live placement or cannot be
-counted, so the next deploy that drops it refuses. When nothing is dropped it runs no query and
-never calls router-api, so a rollback works during a router-api outage. A count that fails, a
-`router.toml` with no `providers` list on one line (the router then serves its default list), a
-bundle entry or a `providers=` entry no provider name could be, also stops the deploy before any
-change. Only bundles from this change on carry the guard, so a rollback to an older bundle runs
-without it and writes no `providers=` line.
+passes it counts each dropped provider again. The roll leaves the old router-api draining with
+its listener closed, so it takes no new start, but a start it took before may still try a dropped
+provider until the saga's 30 s placing budget runs out. So that count first waits until 40 s have
+passed since the roll returned, then keeps on the line, with a warning naming the provider and
+why, one that has a live placement or whose own count fails, and every one while any placement is
+still `placing` (a start whose next try may yet land there) or when that count fails. The next
+deploy that drops a kept provider counts it again. When nothing is dropped it waits for nothing,
+runs no query and never calls router-api, so a rollback works during a router-api outage.
+`deploy.sh x402-index --router` runs the same guard before it changes a file: it compares the
+`router.toml` it would install, the installed one with its new `allowed_shared_hosts`, against
+the installed list and the `providers=` line, refuses while a provider only the line names has
+live placements, and leaves the line as it was. A count that fails, a `router.toml` with no
+`providers` list on one line (the router then serves its default list), a bundle entry or a
+`providers=` entry no provider name could be, also stops the deploy before any change. Only
+bundles from this change on carry the guard, so a rollback to an older bundle runs without it and
+writes no `providers=` line.
 
 While `self` is in `providers`, the deploy also needs `SELF_HEARTBEAT_URL` in `router.env` and
 the router's pair for the self daemon, which `deploy.sh mtls-host` installs from the `vps`

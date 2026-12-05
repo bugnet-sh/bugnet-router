@@ -507,9 +507,10 @@ func TestDeployGuardSkipsQueryWhenNothingDrops(t *testing.T) {
 	}
 }
 
-// fullDeploy stubs each step past the guard but install_configs, and roll fails on ROLL_FAILS=1
+// fullDeploy stubs each step past the guard but install_configs, ROLL_FAILS=1 fails roll, no wait
 const fullDeploy = `
 etc=$T/etc keys=$T/etc/keys here=$T/bundle opt=$T/opt deployed=$T/etc/deployed
+drain_wait=0
 mkdir -p "$etc" "$here/config" "$T/bin" "$opt"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$opt/check.sh"
 chmod +x "$opt/check.sh"
@@ -605,7 +606,7 @@ deploy v3
 	}
 }
 
-// liveStubs are guardStubs whose psql answers STUB_LIVE_<provider> and fails on PG_DOWN=1
+// liveStubs answer a provider from T/live_<p> or STUB_LIVE_<p>, a count with no p from STUB_PLACING
 var liveStubs = func() map[string]string {
 	stubs := maps.Clone(guardStubs)
 	stubs["psql"] = logCall + `sed 's/^/sql /' >>"$STUB_LOG"
@@ -615,6 +616,18 @@ if [[ ${PG_DOWN:-0} != 0 ]]; then
 fi
 p=""
 for a in "$@"; do case $a in p=*) p=${a#p=} ;; esac; done
+if [[ -z $p ]]; then
+	if [[ ${PLACING_DOWN:-0} != 0 ]]; then
+		echo "psql: could not connect to server" >&2
+		exit 2
+	fi
+	echo "${STUB_PLACING:-0}"
+	exit 0
+fi
+if [[ -f $T/live_$p ]]; then
+	cat "$T/live_$p"
+	exit 0
+fi
 v="STUB_LIVE_$p"
 echo "${!v:-0}"
 `
@@ -860,6 +873,261 @@ deploy v3
 		}
 		if got != n {
 			t.Errorf("run %d counted boxd %d times, want %d:\n%s", i+1, got, n, runs[i])
+		}
+	}
+}
+
+// TestDeployRecountWaitsOutTheOldRouter keeps a provider the draining router-api places on late
+func TestDeployRecountWaitsOutTheOldRouter(t *testing.T) {
+	body := fullDeploy + `
+drain_wait=3
+roll() { ( sleep 1; echo 1 >"$T/live_boxd" ) & }
+printf 'providers = ["boat", "boxd"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat boxd\n' >"$deployed"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v2
+roll() { :; }
+deploy v3
+rm -f "$T/live_boxd"
+drain_wait=0
+deploy v3
+`
+	out, log, err := deployScript(t, liveStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		// a start the old router-api took before the roll lands on boxd a second after it
+		"== v2 ended 0: current=v2 previous=v1 providers=boat boxd ",
+		// the next deploy still counts boxd and refuses while it is live
+		"== v3 ended 1: current=v2 previous=v1 providers=boat boxd ",
+		"== v3 ended 0: current=v3 previous=v2 providers=boat ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	for _, line := range []string{
+		"warning: provider boxd, which v2 dropped, still has live placements: 1.",
+		"drops provider boxd, which still has live placements: 1.",
+	} {
+		if !strings.Contains(out, line) {
+			t.Errorf("no run said %q:\n%s", line, out)
+		}
+	}
+	runs := strings.Split(log, "== ")[1:]
+	if len(runs) != len(want) {
+		t.Fatalf("the log holds %d runs, want %d:\n%s", len(runs), len(want), log)
+	}
+	for i, run := range runs {
+		if !strings.Contains(run, " p=boxd\n") {
+			t.Errorf("run %d never counted boxd:\n%s", i+1, run)
+		}
+	}
+}
+
+// placingSQL is the count of placements still placing on any provider
+const placingSQL = "sql select count(*) from placements where state = 'placing'\n"
+
+// TestDeployRecountKeepsEveryDropWhilePlacing keeps each dropped provider while a start may land
+func TestDeployRecountKeepsEveryDropWhilePlacing(t *testing.T) {
+	body := fullDeploy + `
+printf 'providers = ["boat", "boxd", "self"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat boxd self\n' >"$deployed"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+export PLACING_DOWN=1
+deploy v2
+export PLACING_DOWN=0 STUB_PLACING=2
+deploy v3
+export STUB_PLACING=0
+deploy v4
+`
+	out, log, err := deployScript(t, liveStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		// the placing count fails, so every dropped provider stays
+		"== v2 ended 0: current=v2 previous=v1 providers=boat boxd self ",
+		// two starts are still placing and either may land on a dropped provider
+		"== v3 ended 0: current=v3 previous=v2 providers=boat boxd self ",
+		"== v4 ended 0: current=v4 previous=v3 providers=boat ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	for _, p := range []string{"boxd", "self"} {
+		for _, line := range []string{
+			"warning: the placements still placing cannot be counted and one may yet land on " +
+				"provider " + p + ", which v2 dropped, so the providers line keeps " + p + "\n",
+			"warning: 2 placements are still placing and one may yet land on provider " + p +
+				", which v3 dropped, so the providers line keeps " + p + "\n",
+		} {
+			if !strings.Contains(out, line) {
+				t.Errorf("no run said %q:\n%s", line, out)
+			}
+		}
+	}
+	runs := strings.Split(log, "== ")[1:]
+	if len(runs) != len(want) {
+		t.Fatalf("the log holds %d runs, want %d:\n%s", len(runs), len(want), log)
+	}
+	for i, run := range runs {
+		if n := strings.Count(run, placingSQL); n != 1 {
+			t.Errorf("run %d counted the placing placements %d times, want 1:\n%s", i+1, n, run)
+		}
+	}
+}
+
+// TestDeployRecountWaitsFortySecondsFromTheRoll pins the wait, which only a dropping deploy takes
+func TestDeployRecountWaitsFortySecondsFromTheRoll(t *testing.T) {
+	stubs := maps.Clone(liveStubs)
+	stubs["sleep"] = logCall
+	body := `printf 'drain_wait %s\n' "$drain_wait"
+default=$drain_wait
+` + fullDeploy + `
+drain_wait=$default
+printf '#!/usr/bin/env bash\necho check.sh >>"$STUB_LOG"\n' >"$opt/check.sh"
+printf 'providers = ["boat", "boxd"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat boxd\n' >"$deployed"
+printf 'providers = ["boat", "boxd"]\n' >"$here/config/router.toml"
+deploy v2
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v3
+`
+	out, log, err := deployScript(t, stubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "drain_wait 40\n") {
+		t.Errorf("want a wait of 40 s, the saga's 30 s placingBudget plus 10 s:\n%s", out)
+	}
+	want := []string{
+		"== v2 ended 0: current=v2 previous=v1 providers=boat boxd ",
+		"== v3 ended 0: current=v3 previous=v2 providers=boat ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	runs := strings.Split(log, "== ")[1:]
+	if len(runs) != 2 {
+		t.Fatalf("the log holds %d runs, want 2:\n%s", len(runs), log)
+	}
+	if strings.Contains(runs[0], "sleep ") || strings.Contains(runs[0], "psql") {
+		t.Errorf("a deploy that drops nothing waited or counted:\n%s", runs[0])
+	}
+	// v3 waits after check.sh, then counts what is placing and boxd
+	lines := strings.Split(runs[1], "\n")
+	check := slices.Index(lines, "check.sh")
+	wait := slices.IndexFunc(lines, func(l string) bool { return strings.HasPrefix(l, "sleep ") })
+	if check < 0 || wait < check {
+		t.Fatalf("want one sleep after check.sh:\n%s", runs[1])
+	}
+	if s, err := strconv.ParseFloat(strings.TrimPrefix(lines[wait], "sleep "), 64); err != nil ||
+		s <= 35 || s > 40 {
+		t.Errorf("slept %q, want the rest of 40 s from the roll:\n%s", lines[wait], runs[1])
+	}
+	after := strings.Join(lines[wait:], "\n") + "\n"
+	if !strings.Contains(after, placingSQL) || !strings.Contains(after, " p=boxd\n") {
+		t.Errorf("want both counts after the wait:\n%s", runs[1])
+	}
+}
+
+// TestX402IndexRouterGuardsTheRoll refuses a roll that strands a provider the line still names
+func TestX402IndexRouterGuardsTheRoll(t *testing.T) {
+	stubs := maps.Clone(liveStubs)
+	maps.Copy(stubs, installStubs)
+	stubs["bugnet-dev"] = logCall + `echo 'allowed_shared_hosts = ["x.example"]'` + "\n"
+	body := `
+etc=$T/etc keys=$T/etc/keys opt=$T/opt deployed=$T/etc/deployed
+need_root() { :; }
+roll() { echo "roll $*" >>"$STUB_LOG"; }
+restart_worker() { echo restart_worker >>"$STUB_LOG"; }
+mkdir -p "$etc" "$opt/router/current"
+cp "$(command -v bugnet-dev)" "$opt/router/current/bugnet-dev"
+printf '#!/usr/bin/env bash\necho check.sh >>"$STUB_LOG"\n' >"$opt/check.sh"
+chmod +x "$opt/check.sh"
+echo '{}' >"$T/index.json"
+printf 'providers = ["boat"]\n\n[x402]\nallowed_shared_hosts = []\n' >"$etc/router.toml"
+# a deploy that dropped boxd failed after its roll, so the old router-api may still serve boxd
+printf 'current=v3\nprevious=v2\nproviders=boat boxd\n' >"$deployed"
+run() {
+	local rc
+	echo "== run" >>"$STUB_LOG"
+	set +e
+	(set -e; main x402-index --router "$T/index.json")
+	rc=$?
+	set -e
+	printf '== ended %s: %s| %s| %s\n' "$rc" "$(tr '\n' ' ' <"$etc/router.toml")" \
+		"$(tr '\n' ' ' <"$deployed")" "$(ls "$etc" | tr '\n' ' ')"
+}
+export STUB_LIVE_boxd=1
+run
+export STUB_LIVE_boxd=0
+run
+printf 'current=v3\nprevious=v2\nproviders=boat\n' >"$deployed"
+export PG_DOWN=1
+run
+`
+	vars := map[string]string{"REAL_INSTALL": realInstall(t)}
+	out, log, err := deployScript(t, stubs, vars, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		// boxd is live and the roll would stop the only router that reaches it
+		`== ended 1: providers = ["boat"]  [x402] allowed_shared_hosts = [] | ` +
+			`current=v3 previous=v2 providers=boat boxd | deployed router.toml `,
+		// none live, so the index goes in and the line still names boxd for the next deploy
+		`== ended 0: providers = ["boat"]  [x402] allowed_shared_hosts = ["x.example"] | ` +
+			`current=v3 previous=v2 providers=boat boxd | deployed router-x402-index.json ` +
+			`router.toml `,
+		`== ended 0: providers = ["boat"]  [x402] allowed_shared_hosts = ["x.example"] | ` +
+			`current=v3 previous=v2 providers=boat | deployed router-x402-index.json router.toml `,
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the runs ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	if !strings.Contains(out, "drops provider boxd, which still has live placements: 1.") {
+		t.Errorf("the refusal does not name boxd:\n%s", out)
+	}
+	runs := strings.Split(log, "== run\n")[1:]
+	if len(runs) != 3 {
+		t.Fatalf("the log holds %d runs, want 3:\n%s", len(runs), log)
+	}
+	if !strings.Contains(runs[0], " p=boxd\n") {
+		t.Errorf("the refused run never counted boxd:\n%s", runs[0])
+	}
+	for _, never := range []string{"install ", "roll ", "restart_worker", "check.sh"} {
+		if strings.Contains(runs[0], never) {
+			t.Errorf("the refused run ran %q:\n%s", never, runs[0])
+		}
+	}
+	for _, step := range []string{" p=boxd\n", "router-x402-index.json\n", "roll router-api\n",
+		"check.sh\n"} {
+		if !strings.Contains(runs[1], step) {
+			t.Errorf("the guarded run lacks %q:\n%s", step, runs[1])
+		}
+	}
+	if strings.Contains(runs[2], "psql") || !strings.Contains(runs[2], "roll router-api\n") {
+		t.Errorf("a roll that drops nothing counted or did not roll:\n%s", runs[2])
+	}
+}
+
+// TestDeployDocsNameTheProvidersLine keeps the line in the deployed file and calls no count final
+func TestDeployDocsNameTheProvidersLine(t *testing.T) {
+	for _, f := range []string{"deploy.sh", "README.md", "RUNBOOK.md"} {
+		src := read(t, f)
+		if !strings.Contains(src, "providers=") {
+			t.Errorf("%s never names the providers= line", f)
+		}
+		for _, never := range []string{"deployed/providers", "placed until"} {
+			if strings.Contains(src, never) {
+				t.Errorf("%s says %q", f, never)
+			}
 		}
 	}
 }
