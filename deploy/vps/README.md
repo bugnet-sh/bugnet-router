@@ -241,8 +241,9 @@ counts it again. When nothing is dropped it waits for nothing, runs no query and
 router-api, so a rollback works during a router-api outage. When router-worker fails an abandoned
 row, its sweep also reaches the attempt's provider out of `providers` while the installed settings
 can still build its adapter (boat, boxd and e2b need only their key in `router.env`), and otherwise
-logs an error naming the placement, the provider and the sandbox to delete by hand, for each attempt
-that may have left one (router README, "Providers").
+logs an error naming the placement, the provider and the sandbox to delete by hand, with the
+attempt's state and error code, for each attempt whose sandbox it has not destroyed, a refused
+create included (router README, "Providers").
 `deploy.sh x402-index --router` runs the same guard from `/` before it changes a file: it compares
 the `router.toml` it would install, the installed one with its new `allowed_shared_hosts`, against
 the installed list and the `providers=` line, refuses while a provider only the line names has live

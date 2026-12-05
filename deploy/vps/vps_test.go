@@ -1048,8 +1048,9 @@ deploy v4
 	if strings.Contains(log, "date ") {
 		t.Errorf("a deploy read the wall clock:\n%s", log)
 	}
-	said := "deploy.sh: waiting until 40 s after the roll, since a start the old router-api took " +
-		"may still land on boxd and self, which v3 drops, then counting their placements\n"
+	said := "deploy.sh: waiting until at least 40 s after the roll, since a start the old " +
+		"router-api took may still land on boxd and self, which v3 drops, then counting their " +
+		"placements\n"
 	if !strings.Contains(out, said) || strings.Count(out, "waiting") != 1 {
 		t.Errorf("want one line on the wait, %q from v3 alone:\n%s", said, out)
 	}
@@ -1194,7 +1195,7 @@ deploy v2
 			strings.Join(want, "\n"), out)
 	}
 	if strings.Count(log, "sleep ") != 1 || !strings.Contains(log, "\nsleep 40\n") ||
-		!strings.Contains(out, "deploy.sh: waiting until 40 s after the roll") {
+		!strings.Contains(out, "deploy.sh: waiting until at least 40 s after the roll") {
 		t.Errorf("want the whole 40 s waited and said, since the roll had no reading:\n%s\n%s",
 			out, log)
 	}

@@ -159,8 +159,8 @@ func TestFailStuckLogsAnUnlistedProviderItCannotBuild(t *testing.T) {
 	}
 }
 
-// TestFailStuckAsksAHandDeleteOnlyWhereASandboxMayBe skips an attempt whose create made nothing
-func TestFailStuckAsksAHandDeleteOnlyWhereASandboxMayBe(t *testing.T) {
+// TestFailStuckAsksAHandDeleteForEveryAttemptItCannotSweep asks for each attempt not destroyed
+func TestFailStuckAsksAHandDeleteForEveryAttemptItCannotSweep(t *testing.T) {
 	a := newLocal(t, local.Options{Name: "a"})
 	logs := &syncBuffer{}
 	e := newEnvWith(t, func(d *saga.Deps) {
@@ -174,18 +174,25 @@ func TestFailStuckAsksAHandDeleteOnlyWhereASandboxMayBe(t *testing.T) {
 	}
 	for _, rec := range []store.Attempt{
 		{Attempt: 1, Provider: "a", State: "failed", ErrorCode: "capacity", Error: "full"},
-		// A create the provider refused has no sandbox id and asks for no hand delete
+		// A refusal may follow a try whose sandbox was made and whose answer was lost
 		{Attempt: 2, Provider: "boxd", State: "failed", ErrorCode: "capacity", Error: "full"},
 		{Attempt: 3, Provider: "e2b", State: "failed", ErrorCode: "outcome_unknown",
 			Error: "timeout"},
 		{Attempt: 4, Provider: "boat", State: "creating"},
 		{Attempt: 5, Provider: "koyeb", State: "failed", ErrorCode: "internal", Error: "boot",
 			SandboxID: "kb-1"},
+		{Attempt: 6, Provider: "hf", State: "failed", Error: "context canceled"},
+		{Attempt: 7, Provider: "lium", State: "failed", ErrorCode: "hedge_lost", Error: "lost"},
+		{Attempt: 8, Provider: "older", State: "failed", ErrorCode: "internal", Error: "boot",
+			SandboxID: "old-1"},
 	} {
 		rec.PlacementID, rec.IdempotencyKey = p.ID, fmt.Sprintf("k%d", rec.Attempt)
 		if err := e.store.RecordAttempt(t.Context(), rec); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := e.store.MarkSandboxDestroyed(t.Context(), "older", "old-1", time.Now()); err != nil {
+		t.Fatal(err)
 	}
 
 	if err := e.saga.FailStuck(t.Context(), p.ID, saga.ReasonPlacingStalled); err != nil {
@@ -195,9 +202,12 @@ func TestFailStuckAsksAHandDeleteOnlyWhereASandboxMayBe(t *testing.T) {
 	line := regexp.MustCompile(`(?m)^.*cannot sweep a provider out of providers.*$`)
 	got := line.FindAllString(logs.String(), -1)
 	want := map[string][]string{
-		"e2b":   {"sandbox=\"\"", "state=failed", "error_code=outcome_unknown"},
-		"boat":  {"sandbox=\"\"", "state=creating", `error_code=""`},
+		"boxd":  {`sandbox=""`, "state=failed", "error_code=capacity"},
+		"e2b":   {`sandbox=""`, "state=failed", "error_code=outcome_unknown"},
+		"boat":  {`sandbox=""`, "state=creating", `error_code=""`},
 		"koyeb": {"sandbox=kb-1", "state=failed", "error_code=internal"},
+		"hf":    {`sandbox=""`, "state=failed", `error_code=""`},
+		"lium":  {`sandbox=""`, "state=failed", "error_code=hedge_lost"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("want %d hand-delete lines, got %q", len(want), got)
@@ -208,8 +218,70 @@ func TestFailStuckAsksAHandDeleteOnlyWhereASandboxMayBe(t *testing.T) {
 			t.Errorf("no hand-delete line naming %q in %q", fields, got)
 		}
 	}
-	if strings.Contains(logs.String(), "provider=boxd") {
-		t.Errorf("a create boxd refused asks for a hand delete:\n%s", logs.String())
+	if strings.Contains(logs.String(), "provider=older") {
+		t.Errorf("an attempt whose sandbox is destroyed asks for a hand delete:\n%s", logs.String())
+	}
+}
+
+// TestFailStuckAsksAHandDeleteAfterAnUnknownCreateRefused asks for a refusal after a lost answer
+func TestFailStuckAsksAHandDeleteAfterAnUnknownCreateRefused(t *testing.T) {
+	var gone *local.Provider
+	var calls, destroys atomic.Int64
+	var inner atomic.Bool
+	gone = newLocal(t, local.Options{Name: "gone", CreateHook: func(
+		_ int, req provider.CreateRequest,
+	) error {
+		if inner.Load() {
+			return nil
+		}
+		if calls.Add(1) > 1 {
+			return &provider.Error{Code: provider.CodeCapacity, CanFailOver: true,
+				Err: errors.New("full")}
+		}
+		inner.Store(true)
+		defer inner.Store(false)
+		if _, err := gone.Create(context.Background(), req); err != nil {
+			return err
+		}
+		return &provider.Error{Code: provider.CodeOutcomeUnknown, Err: errors.New("timeout")}
+	}})
+	listed := newEnv(t, countedDestroy{gone, &destroys})
+	placed, _ := listed.place(t, "order-1")
+	listed.saga.Wait()
+	rows, err := listed.store.Attempts(t.Context(), placed.ID)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("attempts %+v %v, want one", rows, err)
+	}
+	rec := rows[0]
+	if rec.State != "failed" || rec.ErrorCode != "capacity" || rec.SandboxID != "" ||
+		destroys.Load() != 1 {
+		t.Fatalf("attempt %+v after %d destroys, want a plain refusal whose sweep found a sandbox",
+			rec, destroys.Load())
+	}
+
+	// The same row, left by a router-api that went away, on a provider the deploy dropped
+	logs := &syncBuffer{}
+	e := newEnvWith(t, func(d *saga.Deps) {
+		d.Log = slog.New(slog.NewTextHandler(logs, nil))
+	}, newLocal(t, local.Options{Name: "a"}))
+	p, _, err := e.store.CreatePlacement(t.Context(), store.NewPlacement{
+		HandleSHA256: []byte("stuck-handle"), OrderID: "order-stuck", PackageID: smallPkg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.PlacementID, rec.DestroyedAt = p.ID, nil
+	if err := e.store.RecordAttempt(t.Context(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.saga.FailStuck(t.Context(), p.ID, saga.ReasonPlacingStalled); err != nil {
+		t.Fatalf("fail stuck: %v", err)
+	}
+	e.saga.Wait()
+	want := []string{"cannot sweep a provider out of providers", "placement=" + p.ID.String(),
+		"provider=gone", `sandbox=""`, "state=failed", "error_code=capacity"}
+	if !containsAll(logs.String(), want) {
+		t.Fatalf("want a hand-delete line naming %q:\n%s", want, logs.String())
 	}
 }
 

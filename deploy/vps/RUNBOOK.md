@@ -989,16 +989,16 @@ cd ~/bugnet-deploy/<old> && sudo ./deploy.sh <old> ./bin
 The last line must be `deploy.sh: deployed <old>`. A version that is already running gets a fresh
 instance named `<old>_r<timestamp>`.
 
-A deploy that drops a provider stops before any change while that provider has a live placement,
-and so does `x402-index --router` for a provider only the `providers=` line names. Only a deploy
-that drops a provider and passes `check.sh` waits: it says so, waits until 40 s have passed since
-its roll on `/proc/uptime` (the old router-api's stats feed may hold its listener open 10 s, and
-a start it took may try a dropped provider for the saga's 30 s), or counts at once and says so when
-`check.sh` ran past that, then warns and keeps the provider on the `providers=` line when it has a
-live placement, while any placement is still placing, or when a count fails. A deploy that drops
-nothing never waits. Either way, fix forward: put the provider back in `config/router.toml` and ship
-that, so the router can reach and end those placements, then drop it again once they have ended. The
-next deploy counts them again. A start the old router-api abandoned at exit is failed by
+A deploy that drops a provider stops before any change while that provider has a live placement, and
+so does `x402-index --router` for a provider only the `providers=` line names. Only a deploy that
+drops a provider and passes `check.sh` waits: it says so, waits until at least 40 s have passed
+since its roll on `/proc/uptime` (the old router-api's stats feed may hold its listener open 10 s,
+and a start it took may try a dropped provider for the saga's 30 s), or counts at once and says so
+when `check.sh` ran past that, then warns and keeps the provider on the `providers=` line when it
+has a live placement, while any placement is still placing, or when a count fails. A deploy that
+drops nothing never waits. Either way, fix forward: put the provider back in `config/router.toml`
+and ship that, so the router can reach and end those placements, then drop it again once they have
+ended. The next deploy counts them again. A start the old router-api abandoned at exit is failed by
 router-worker, whose sweep reaches a dropped provider while its key is still in `router.env`, and
 otherwise logs each sandbox it may have left there to delete by hand.
 

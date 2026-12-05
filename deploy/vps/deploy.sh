@@ -874,9 +874,9 @@ cmd_deploy() {
 		names=$(and_list "${dropped[@]}")
 		left=$(drain_left "$rolled")
 		if [[ -n $left ]]; then
-			say "waiting until $drain_wait s after the roll, since a start the old router-api" \
-				"took may still land on $names, which $version drops, then counting their" \
-				"placements"
+			say "waiting until at least $drain_wait s after the roll, since a start the old" \
+				"router-api took may still land on $names, which $version drops, then counting" \
+				"their placements"
 			sleep "$left"
 		else
 			say "counting the placements on $names, which $version drops, at once, since" \
