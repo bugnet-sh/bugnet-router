@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -57,10 +58,14 @@ const (
 	MemoryLimit = 192 << 20
 	// heldBudget bounds the bytes all requests in flight hold, past it a request gets 503
 	heldBudget = 128 << 20
-	// vmBudget bounds one VM's share, the edge's 96 requests at once with 64 KiB headers each
+	// vmBudget bounds a VM's share, the edge's 96 requests at once with 64 KiB headers of 20 lines
 	vmBudget = 24 << 20
-	// requestCost is a held request's memory beside its headers, measured at 105 to 163 KiB
+	// requestCost and the header charges cover a held request, measured at 105 to 163 KiB
 	requestCost = 160 << 10
+	// fieldCost is a header line's memory beside its bytes, in the maps the relay keeps of it
+	fieldCost = 512
+	// answerParse is what a gate's answer bytes hold while parsed, a long line's buffer and copy
+	answerParse = 3
 	// bigHeader is how much of a header a connection reads before it needs a big read
 	bigHeader = 64 << 10
 	// bigReads bounds the headers past bigHeader read at once, each up to 3 MiB while parsed
@@ -135,7 +140,7 @@ func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
 				_ = c.Close()
 				return nil, err
 			}
-			return c, nil
+			return &gateConn{Conn: c, t: t}, nil
 		},
 		// each request dials the slot afresh, so no idle connection waits for the slot's next VM
 		DisableKeepAlives:      true,
@@ -151,22 +156,24 @@ func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
 			if res.StatusCode < 100 || res.StatusCode > 999 {
 				return fmt.Errorf("the gate answered status %d", res.StatusCode)
 			}
-			// the gate's header stays in memory while the answer streams, so it joins the charge
 			t, _ := res.Request.Context().Value(targetKey{}).(*target)
 			if t == nil {
 				return errors.New("an answer with no target")
 			}
-			n := int64(len(res.Status)) + headerBytes(res.Header)
-			if err := held.take(t.id, n); err != nil {
-				return err
-			}
-			t.charged += n
+			// Go holds the gate's header now, which stays in memory while the answer streams
+			t.parsed()
 			return nil
 		},
 		FlushInterval: -1,
 		BufferPool:    &buffers{},
 		ErrorLog:      log.New(logWriter{lines}, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			// a gate read the budget refused can reach the proxy as the parse error of a cut line
+			if t, _ := r.Context().Value(targetKey{}).(*target); t != nil {
+				if ferr := t.readFailed(); ferr != nil {
+					err = ferr
+				}
+			}
 			if r.Context().Err() == nil {
 				lines.logf("relay: %s: %v", r.Header.Get(HeaderVM), err)
 			}
@@ -191,9 +198,101 @@ type targetKey struct{}
 
 // target is the route a request's token matched and the bytes the request holds of the budget
 type target struct {
-	id      string
-	rt      routes.Route
+	id   string
+	rt   routes.Route
+	held *budget
+	mu   sync.Mutex
+	// charged is what the request holds of the budget, given back at end
 	charged int64
+	ended   bool
+	// answer counts the bytes of the gate's answer header until Go has parsed it
+	answer   int64
+	answered bool
+	failed   error
+}
+
+// charge takes n bytes of the budget for the request, unless it has ended
+func (t *target) charge(n int64) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.chargeLocked(n)
+}
+
+func (t *target) chargeLocked(n int64) error {
+	if t.ended {
+		return net.ErrClosed
+	}
+	if err := t.held.take(t.id, n); err != nil {
+		return err
+	}
+	t.charged += n
+	return nil
+}
+
+// end gives back what the request holds, and what a late read of its gate would take is refused
+func (t *target) end() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ended = true
+	t.held.give(t.id, t.charged)
+	t.charged = 0
+}
+
+// read charges bytes of the gate's answer header as they arrive, before Go parses any of them
+func (t *target) read(p []byte) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.failed != nil || t.answered {
+		return t.failed
+	}
+	n := int64(len(p))
+	lines := int64(bytes.Count(p, []byte{'\n'}))
+	if err := t.chargeLocked(answerParse*n + fieldCost*lines); err != nil {
+		// bufio hides an error that comes with buffered bytes, so the answer stays failed
+		t.failed = err
+		return err
+	}
+	t.answer += n
+	return nil
+}
+
+// readFailed answers the error that ended the gate's answer, before the gate is read again
+func (t *target) readFailed() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.failed
+}
+
+// parsed gives back the parse's share of the answer's charge, as Go now holds the header
+func (t *target) parsed() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.answered || t.ended {
+		return
+	}
+	t.answered = true
+	back := (answerParse - 1) * t.answer
+	t.held.give(t.id, back)
+	t.charged -= back
+}
+
+// gateConn charges what the transport reads of a gate's answer header to its request
+type gateConn struct {
+	net.Conn
+	t *target
+}
+
+func (c *gateConn) Read(p []byte) (int, error) {
+	if err := c.t.readFailed(); err != nil {
+		return 0, err
+	}
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		if cerr := c.t.read(p[:n]); cerr != nil {
+			return 0, cerr
+		}
+	}
+	return n, err
 }
 
 // hostPort is the gate address the rewrite names and the dial accepts
@@ -220,13 +319,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// the header is in memory until the request ends, so it is charged before the core is asked
-	t := &target{id: id, charged: requestCost + requestBytes(r)}
-	if err := h.held.take(id, t.charged); err != nil {
+	t := &target{id: id, held: h.held}
+	if err := t.charge(requestCost + requestBytes(r)); err != nil {
 		h.lines.logf("relay: %s: %v", id, err)
 		refuse(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	defer func() { h.held.give(id, t.charged) }()
+	defer t.end()
 	rt, found, err := h.rc.Lookup(id)
 	if err != nil {
 		h.lines.logf("relay: lookup %s: %v", id, err)
@@ -292,20 +391,15 @@ func tokenMatches(h http.Header, hexHash string) bool {
 	return subtle.ConstantTimeCompare(sum[:], want) == 1
 }
 
-// headerBytes is about what a header holds in memory, its lines as they came on the wire
-func headerBytes(h http.Header) int64 {
-	n := 0
-	for k, vs := range h {
+// requestBytes is about what a request's line and header hold, the target parsed beside its text
+func requestBytes(r *http.Request) int64 {
+	n := 2*len(r.RequestURI) + len(r.Method) + len(r.Proto) + len(r.Host)
+	for k, vs := range r.Header {
 		for _, v := range vs {
-			n += len(k) + len(v) + 4
+			n += len(k) + len(v) + fieldCost
 		}
 	}
 	return int64(n)
-}
-
-// requestBytes is about what a request's line and header hold, the target parsed beside its text
-func requestBytes(r *http.Request) int64 {
-	return int64(2*len(r.RequestURI)+len(r.Method)+len(r.Proto)+len(r.Host)) + headerBytes(r.Header)
 }
 
 // budget counts the bytes requests in flight hold, relay-wide and for each VM
@@ -527,6 +621,17 @@ func (c *gatedConn) Read(p []byte) (int, error) {
 	}
 	c.mu.Unlock()
 	return n, err
+}
+
+// Write sends nothing once a header read failed, as the server would answer the cut line 400
+func (c *gatedConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	failed := c.failed
+	c.mu.Unlock()
+	if failed != nil {
+		return 0, failed
+	}
+	return c.Conn.Write(p)
 }
 
 // wait takes a slot for a header past bigHeader, and every read after a failed wait fails alike

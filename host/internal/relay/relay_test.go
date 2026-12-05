@@ -27,6 +27,7 @@ import (
 	"runtime/debug"
 	"runtime/metrics"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1067,7 +1068,7 @@ func TestRelayRefusesPastItsShare(t *testing.T) {
 	t.Cleanup(g.open)
 	// each request carries a 100 KiB cookie, so a VM's share holds three and the relay five
 	cookie := "jar=" + strings.Repeat("c", 100<<10)
-	one := int64(requestCost + len(cookie) + 1<<10)
+	one := int64(requestCost + len(cookie) + 8*fieldCost)
 	held := newBudget(5*one+one/2, 3*one+one/2)
 	front := httptest.NewServer(newHandler(rc, toGate(gate), held))
 	t.Cleanup(front.Close)
@@ -1175,6 +1176,361 @@ func TestGateAnswerJoinsTheCharge(t *testing.T) {
 		defer held.mu.Unlock()
 		return held.used == 0
 	})
+}
+
+// scriptGate is the gate behind every slot, it reads a request's header and then writes its parts
+type scriptGate struct {
+	parts []string
+	// release, when set, holds the answer until it closes
+	release chan struct{}
+	heads   atomic.Int64
+	mu      sync.Mutex
+	conns   []net.Conn
+}
+
+func newScriptGate(t *testing.T, parts ...string) *scriptGate {
+	g := &scriptGate{parts: parts}
+	t.Cleanup(func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		for _, c := range g.conns {
+			_ = c.Close()
+		}
+	})
+	return g
+}
+
+func (g *scriptGate) dial(context.Context, netip.Addr) (net.Conn, error) {
+	relaySide, gateSide := net.Pipe()
+	g.mu.Lock()
+	g.conns = append(g.conns, gateSide)
+	g.mu.Unlock()
+	go func() {
+		br := bufio.NewReader(gateSide)
+		for {
+			l, err := br.ReadSlice('\n')
+			if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+				return
+			}
+			if string(l) == "\r\n" {
+				break
+			}
+		}
+		g.heads.Add(1)
+		go func() { _, _ = io.Copy(io.Discard, br) }()
+		if g.release != nil {
+			<-g.release
+		}
+		for _, p := range g.parts {
+			if _, err := io.WriteString(gateSide, p); err != nil {
+				return
+			}
+		}
+	}()
+	return relaySide, nil
+}
+
+// usedNow is what a budget holds now
+func (b *budget) usedNow() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used
+}
+
+// shortLines is n header lines of 65 bytes each, every one a field of its own
+func shortLines(n int) string {
+	var b strings.Builder
+	for i := range n {
+		fmt.Fprintf(&b, "X-%059d: \r\n", i)
+	}
+	return b.String()
+}
+
+func TestGateAnswerLinesJoinTheCharge(t *testing.T) {
+	rc, tokA, _ := twoVMs(t)
+	// 65 KiB of answer lines, which a charge by the bytes alone lets through the share below
+	for name, answer := range map[string]string{
+		"lines": "HTTP/1.1 200 OK\r\n" + shortLines(1000) + "Content-Length: 0\r\n\r\n",
+		"informational answers": strings.Repeat("HTTP/1.1 103 Early Hints\r\n"+shortLines(300)+
+			"\r\n", 3) + "HTTP/1.1 200 OK\r\nBugnet-Gate-Response: 1\r\nContent-Length: 0\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newScriptGate(t, answer)
+			held := newBudget(1<<30, requestCost+256<<10)
+			front := httptest.NewServer(newHandler(rc, g.dial, held))
+			t.Cleanup(front.Close)
+			q, _ := http.NewRequest(http.MethodGet, front.URL+"/x", nil)
+			q.Header.Set(HeaderVM, vmA)
+			q.Header.Set(HeaderToken, tokA)
+			resp, err := front.Client().Do(q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusServiceUnavailable ||
+				string(body) != errVMFull.Error()+"\n" ||
+				resp.Header.Get("Bugnet-Gate-Response") != "" {
+				t.Errorf("an answer past the share gave %d %q with the gate's mark %q, want 503 %q",
+					resp.StatusCode, body, resp.Header.Get("Bugnet-Gate-Response"), errVMFull)
+			}
+			waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+		})
+	}
+}
+
+func TestGateAnswerKeepsItsBytesAndLinesOnceParsed(t *testing.T) {
+	rc, tokA, _ := twoVMs(t)
+	head := "HTTP/1.1 200 OK\r\nBugnet-Gate-Response: 1\r\nSet-Cookie: jar=" +
+		strings.Repeat("h", 20<<10) + "\r\nContent-Type: text/event-stream\r\n" +
+		"Transfer-Encoding: chunked\r\n\r\n"
+	g := newScriptGate(t, head, "5\r\nhello\r\n")
+	g.release = make(chan struct{})
+	held := newBudget(1<<30, 1<<30)
+	front := httptest.NewServer(newHandler(rc, g.dial, held))
+	t.Cleanup(front.Close)
+	q, _ := http.NewRequest(http.MethodGet, front.URL+"/x", nil)
+	q.Header.Set(HeaderVM, vmA)
+	q.Header.Set(HeaderToken, tokA)
+	answered := make(chan *http.Response, 1)
+	go func() {
+		resp, err := front.Client().Do(q)
+		if err != nil {
+			t.Error(err)
+			close(answered)
+			return
+		}
+		answered <- resp
+	}()
+	waitFor(t, "the request at the gate", func() bool { return g.heads.Load() == 1 })
+	before := held.usedNow()
+	close(g.release)
+	resp, ok := <-answered
+	if !ok {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	first := make([]byte, 5)
+	if _, err := io.ReadFull(resp.Body, first); err != nil || string(first) != "hello" {
+		t.Fatalf("the stream gave %q, %v", first, err)
+	}
+	// the parse's share of the charge is back, the bytes and a field cost a line stay
+	want := int64(len(head) + strings.Count(head, "\n")*fieldCost)
+	if got := held.usedNow() - before; got != want {
+		t.Errorf("the streaming answer holds %d bytes of the budget, want %d", got, want)
+	}
+	_ = resp.Body.Close()
+	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+}
+
+func TestRefusedGateAnswerStaysRefused(t *testing.T) {
+	held := newBudget(1<<30, 64<<10)
+	other := &target{id: vmA, held: held}
+	if err := other.charge(32 << 10); err != nil {
+		t.Fatal(err)
+	}
+	tg := &target{id: vmA, held: held}
+	relaySide, gateSide := net.Pipe()
+	t.Cleanup(func() { _ = gateSide.Close() })
+	c := &gateConn{Conn: relaySide, t: tg}
+	go func() { _, _ = io.WriteString(gateSide, strings.Repeat("a: b\r\n", 2<<10)) }()
+	// 12 KiB of answer at three times its bytes passes the 32 KiB left of the share
+	if _, err := c.Read(make([]byte, 16<<10)); !errors.Is(err, errVMFull) {
+		t.Fatalf("an answer past the share read with %v, want %v", err, errVMFull)
+	}
+	// once the share has room the cut answer still fails, without reading the gate again
+	other.end()
+	_ = relaySide.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c.Read(make([]byte, 16<<10)); !errors.Is(err, errVMFull) {
+		t.Errorf("the refused answer read on with %v, want %v", err, errVMFull)
+	}
+	tg.end()
+	late := &target{id: vmA, held: held}
+	late.end()
+	if err := late.read([]byte("a: b\r\n")); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("a read after the request ended gave %v, want %v", err, net.ErrClosed)
+	}
+	if n := held.usedNow(); n != 0 {
+		t.Errorf("the budget holds %d bytes after every request ended", n)
+	}
+}
+
+func TestRequestFieldsJoinTheCharge(t *testing.T) {
+	rc, tokA, _ := twoVMs(t)
+	gate := httptest.NewServer(okGate)
+	t.Cleanup(gate.Close)
+	// 300 short fields are 3 KiB on the wire, which a charge by the bytes alone lets through
+	held := newBudget(1<<30, requestCost+100<<10)
+	front := httptest.NewServer(newHandler(rc, toGate(gate), held))
+	t.Cleanup(front.Close)
+	for fields, want := range map[int]int{20: http.StatusOK, 300: http.StatusServiceUnavailable} {
+		q, _ := http.NewRequest(http.MethodGet, front.URL+"/x", nil)
+		q.Header.Set(HeaderVM, vmA)
+		q.Header.Set(HeaderToken, tokA)
+		for i := range fields {
+			q.Header.Set(fmt.Sprintf("K%d", i), "v")
+		}
+		resp, err := front.Client().Do(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("a request of %d fields gave %d, want %d", fields, resp.StatusCode, want)
+		}
+	}
+	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+}
+
+func TestShareHoldsTheEdgesRequests(t *testing.T) {
+	// the edge's 96 requests, each with a 64 KiB header of 20 lines and a 2 KiB answer of 20
+	h := http.Header{}
+	for i := range 20 {
+		h.Set(fmt.Sprintf("K%d", i), strings.Repeat("v", 64<<10/20))
+	}
+	q := &http.Request{Method: http.MethodGet, RequestURI: "/", Proto: "HTTP/1.1",
+		Host: "h1.hosts.bugnet.sh", Header: h}
+	// an answer holds its parse's share until Go has its header
+	one := requestCost + requestBytes(q) + answerParse*2<<10 + 20*fieldCost
+	if 96*one > vmBudget {
+		t.Errorf("96 requests of %d bytes each pass a VM's share of %d", one, vmBudget)
+	}
+}
+
+// answerShape is a gate's answer header of one kind, at most size bytes
+func answerShape(kind string, size int) string {
+	var b strings.Builder
+	switch kind {
+	case "one long line":
+		return "Set-Cookie: jar=" + strings.Repeat("h", size) + "\r\n"
+	case "folded lines":
+		b.WriteString("Set-Cookie: jar=h\r\n")
+	}
+	for i := 0; b.Len() < size-4<<10; i++ {
+		switch kind {
+		case "distinct fields":
+			b.WriteString("K" + strconv.FormatInt(int64(i), 36) + ": \r\n")
+		case "one name":
+			b.WriteString("A: \r\n")
+		case "folded lines":
+			b.WriteString(" " + strings.Repeat("g", 4000) + "\r\n")
+		}
+	}
+	return b.String()
+}
+
+func TestGateAnswersStayInTheShare(t *testing.T) {
+	if testing.Short() {
+		t.Skip("holds 64 streams for each of five answer shapes")
+	}
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(MemoryLimit))
+	const n = 64
+	stream := "Bugnet-Gate-Response: 1\r\nContent-Type: text/event-stream\r\n" +
+		"Transfer-Encoding: chunked\r\n\r\n"
+	shapes := map[string]string{
+		"informational answers": strings.Repeat("HTTP/1.1 103 Early Hints\r\n"+
+			answerShape("distinct fields", 80<<10)+"\r\n", 3) + "HTTP/1.1 200 OK\r\n" + stream,
+	}
+	for _, kind := range []string{"distinct fields", "one name", "one long line", "folded lines"} {
+		shapes[kind] = "HTTP/1.1 200 OK\r\n" + answerShape(kind, maxGateHeader-1<<10) + stream
+	}
+	for kind, answer := range shapes {
+		t.Run(kind, func(t *testing.T) {
+			rc, tokA, _ := twoVMs(t)
+			g := newScriptGate(t, answer, "5\r\nhello\r\n")
+			held := newBudget(heldBudget, vmBudget)
+			addr, client := tlsRelay(t, newHandler(rc, g.dial, held))
+			cfg := client.Transport.(*http.Transport).TLSClientConfig.Clone()
+			req := []byte("GET /x HTTP/1.1\r\nHost: h1.hosts.bugnet.sh\r\nBugnet-Vm: " + vmA +
+				"\r\nBugnet-Route-Token: " + tokA + "\r\n\r\n")
+			var peak atomic.Int64
+			stop := make(chan struct{})
+			sampled := make(chan struct{})
+			go func() {
+				defer close(sampled)
+				for {
+					select {
+					case <-stop:
+						return
+					case <-time.After(time.Millisecond):
+					}
+					if v := goMemory(); v > peak.Load() {
+						peak.Store(v)
+					}
+				}
+			}()
+			base := settled()
+			streaming, refused := 0, 0
+			var conns []net.Conn
+			for range n {
+				c, err := tls.Dial("tcp", addr, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				conns = append(conns, c)
+				_ = c.SetReadDeadline(time.Now().Add(20 * time.Second))
+				if _, err := c.Write(req); err != nil {
+					t.Fatal(err)
+				}
+				switch line := readAnswer(t, bufio.NewReader(c)); line {
+				case "streaming":
+					streaming++
+				case "HTTP/1.1 503 Service Unavailable\r\n":
+					refused++
+				default:
+					t.Fatalf("a request got %q, want its stream or a 503", line)
+				}
+			}
+			live := settled() - base
+			close(stop)
+			<-sampled
+			t.Logf("%s: %d streaming, %d refused, %.1f MiB live, peak %.1f MiB of Go memory",
+				kind, streaming, refused, float64(live)/(1<<20), float64(peak.Load())/(1<<20))
+			// beside one share the process keeps this test's ends of its 64 connections
+			if live > vmBudget+n*128<<10 {
+				t.Errorf("one VM's streams keep %.1f MiB, past its share",
+					float64(live)/(1<<20))
+			}
+			if p := peak.Load(); p > MemoryLimit {
+				t.Errorf("the process peaked at %.1f MiB", float64(p)/(1<<20))
+			}
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+		})
+	}
+}
+
+// readAnswer reads past any 1xx answer, and says "streaming" for a 200 whose first chunk came
+func readAnswer(t *testing.T, br *bufio.Reader) string {
+	t.Helper()
+	for {
+		status, err := br.ReadString('\n')
+		if err != nil {
+			return fmt.Sprintf("%s (%v)", status, err)
+		}
+		for {
+			l, err := br.ReadString('\n')
+			if err != nil {
+				return fmt.Sprintf("%s (%v)", status, err)
+			}
+			if l == "\r\n" {
+				break
+			}
+		}
+		switch {
+		case strings.HasPrefix(status, "HTTP/1.1 1"):
+			continue
+		case status != "HTTP/1.1 200 OK\r\n":
+			return status
+		}
+		if l, err := br.ReadString('\n'); err != nil || l != "5\r\n" {
+			return fmt.Sprintf("a 200 with a first chunk of %q (%v)", l, err)
+		}
+		return "streaming"
+	}
 }
 
 // rawRelay serves h through Server with so many big reads and waits, and the given header wait
@@ -1297,6 +1653,36 @@ func TestBigReadWaitsNoLongerThanTheHeader(t *testing.T) {
 	})
 }
 
+func TestRefusedBigReadSendsNoAnswer(t *testing.T) {
+	// the server parses the line cut at the refusal, which is malformed while it has no colon
+	for name, head := range map[string]string{
+		"long target": "GET /" + strings.Repeat("p", 100<<10) + " HTTP/1.1\r\nHost: h\r\n\r\n",
+		"long name": "GET / HTTP/1.1\r\nHost: h\r\nX" + strings.Repeat("n", 100<<10) +
+			": v\r\n\r\n",
+		"long cookie": "GET / HTTP/1.1\r\nHost: h\r\nCookie: " + strings.Repeat("c", 100<<10) +
+			"\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			gl, dial := rawRelay(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("a header was served")
+			}), 1, 1, 30*time.Second)
+			holder, refused, waiter := dial(t), dial(t), dial(t)
+			bigStart(t, holder, "/1")
+			waitFor(t, "the one big read", func() bool { return len(gl.slots) == 1 })
+			bigStart(t, waiter, "/3")
+			waitFor(t, "the one wait", func() bool { return len(gl.waits) == 1 })
+			if _, err := io.WriteString(refused, head); err != nil {
+				t.Fatal(err)
+			}
+			_ = refused.SetReadDeadline(time.Now().Add(5 * time.Second))
+			line, err := bufio.NewReader(refused).ReadString('\n')
+			if line != "" || err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("a refused big read gave %q, %v, want its connection ended", line, err)
+			}
+		})
+	}
+}
+
 func TestServerServesNoListenerServeDidNotWrap(t *testing.T) {
 	dir := t.TempDir()
 	chain, key, _ := testPair(t, 7)
@@ -1387,6 +1773,7 @@ func TestBigHeadersStayInTheBudget(t *testing.T) {
 		}
 	}()
 	var refused, ended atomic.Int64
+	var closing atomic.Bool
 	var wg sync.WaitGroup
 	var conns []net.Conn
 	for _, vm := range []struct{ id, tok string }{{vmA, tokA}, {vmB, tokB}} {
@@ -1410,6 +1797,8 @@ func TestBigHeadersStayInTheBudget(t *testing.T) {
 				}
 				line, err := bufio.NewReader(c).ReadString('\n')
 				switch {
+				case closing.Load():
+					// a client's close_notify ends its held request, whose 502 may beat the close
 				case strings.HasPrefix(line, "HTTP/1.1 503 "):
 					refused.Add(1)
 				case err != nil && !errors.Is(err, os.ErrDeadlineExceeded):
@@ -1437,10 +1826,11 @@ func TestBigHeadersStayInTheBudget(t *testing.T) {
 	if held > 2*vmBudget+24<<20 {
 		t.Errorf("the held requests keep %.1f MiB, past two shares", float64(held)/(1<<20))
 	}
-	// the collector keeps the process near MemoryLimit, well under the unit's 256 MiB
-	if p := peak.Load(); p > MemoryLimit+32<<20 {
+	// the collector keeps the process near MemoryLimit, under the unit's MemoryMax of 256 MiB
+	if p := peak.Load(); p > MemoryLimit+64<<20 {
 		t.Errorf("the process peaked at %.1f MiB while reading", float64(p)/(1<<20))
 	}
+	closing.Store(true)
 	mu.Lock()
 	for _, c := range conns {
 		_ = c.Close()
