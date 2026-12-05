@@ -147,12 +147,15 @@ func newRigWith(t *testing.T, cfg hostcfg.Config) *rig {
 	return r
 }
 
-// newCore makes a core over the rig's deps as Run starts one, its first reading taken
+// newCore makes a core over the rig's deps as recovery leaves one, its first reading taken
 func (r *rig) newCore() *Core {
 	c := NewCore(r.deps)
 	c.statusWait = 50 * time.Millisecond
 	c.readyWait = 100 * time.Millisecond
 	r.t.Cleanup(c.Close)
+	// the rig stands in for recovery, which adopts the live VMs and then opens admission
+	adoptAll(c)
+	c.EndRecovery()
 	c.refresh(r.clock())
 	return c
 }

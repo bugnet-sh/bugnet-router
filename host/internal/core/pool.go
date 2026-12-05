@@ -261,7 +261,7 @@ func (c *Core) teardownSlot(sl *slot) error {
 			}
 		}
 	}
-	if c.d.Detector != nil {
+	if c.d.Detector != nil && !sl.shared {
 		c.d.Detector.Forget(sl.n)
 	}
 	return errors.Join(errs...)

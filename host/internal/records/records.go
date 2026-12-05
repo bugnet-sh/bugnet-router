@@ -109,6 +109,8 @@ type Store struct {
 	vms, tmp string
 	// afterTemp, set by tests, stops Put after the temp write as a crash would
 	afterTemp func() error
+	// beforeRead, set by tests, runs between All's listing and its read of each record
+	beforeRead func(name string)
 }
 
 // Open makes <dir>/vms and <dir>/vms.tmp at 0700 and clears temp files an earlier run left
@@ -232,13 +234,81 @@ func (s *Store) All() ([]Record, error) {
 		if !ok || !idRE.MatchString(id) {
 			continue
 		}
+		if s.beforeRead != nil {
+			s.beforeRead(e.Name())
+		}
 		r, err := read(filepath.Join(s.vms, e.Name()))
+		// a tombstone Prune took after the listing is no record now (R38)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, r)
 	}
 	slices.SortFunc(out, func(a, b Record) int { return strings.Compare(a.ID, b.ID) })
+	return out, nil
+}
+
+// slotFileRE is a pooled slot's status or error file, its slot's name between the two parts
+var slotFileRE = regexp.MustCompile(`^slot-([a-z0-9][a-z0-9-]{0,63})\.(exit|err)$`)
+
+// RemoveSlotFiles removes the files of every pooled slot a stopped core left and names the slots
+func (s *Store) RemoveSlotFiles() ([]string, error) {
+	es, err := os.ReadDir(s.vms)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range es {
+		m := slotFileRE.FindStringSubmatch(e.Name())
+		if m == nil {
+			continue
+		}
+		err := os.Remove(filepath.Join(s.vms, e.Name()))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return out, err
+		}
+		if !slices.Contains(out, m[1]) {
+			out = append(out, m[1])
+		}
+	}
+	if len(out) > 0 {
+		return out, syncDir(s.vms)
+	}
+	return out, nil
+}
+
+// vmFileRE is a VM's waiter status or error file, its id before the dot
+var vmFileRE = regexp.MustCompile(`^(vm-[0-9a-f]{20})\.(exit|err)$`)
+
+// RemoveStrayFiles removes the waiter files of VMs that have no record and names the VMs
+func (s *Store) RemoveStrayFiles() ([]string, error) {
+	es, err := os.ReadDir(s.vms)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range es {
+		m := vmFileRE.FindStringSubmatch(e.Name())
+		if m == nil {
+			continue
+		}
+		if _, err := os.Lstat(s.path(m[1])); !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		err := os.Remove(filepath.Join(s.vms, e.Name()))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return out, err
+		}
+		if !slices.Contains(out, m[1]) {
+			out = append(out, m[1])
+		}
+	}
+	if len(out) > 0 {
+		return out, syncDir(s.vms)
+	}
 	return out, nil
 }
 

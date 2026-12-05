@@ -107,7 +107,7 @@ func (c *Core) settle(v *vm) error {
 		return err
 	}
 	// the number is free only once the disk says the slot was freed, so recovery never takes it
-	if v.slot != nil {
+	if v.slot != nil && !v.slot.shared {
 		delete(c.held, v.slot.n)
 	}
 	delete(c.tombs, v.id)

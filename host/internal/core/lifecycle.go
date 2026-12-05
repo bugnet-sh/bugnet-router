@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -100,6 +99,8 @@ type slot struct {
 	bound bool
 	// made is what a build made so far, which a teardown removes
 	made struct{ netns, jail, files, scope bool }
+	// shared is an earlier VM's slot whose number a later VM holds, its netns that VM's
+	shared bool
 }
 
 // vmmLeaf is the group Firecracker runs in, which way C's copy and kvm-pit join (R27)
@@ -182,7 +183,11 @@ type Core struct {
 	// helperGroups are helpers' groups a Close left, each sweep removes them again
 	helperGroups map[string]bool
 	// tombs are ended VMs whose tombstone the disk has not taken yet, each sweep writes them
-	tombs        map[string]*vm
+	tombs map[string]*vm
+	// recordHolds names the record each number is held for until recovery adopts or ends it
+	recordHolds map[int]string
+	// holds are the checks that keep admission closed until they pass (spec 3.11)
+	holds        map[string]func() error
 	usedMiB      int64
 	useErr       error
 	templatesMiB int64
@@ -219,7 +224,7 @@ type Core struct {
 	closed  sync.Once
 }
 
-// NewCore makes the core over d, arming nothing until Run or a sweep
+// NewCore makes the core over d, cordoned and holding every recorded slot until recovery ran
 func NewCore(d CoreDeps) *Core {
 	testSleep := d.Sleep
 	if d.Now == nil {
@@ -241,35 +246,21 @@ func NewCore(d CoreDeps) *Core {
 		pool: map[string][]*slot{}, building: map[string]int{}, cordons: map[string]string{},
 		devSources: map[netip.Addr]time.Time{}, cuts: map[string]string{},
 		cutAt: map[string]time.Time{}, tombs: map[string]*vm{}, closing: make(chan struct{}),
-		helperGroups: map[string]bool{},
+		helperGroups: map[string]bool{}, recordHolds: map[int]string{},
+		holds: map[string]func() error{},
 		// admission refuses until the first sweep read real use and the templates (R26)
 		useErr: errNotRead, templatesErr: errNotRead}
 	if d.Facts != nil {
 		c.bootID, _ = d.Facts.BootID()
 	}
-	c.adoptAll()
+	// no create and no pooled slot until recovery adopted or ended every record (R38)
+	c.cordons[cordonRecovery] = "recovery has not finished"
+	c.holdRecorded()
 	return c
 }
 
 // errNotRead is a part of the host reading no sweep read yet
 var errNotRead = errors.New("not read since the core started")
-
-// adoptAll takes on this boot's running or degraded VMs whose VMM runs, recovery the rest (S26)
-func (c *Core) adoptAll() {
-	all, err := c.d.Records.All()
-	if err != nil {
-		c.note("adopt", err)
-		return
-	}
-	for _, r := range all {
-		if r.State != records.StateRunning && r.State != records.StateDegraded {
-			continue
-		}
-		if err := c.Adopt(r); err != nil {
-			c.note("adopt "+r.ID, err)
-		}
-	}
-}
 
 // Adopt takes on an earlier core's VM by pid and start time and arms it as a create does (3.11)
 func (c *Core) Adopt(r records.Record) error {
@@ -279,29 +270,19 @@ func (c *Core) Adopt(r records.Record) error {
 		return fmt.Errorf("VM %s has no size %q", r.ID, r.Size)
 	case c.bootID == "" || r.HostBootID != c.bootID:
 		return fmt.Errorf("VM %s is of boot %q, not this one", r.ID, r.HostBootID)
-	case r.PID <= 0 || r.Jail == "" || r.Cgroup == "" || r.ThinID == 0:
-		return fmt.Errorf("VM %s lacks its process, jail, scope or disk", r.ID)
+	case r.PID <= 0 || r.Jail == "" || r.Cgroup == "" || r.ThinID == 0 || r.SlotAt.IsZero() ||
+		!r.SlotFreedAt.IsZero():
+		return fmt.Errorf("VM %s lacks its process, jail, scope, disk or slot", r.ID)
 	}
-	name := filepath.Base(filepath.Dir(r.Jail))
-	fc := c.cfg.Firecracker
-	ns := netslot.New(r.Slot, c.cfg.Admission.MaxVMs)
-	ns.UID = r.UID
-	scope := cgroup.VMScope(name, cgroup.LimitsFor(size,
-		c.cfg.Admission.OverheadFor(size.MemoryMiB), c.cfg.IO))
-	spec := jail.Spec{ID: name, UID: r.UID, GID: r.UID,
-		ChrootBase: filepath.Join(fc.JailDir, name), NetNS: ns.NS,
-		ParentCgroup: waiter.VMMCgroup(scope), ExecFile: filepath.Join(fc.Dir, "firecracker")}
-	if err := spec.Check(); err != nil || spec.Root() != r.Jail || scope.Rel() != r.Cgroup {
-		return fmt.Errorf("VM %s's jail %s and scope %s are not a slot's: %v", r.ID, r.Jail,
-			r.Cgroup, err)
-	}
-	dir, pid, err := c.d.Jails.Open(spec)
+	sl, err := c.recordedSlot(r, size)
 	if err != nil {
 		return err
 	}
-	sl := &slot{n: r.Slot, name: name, size: size, net: ns, spec: spec, scope: scope, dir: dir,
-		pid: pid, bound: true}
-	sl.made.netns, sl.made.jail, sl.made.files, sl.made.scope = true, true, true, true
+	dir, pid, err := c.d.Jails.Open(sl.spec)
+	if err != nil {
+		return err
+	}
+	sl.dir, sl.pid = dir, pid
 	start, err := c.d.Waiters.StartTime(pid)
 	if err == nil && (pid != r.PID || start != r.PIDStartTime) {
 		err = fmt.Errorf("VM %s's jail holds pid %d of start %d, the record names %d of %d",
@@ -329,7 +310,9 @@ func (c *Core) Adopt(r records.Record) error {
 	}
 	v.readyOnce.Do(func() { close(v.ready) })
 	c.mu.Lock()
-	if c.vms[r.ID] != nil || c.held[r.Slot] {
+	// the number is free, or held for this record alone since the core started (R38)
+	if c.vms[r.ID] != nil || c.tombs[r.ID] != nil ||
+		(c.held[r.Slot] && c.recordHolds[r.Slot] != r.ID) {
 		c.mu.Unlock()
 		cancel()
 		_ = dir.Close()
@@ -341,6 +324,7 @@ func (c *Core) Adopt(r records.Record) error {
 		return fmt.Errorf("VM %s or slot %d is held already", r.ID, r.Slot)
 	}
 	c.vms[r.ID], c.held[r.Slot] = v, true
+	delete(c.recordHolds, r.Slot)
 	c.mu.Unlock()
 	c.arm(v)
 	c.watch(v)
