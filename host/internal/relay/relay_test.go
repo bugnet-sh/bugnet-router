@@ -1072,7 +1072,7 @@ func TestRelayRefusesPastItsShare(t *testing.T) {
 	t.Cleanup(g.open)
 	// each request carries a 100 KiB cookie, so a VM's share holds three and the relay five
 	cookie := "jar=" + strings.Repeat("c", 100<<10)
-	one := int64(requestCost + len(cookie) + 8*fieldCost)
+	one := int64(requestCost + downloadCost + len(cookie) + 8*fieldCost)
 	held := newBudget(5*one+one/2, 3*one+one/2)
 	front := httptest.NewServer(newHandler(rc, toGate(gate), held))
 	t.Cleanup(front.Close)
@@ -1156,7 +1156,7 @@ func TestGateAnswerJoinsTheCharge(t *testing.T) {
 	}))
 	t.Cleanup(gate.Close)
 	// the share takes a request and a small answer, not an answer of 200 KiB
-	held := newBudget(1<<30, requestCost+64<<10)
+	held := newBudget(1<<30, requestCost+downloadCost+64<<10)
 	front := httptest.NewServer(newHandler(rc, toGate(gate), held))
 	t.Cleanup(front.Close)
 	for path, want := range map[string]int{"/small": 200, "/big": 503} {
@@ -1278,7 +1278,7 @@ func TestGateAnswerLinesJoinTheCharge(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := newScriptGate(t, answer)
-			held := newBudget(1<<30, requestCost+256<<10)
+			held := newBudget(1<<30, requestCost+downloadCost+256<<10)
 			front := httptest.NewServer(newHandler(rc, g.dial, held))
 			t.Cleanup(front.Close)
 			q, _ := http.NewRequest(http.MethodGet, front.URL+"/x", nil)
@@ -1827,7 +1827,7 @@ func TestRequestFieldsJoinTheCharge(t *testing.T) {
 	gate := httptest.NewServer(okGate)
 	t.Cleanup(gate.Close)
 	// 300 short fields are 3 KiB on the wire, which a charge by the bytes alone lets through
-	held := newBudget(1<<30, requestCost+100<<10)
+	held := newBudget(1<<30, requestCost+downloadCost+100<<10)
 	front := httptest.NewServer(newHandler(rc, toGate(gate), held))
 	t.Cleanup(front.Close)
 	for fields, want := range map[int]int{20: http.StatusOK, 300: http.StatusServiceUnavailable} {
@@ -1851,7 +1851,7 @@ func TestRequestFieldsJoinTheCharge(t *testing.T) {
 }
 
 func TestShareHoldsTheEdgesRequests(t *testing.T) {
-	// the edge's 96 requests, each a 64 KiB header of 20 lines, its answer 2 KiB of 20 lines
+	// the edge's 64 requests in flight, each a 64 KiB header of 20 lines, its answer 2 KiB of 20
 	h := http.Header{}
 	for i := range 20 {
 		h.Set(fmt.Sprintf("K%d", i), strings.Repeat("v", 64<<10/20))
@@ -1859,9 +1859,15 @@ func TestShareHoldsTheEdgesRequests(t *testing.T) {
 	q := &http.Request{Method: http.MethodGet, RequestURI: "/", Proto: "HTTP/1.1",
 		Host: "h1.hosts.bugnet.sh", Header: h}
 	// an answer holds its parse's share until Go has its header, here with 10 commas in it
-	one := requestCost + requestBytes(q) + answerParse*2<<10 + (20+10)*fieldCost
-	if 96*one > vmBudget {
-		t.Errorf("96 requests of %d bytes each pass a VM's share of %d", one, vmBudget)
+	answer := int64(answerParse*2<<10 + (20+10)*fieldCost)
+	one := requestCost + downloadCost + requestBytes(q) + answer
+	// beside them two WebSockets of a dev server, each with a 4 KiB header
+	ws := &http.Request{Method: http.MethodGet, RequestURI: "/hmr", Proto: "HTTP/1.1",
+		Host: "h1.hosts.bugnet.sh", Header: http.Header{"Cookie": {strings.Repeat("c", 4<<10)}}}
+	sock := requestCost + downloadCost + uploadCost + requestBytes(ws) + answer
+	if 64*one+2*sock > vmBudget {
+		t.Errorf("64 requests of %d bytes and 2 WebSockets of %d pass a VM's share of %d", one,
+			sock, vmBudget)
 	}
 }
 

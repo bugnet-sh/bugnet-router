@@ -230,6 +230,26 @@ func TestRelayUnitLive(t *testing.T) {
 		}
 		t.Errorf("the relay's journal lacks %q\n%s", want, out)
 	})
+	t.Run("fixes the buffers of its sockets", func(t *testing.T) {
+		c, err := tls.Dial("tcp4", listen, &tls.Config{RootCAs: pool, ServerName: liveName})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		// the relay accepts the connection once its handshake is done, so ss can see it now
+		port := strconv.Itoa(c.LocalAddr().(*net.TCPAddr).Port)
+		// the kernel doubles the relay's buffer of 128 KiB, and the accepted socket inherits it
+		const want = "rb262144"
+		for _, args := range [][]string{
+			{"-Htlmn", "sport = :443"},
+			{"-Htmn", "state", "established", "sport = :443 and dport = :" + port},
+		} {
+			out, err := exec.Command("ss", args...).CombinedOutput()
+			if err != nil || !bytes.Contains(out, []byte(want)) {
+				t.Errorf("ss %s shows no %s: %v\n%s", strings.Join(args, " "), want, err, out)
+			}
+		}
+	})
 	t.Run("refuses a bad token and a gone VM", func(t *testing.T) {
 		other, _ := liveToken(t)
 		if resp := send(t, liveVM, other); resp.StatusCode != http.StatusForbidden ||

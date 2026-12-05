@@ -156,6 +156,112 @@ func TestBackstopRefusesNewRequests(t *testing.T) {
 	}
 }
 
+// TestBackstopRefusesACharge checks the backstop at each charge, past the request's first check
+func TestBackstopRefusesACharge(t *testing.T) {
+	rc, tokA, _ := twoVMs(t)
+	const line = 100 << 20
+	var used atomic.Int64
+	newHeld := func() *budget {
+		held := newBudget(1<<30, 1<<30)
+		held.mem = newBackstop(func() (int64, int64, string) { return used.Load(), line, "a test" },
+			time.Now, func() {})
+		return held
+	}
+	send := func(t *testing.T, url string) (*http.Response, string) {
+		t.Helper()
+		q, _ := http.NewRequest(http.MethodGet, url+"/x", nil)
+		q.Header.Set(HeaderVM, vmA)
+		q.Header.Set(HeaderToken, tokA)
+		resp, err := http.DefaultClient.Do(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, string(b)
+	}
+	refused := func(t *testing.T, resp *http.Response, text string) {
+		t.Helper()
+		if resp.StatusCode != http.StatusServiceUnavailable || text != errMemoryFull.Error()+"\n" ||
+			resp.Header.Get("Bugnet-Gate-Response") != "" {
+			t.Errorf("past the line a charge gave %d %q %v, want 503 %q", resp.StatusCode, text,
+				resp.Header, errMemoryFull)
+		}
+	}
+	t.Run("the request's own", func(t *testing.T) {
+		// the memory sits under the line as the request starts, and its charge would pass it
+		used.Store(line - 1<<10)
+		var hits atomic.Int64
+		gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+			hits.Add(1)
+			okGate(w, q)
+		}))
+		t.Cleanup(gate.Close)
+		held := newHeld()
+		front := httptest.NewServer(newHandler(rc, toGate(gate), held))
+		t.Cleanup(front.Close)
+		lookups := rc.b.count("lookup")
+		resp, text := send(t, front.URL)
+		refused(t, resp, text)
+		if n := rc.b.count("lookup") - lookups; n != 0 || hits.Load() != 0 || held.usedNow() != 0 {
+			t.Errorf("the refused request asked the core %d times, reached the gate %d times and "+
+				"holds %d bytes", n, hits.Load(), held.usedNow())
+		}
+	})
+	t.Run("a gate's answer", func(t *testing.T) {
+		used.Store(0)
+		g := newScriptGate(t, "HTTP/1.1 200 OK\r\nBugnet-Gate-Response: 1\r\n"+
+			"Content-Length: 2\r\n\r\nok")
+		g.release = make(chan struct{})
+		held := newHeld()
+		front := httptest.NewServer(newHandler(rc, g.dial, held))
+		t.Cleanup(front.Close)
+		type answer struct {
+			resp *http.Response
+			text string
+		}
+		got := make(chan answer, 1)
+		go func() {
+			resp, text := send(t, front.URL)
+			got <- answer{resp, text}
+		}()
+		waitFor(t, "the request at the gate", func() bool { return g.heads.Load() == 1 })
+		// the memory passes the line while the gate thinks, and the next charge reads it anew
+		used.Store(line)
+		time.Sleep(2 * memoryEvery)
+		close(g.release)
+		a := <-got
+		refused(t, a.resp, a.text)
+		waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	})
+}
+
+func TestBackstopCountsTheChargesTaken(t *testing.T) {
+	const line = 1 << 20
+	b := newBudget(1<<30, 20<<10)
+	b.mem = newBackstop(func() (int64, int64, string) { return line - 30<<10, line, "a test" },
+		time.Now, func() {})
+	if err := b.take(vmA, 25<<10); err != errVMFull {
+		t.Fatalf("a charge past a's share gave %v", err)
+	}
+	// the refused charge never reaches the backstop, so it leaves room for one the budget takes
+	if err := b.take(vmB, 20<<10); err != nil {
+		t.Errorf("b's charge under the line after a's refusal gave %v", err)
+	}
+	if err := b.take("", 20<<10); err != errMemoryFull {
+		t.Errorf("a second charge past the line gave %v", err)
+	}
+}
+
+// unitSource reads a cgroup of the unit's size, else Go's own count, so no machine's limit decides
+func unitSource() func() (int64, int64, string) {
+	src := newMemorySource(selfCgroup, cgroupRoot)
+	if _, line, _ := src.read(); line == memoryMax-memoryMargin {
+		return src.read
+	}
+	return memorySource{}.read
+}
+
 func TestMemorySourceReadsItsCgroup(t *testing.T) {
 	dir := t.TempDir()
 	proc := filepath.Join(dir, "cgroup")
@@ -490,8 +596,7 @@ func TestBackstopHoldsTheCloseWaitAlone(t *testing.T) {
 	rc, tokA, _ := twoVMs(t)
 	g := newScriptGate(t, s.answer)
 	held := newBudget(1<<40, 1<<40)
-	held.mem = newBackstop(newMemorySource(selfCgroup, cgroupRoot).read, time.Now,
-		debug.FreeOSMemory)
+	held.mem = newBackstop(unitSource(), time.Now, debug.FreeOSMemory)
 	addr, cfg := relayConfig(t, newHandler(rc, g.dial, held))
 	req := s.request(vmA, tokA)
 	waitFor(t, "Go's close wait to empty", func() bool { return inCloseWait() == 0 })
@@ -560,7 +665,7 @@ func TestConnectionHoldsItsChargeUntilGoLetsGo(t *testing.T) {
 	if resp := send("/x"); resp.StatusCode != http.StatusOK || resp.Close {
 		t.Fatalf("a short request gave %d, closing %v", resp.StatusCode, resp.Close)
 	}
-	waitFor(t, "the idle connection's charge", func() bool { return held.usedNow() == connCost })
+	waitFor(t, "the idle connection's charge", func() bool { return held.usedNow() == idleCost })
 	held.mu.Lock()
 	if len(held.byVM) != 0 {
 		t.Errorf("an idle connection holds %v of the VMs' shares", held.byVM)
