@@ -44,6 +44,8 @@ type Option func(*options)
 type options struct {
 	// packages are the packages sold, each held to check 8 at each new HF price
 	packages []catalog.Package
+	// sweepOnly builds a provider out of providers, which a sweep reaches but nothing places on
+	sweepOnly bool
 }
 
 // WithPackages names the packages sold, so a new HF price that fails check 8 logs an error
@@ -106,7 +108,7 @@ func build(cfg config.Config, name string, vk valkey.Client, o options) (
 		}
 		return adapter(boxd.New(boxdOptions(cfg, key)))
 	case "e2b":
-		return adapter(buildE2B(cfg, cfg.ProviderKeys["e2b"]))
+		return adapter(buildE2B(cfg, cfg.ProviderKeys["e2b"], !o.sweepOnly))
 	case "koyeb":
 		return adapter(buildKoyeb(cfg, cfg.ProviderKeys["koyeb"]))
 	case "boat":
@@ -184,13 +186,13 @@ func Runners(cfg config.Config, reg *provider.Registry) (map[string][]byte, erro
 	return out, nil
 }
 
-// buildE2B builds E2B from its settings, an adapter without templates is never a candidate
-func buildE2B(c config.Config, key string) (*e2b.Provider, error) {
+// buildE2B builds E2B from its settings, warning when one that places has no templates to place on
+func buildE2B(c config.Config, key string, places bool) (*e2b.Provider, error) {
 	if key == "" {
 		return nil, errors.New("e2b needs E2B_API_KEY")
 	}
 	opts := e2bOptions(c, key)
-	if len(opts.Templates) == 0 {
+	if places && len(opts.Templates) == 0 {
 		slog.Warn("e2b has no templates and is never a candidate, set e2b.templates")
 	}
 	p, err := e2b.New(opts)

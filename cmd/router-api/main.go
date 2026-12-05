@@ -158,7 +158,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg config.Config, read vkinfo
 	if err != nil {
 		return err
 	}
-	// A sweep reaches a provider a deploy dropped while the settings can still build its adapter
+	// Only router-worker's watch runs FailStuck's sweep, so the saga here builds nothing through it
 	unlisted := providers.NewUnlisted(cfg, vk, tel)
 	defer func() { _ = unlisted.Close() }()
 	if err := api.CheckHooks(cfg.Hooks, cfg.HookSecrets, reg); err != nil {

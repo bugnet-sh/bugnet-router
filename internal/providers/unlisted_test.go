@@ -68,8 +68,42 @@ func TestUnlistedCloseStopsWhatItBuilt(t *testing.T) {
 	if !testenv.GoroutinesGone(started) {
 		t.Error("lium's listing loop still runs after Close")
 	}
-	if p, err := u.Get("e2b"); err == nil {
-		t.Errorf("e2b after Close: %v, want a refusal", p)
+	// Neither the adapter built before Close nor a new one comes back after it
+	for _, name := range []string{"lium", "e2b"} {
+		if p, err := u.Get(name); err == nil || !strings.Contains(err.Error(), "closed") {
+			t.Errorf("%s after Close: %v, %v, want a refusal", name, p, err)
+		}
+	}
+	if running(started) {
+		t.Error("a Get after Close built lium again")
+	}
+}
+
+// TestUnlistedE2BAsksForNoTemplates builds a dropped E2B without asking to set its templates
+func TestUnlistedE2BAsksForNoTemplates(t *testing.T) {
+	logs := captureLogs(t)
+	cfg := load(t, `providers = ["local"]
+[local]
+enabled = true
+root = "`+t.TempDir()+`"
+runner = "/opt/bugnet-run"
+hourly_micros = 2500
+`, map[string]string{"e2b": "e2b_test"})
+	u := providers.NewUnlisted(cfg, nil, nil)
+	t.Cleanup(func() { _ = u.Close() })
+	if p, err := u.Get("e2b"); err != nil || p.Name() != "e2b" {
+		t.Fatalf("e2b: %v, %v, want its adapter", p, err)
+	}
+	if got := logs.String(); strings.Contains(got, "e2b.templates") {
+		t.Errorf("a sweep's E2B asks to set its templates:\n%s", got)
+	}
+	// A listed E2B without templates still warns, TestBuildE2BDefaults has the line
+	cfg.Providers = []string{"e2b"}
+	if _, err := providers.Build(cfg, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := logs.String(); !strings.Contains(got, "set e2b.templates") {
+		t.Errorf("a listed E2B without templates did not warn:\n%s", got)
 	}
 }
 

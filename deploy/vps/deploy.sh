@@ -13,9 +13,6 @@
 #                                                 allowed_shared_hosts from it, then roll router-api
 #
 # Every step is idempotent and never prints a secret, and RUNBOOK.md is the order of operations
-# A deploy or x402-index --router refuses to drop a provider with live placements (spec 8.2)
-# The providers line of /etc/bugnet/deployed keeps each provider a router may still reach
-# A test sources this file for its functions
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -23,6 +20,7 @@ etc=/etc/bugnet
 keys=$etc/keys
 opt=/opt/bugnet
 certs_root=/var/lib/bugnet-certs
+# The deployed file, whose providers line keeps each provider a router may still reach
 deployed=$etc/deployed
 usage="usage: deploy.sh <version> <binaries dir> | keys <binaries dir> | mtls <dir> |
        mtls-host <vps dir> | x402-index [--router] <index.json>"
@@ -190,14 +188,27 @@ uptime_now() {
 	printf '%s\n' "$up"
 }
 
-# wait_drain sleeps out drain_wait from $1, an uptime_now reading, all of it when either read failed
-wait_drain() {
-	local now left=$drain_wait
+# drain_left prints the rest of drain_wait since $1, an uptime_now reading, or all if a read fails
+drain_left() {
+	local now
 	if [[ -n $1 ]] && now=$(uptime_now); then
-		left=$(awk -v since="$1" -v now="$now" -v wait="$drain_wait" \
-			'BEGIN { l = since + wait - now; if (l > 0) printf "%.3f\n", l }')
+		awk -v since="$1" -v now="$now" -v wait="$drain_wait" \
+			'BEGIN { l = since + wait - now; if (l > 0) printf "%.3f\n", l }'
+	elif ((drain_wait > 0)); then
+		printf '%s\n' "$drain_wait"
 	fi
-	[[ -z $left ]] || sleep "$left"
+}
+
+# and_list prints its arguments as one phrase, such as boat, boxd and e2b
+and_list() {
+	local out=$1
+	shift
+	while (($# > 1)); do
+		out+=", $1"
+		shift
+	done
+	(($# == 0)) || out+=" and $1"
+	printf '%s\n' "$out"
 }
 
 # last_providers prints the providers line of $deployed, one a line, nothing when the file or the
@@ -272,7 +283,7 @@ remember_providers() {
 	write_deployed "$cur" "$prev" "$1"
 }
 
-# guard_providers refuses the list $1 of file $2 when it drops a provider with live placements
+# guard_providers refuses list $1 of $2, config/router.toml when unset, if it drops a live provider
 guard_providers() {
 	local old p n what installed="" dropped=() file=${2:-config/router.toml}
 	# A failed deploy leaves a router on a provider only the providers line may still name
@@ -284,11 +295,12 @@ guard_providers() {
 	# Only a dropped provider is counted, so a rollback that drops none needs no database
 	((${#dropped[@]} > 0)) || return 0
 	[[ ! -f $etc/router.toml ]] || installed=$(providers_of "$etc/router.toml" | paste -sd' ' -)
+	# Without a provider the router can neither reach nor end its placements (spec 8.2)
 	for p in "${dropped[@]}"; do
 		what="$file drops provider $p, which"
 		# A provider the installed file lacks is there from the providers line alone
 		[[ " $installed " == *" $p "* ]] ||
-			what="provider $p, on the providers= line of $deployed but not in $file,"
+			what="provider $p, on the providers= line of $deployed but not in $etc/router.toml,"
 		n=$(live_placements "$p") ||
 			die "$what has live placements that cannot be counted, so nothing was changed"
 		((n == 0)) ||
@@ -852,18 +864,24 @@ cmd_deploy() {
 		die "check.sh failed, so the deploy failed. $version serves; to go back, run" \
 			"deploy.sh ${previous:-<old version>} with that version's bundle"
 	fi
-	local still=$listed p n placing="" all=() dropped=()
+	local still=$listed p n names left placing="" all=() dropped=()
 	read -ra all <<<"$wide"
 	for p in "${all[@]}"; do
 		[[ " $listed " == *" $p "* ]] || dropped+=("$p")
 	done
 	if ((${#dropped[@]} > 0)); then
-		# The old router-api takes starts until its stats feed shuts, statsWriteTimeout at most
-		# It abandons its placings shutdownTimeout after its HTTP drain, leaving their rows placing
-		# The placing rule keeps both, since each start it took has a row by the count
-		say "waiting until $drain_wait s after the roll, since a start the old router-api took" \
-			"may still land on ${dropped[*]}, which $version drops, then counting their placements"
-		wait_drain "$rolled"
+		# Each start the old router-api took has its row by the count, which the placing rule keeps
+		names=$(and_list "${dropped[@]}")
+		left=$(drain_left "$rolled")
+		if [[ -n $left ]]; then
+			say "waiting until $drain_wait s after the roll, since a start the old router-api" \
+				"took may still land on $names, which $version drops, then counting their" \
+				"placements"
+			sleep "$left"
+		else
+			say "counting the placements on $names, which $version drops, at once, since" \
+				"check.sh ran past $drain_wait s after the roll"
+		fi
 		# Placing is counted first, so a start leaving it before a live count shows in that count
 		placing=$(placing_placements) || placing=unknown
 	fi
@@ -1079,6 +1097,7 @@ main() {
 	esac
 }
 
+# A test sources this file for its functions, so main runs only when the file is executed
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
 	main "$@"
 fi

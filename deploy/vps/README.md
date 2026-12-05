@@ -228,28 +228,30 @@ its stop signal the old router-api first shuts its stats feed, for up to 10 s
 those seconds. A start it took tries candidates until the saga's 30 s placing budget runs out,
 unless the process exits first: after its HTTP drain it waits at most 20 s (`shutdownTimeout`)
 for its placings, then abandons them, and router-worker fails such a row once its heartbeat is
-60 s old. So the deploy says it is waiting, waits until 40 s have passed since the roll returned
-(read from `/proc/uptime`, which no clock step moves), counts the placements still `placing`, then
-counts each dropped provider. It keeps on the line, with a warning naming the provider and why,
-one that has a live placement or whose own count fails, and every one while any placement is
-still `placing` or when that count fails. The `placing` rule, not the 40 s, covers both the late
-start and the abandoned one: each start the old router-api accepted has its row by the count, and
-that row is `placing` or names its provider. The `placing` count comes first, so a start that
-leaves `placing` between the two counts shows in its provider's count. The next deploy that drops
-a kept provider counts it again. When nothing is dropped it waits for nothing, runs no query and
-never calls router-api, so a rollback works during a router-api outage. When router-worker fails
-an abandoned row, its sweep also reaches the attempt's provider out of `providers` while the
-installed settings can still build its adapter (boat, boxd and e2b need only their key in
-`router.env`), and otherwise logs an error naming the placement, the provider and the sandbox to
-delete by hand (router README, "Providers").
+60 s old. So the deploy says it is waiting and waits until 40 s have passed since the roll returned
+(read from `/proc/uptime`, which no clock step moves, and all 40 s when a reading fails), or says it
+counts at once when `check.sh` ran past that, then counts the placements still `placing`, then each
+dropped provider. It keeps on the line, with a warning naming the provider and why, one that has a
+live placement or whose own count fails, and every one while any placement is still `placing` or
+when that count fails. The `placing` rule, not the 40 s, covers both the late start and the
+abandoned one: each start the old router-api accepted has its row by the count, and that row is
+`placing` or names its provider. The `placing` count comes first, so a start that leaves `placing`
+between the two counts shows in its provider's count. The next deploy that drops a kept provider
+counts it again. When nothing is dropped it waits for nothing, runs no query and never calls
+router-api, so a rollback works during a router-api outage. When router-worker fails an abandoned
+row, its sweep also reaches the attempt's provider out of `providers` while the installed settings
+can still build its adapter (boat, boxd and e2b need only their key in `router.env`), and otherwise
+logs an error naming the placement, the provider and the sandbox to delete by hand, for each attempt
+that may have left one (router README, "Providers").
 `deploy.sh x402-index --router` runs the same guard from `/` before it changes a file: it compares
 the `router.toml` it would install, the installed one with its new `allowed_shared_hosts`, against
 the installed list and the `providers=` line, refuses while a provider only the line names has live
 placements, and leaves the line as it was. A refusal or count line for a provider that only the
-`providers=` line names says so. A count that fails, a `router.toml` with no `providers` list on one
-line (the router then serves its default list), a bundle entry or a `providers=` entry no provider
-name could be, also stops the deploy before any change. Only bundles from this change on carry the
-guard, so a rollback to an older bundle runs without it and writes no `providers=` line.
+`providers=` line names says so, and names `/etc/bugnet/router.toml`, the installed file that lacks
+it. A count that fails, a `router.toml` with no `providers` list on one line (the router then serves
+its default list), a bundle entry or a `providers=` entry no provider name could be, also stops the
+deploy before any change. Only bundles from this change on carry the guard, so a rollback to an
+older bundle runs without it and writes no `providers=` line.
 
 While `self` is in `providers`, the deploy also needs `SELF_HEARTBEAT_URL` in `router.env` and
 the router's pair for the self daemon, which `deploy.sh mtls-host` installs from the `vps`

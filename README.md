@@ -2133,11 +2133,15 @@ A placement left `placing` by a router that went away (a router-api that exited 
 placings ended) is failed by router-worker's watch, which then sweeps its sandboxes from every
 provider in `providers` and from the provider of each of its attempts that `providers` no longer
 lists, when the installed settings can still build that adapter (boat, boxd and e2b need only
-their key in the environment). router-worker builds such an adapter once, on first need, and
-keeps it until it exits. When it cannot build one, it logs `cannot sweep a provider out of
-providers` with the placement, the provider and the attempt's sandbox id (empty when the create
-never answered, the `placement` label still finds it), and a person deletes that sandbox by hand.
-So a dropped provider's key stays in the environment until its placements have ended.
+their key in the environment, and an e2b built so asks for no templates). router-worker builds
+such an adapter once, on first need, and keeps it until it exits. When it cannot build one, it
+logs `cannot sweep a provider out of providers` for each attempt there that may have left a
+sandbox: one with a sandbox id, one still `creating`, or one whose create had an unknown outcome
+(`outcome_unknown`). The line names the placement, the provider, the attempt's sandbox id (empty
+when the create never answered, the `placement` label still finds it), its state and its error
+code, and a person deletes that sandbox by hand. An attempt the provider refused with no sandbox
+id gets no line. So a dropped provider's key stays in the environment until its placements have
+ended.
 
 - `local` runs sandboxes as host directories and processes, for tests and development only.
 - `boxd` runs isolated boxd machines, with `BOXD_API_KEY`, `boxd.region` and `boxd.endpoint`.

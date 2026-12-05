@@ -1482,7 +1482,7 @@ func (s *Saga) FailStuck(ctx context.Context, id uuid.UUID, reason string) error
 // errNoUnlisted is why an attempt's provider out of the registry cannot be built
 var errNoUnlisted = errors.New("the router builds no provider outside its registry")
 
-// sweepable adds to the registry each undestroyed attempt's provider out of it that Unlisted builds
+// sweepable returns the registry's providers and those Unlisted builds for undestroyed attempts
 func (s *Saga) sweepable(id uuid.UUID, attempts []store.Attempt) []provider.Provider {
 	provs := s.d.Registry.Ordered()
 	added := map[string]bool{}
@@ -1493,9 +1493,7 @@ func (s *Saga) sweepable(id uuid.UUID, attempts []store.Attempt) []provider.Prov
 		}
 		p, err := s.unlisted(a.Provider)
 		if err != nil {
-			// A create that never answered left no id, and the placement label still finds it
-			s.d.Log.Error("cannot sweep a provider out of providers, delete its sandbox by hand",
-				"placement", id, "provider", a.Provider, "sandbox", a.SandboxID, "err", err)
+			s.askHandDelete(id, a, err)
 			continue
 		}
 		if !added[a.Provider] {
@@ -1504,6 +1502,23 @@ func (s *Saga) sweepable(id uuid.UUID, attempts []store.Attempt) []provider.Prov
 		}
 	}
 	return provs
+}
+
+// askHandDelete logs the sandbox a person deletes by hand, for an attempt that may have left one
+func (s *Saga) askHandDelete(id uuid.UUID, a store.Attempt, err error) {
+	if !mayHoldSandbox(a) {
+		return
+	}
+	// A create that never answered left no id, and the placement label still finds it
+	s.d.Log.Error("cannot sweep a provider out of providers, delete its sandbox by hand",
+		"placement", id, "provider", a.Provider, "sandbox", a.SandboxID, "state", a.State,
+		"error_code", a.ErrorCode, "err", err)
+}
+
+// mayHoldSandbox reports an attempt whose create may have left a sandbox at its provider
+func mayHoldSandbox(a store.Attempt) bool {
+	return a.SandboxID != "" || a.State == attemptCreating ||
+		a.ErrorCode == string(provider.CodeOutcomeUnknown)
 }
 
 // unlisted builds the provider name through Unlisted, refused when there is none

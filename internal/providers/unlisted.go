@@ -35,18 +35,19 @@ func NewUnlisted(cfg config.Config, vk valkey.Client, tel *telemetry.Telemetry) 
 	}
 }
 
-// Get returns the adapter of name built from the settings, the same answer every time
+// Get returns the adapter of name built from the settings, the same answer every time until Close
 func (u *Unlisted) Get(name string) (provider.Provider, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	// Close closed what it built, so neither a closed adapter nor a new one goes out after it
+	if u.closed {
+		return nil, errors.New("providers: the unlisted providers are closed")
+	}
 	if p, ok := u.built[name]; ok {
 		return p, nil
 	}
 	if err, ok := u.failed[name]; ok {
 		return nil, err
-	}
-	if u.closed {
-		return nil, errors.New("providers: the unlisted providers are closed")
 	}
 	p, err := u.build(name)
 	if err != nil {
@@ -62,7 +63,7 @@ func (u *Unlisted) build(name string) (provider.Provider, error) {
 	if slices.Contains(u.cfg.Providers, name) {
 		return nil, fmt.Errorf("providers: %s is in providers, so the registry holds it", name)
 	}
-	p, err := build(u.cfg, name, u.vk, options{})
+	p, err := build(u.cfg, name, u.vk, options{sweepOnly: true})
 	if err != nil {
 		return nil, fmt.Errorf("providers: %w", err)
 	}

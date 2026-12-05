@@ -150,11 +150,66 @@ func TestFailStuckLogsAnUnlistedProviderItCannotBuild(t *testing.T) {
 					errs = append(errs, l)
 				}
 			}
-			want := []string{"placement=" + p.ID.String(), "provider=gone", "sandbox=" + ref.ID}
+			want := []string{"placement=" + p.ID.String(), "provider=gone", "sandbox=" + ref.ID,
+				"state=creating", `error_code=""`}
 			if len(errs) != 1 || !containsAll(errs[0], want) {
 				t.Fatalf("want one error line naming %q, got %q:\n%s", want, errs, logs.String())
 			}
 		})
+	}
+}
+
+// TestFailStuckAsksAHandDeleteOnlyWhereASandboxMayBe skips an attempt whose create made nothing
+func TestFailStuckAsksAHandDeleteOnlyWhereASandboxMayBe(t *testing.T) {
+	a := newLocal(t, local.Options{Name: "a"})
+	logs := &syncBuffer{}
+	e := newEnvWith(t, func(d *saga.Deps) {
+		d.Log = slog.New(slog.NewTextHandler(logs, nil))
+	}, a)
+	p, _, err := e.store.CreatePlacement(t.Context(), store.NewPlacement{
+		HandleSHA256: []byte("stuck-handle"), OrderID: "order-stuck", PackageID: smallPkg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range []store.Attempt{
+		{Attempt: 1, Provider: "a", State: "failed", ErrorCode: "capacity", Error: "full"},
+		// A create the provider refused has no sandbox id and asks for no hand delete
+		{Attempt: 2, Provider: "boxd", State: "failed", ErrorCode: "capacity", Error: "full"},
+		{Attempt: 3, Provider: "e2b", State: "failed", ErrorCode: "outcome_unknown",
+			Error: "timeout"},
+		{Attempt: 4, Provider: "boat", State: "creating"},
+		{Attempt: 5, Provider: "koyeb", State: "failed", ErrorCode: "internal", Error: "boot",
+			SandboxID: "kb-1"},
+	} {
+		rec.PlacementID, rec.IdempotencyKey = p.ID, fmt.Sprintf("k%d", rec.Attempt)
+		if err := e.store.RecordAttempt(t.Context(), rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := e.saga.FailStuck(t.Context(), p.ID, saga.ReasonPlacingStalled); err != nil {
+		t.Fatalf("fail stuck: %v", err)
+	}
+	e.saga.Wait()
+	line := regexp.MustCompile(`(?m)^.*cannot sweep a provider out of providers.*$`)
+	got := line.FindAllString(logs.String(), -1)
+	want := map[string][]string{
+		"e2b":   {"sandbox=\"\"", "state=failed", "error_code=outcome_unknown"},
+		"boat":  {"sandbox=\"\"", "state=creating", `error_code=""`},
+		"koyeb": {"sandbox=kb-1", "state=failed", "error_code=internal"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("want %d hand-delete lines, got %q", len(want), got)
+	}
+	for name, fields := range want {
+		fields = append(fields, "placement="+p.ID.String(), "provider="+name)
+		if !slices.ContainsFunc(got, func(l string) bool { return containsAll(l, fields) }) {
+			t.Errorf("no hand-delete line naming %q in %q", fields, got)
+		}
+	}
+	if strings.Contains(logs.String(), "provider=boxd") {
+		t.Errorf("a create boxd refused asks for a hand delete:\n%s", logs.String())
 	}
 }
 
