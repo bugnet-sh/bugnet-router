@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/jail"
+	"github.com/bugnet-sh/bugnet-router/host/internal/records"
 )
 
 // The kinds of node the core makes in a jail and how it opens a pipe's read end
@@ -99,4 +101,31 @@ func pidStartTime(pid int) (uint64, error) {
 		return 0, fmt.Errorf("/proc/%d/stat is short", pid)
 	}
 	return strconv.ParseUint(f[19], 10, 64)
+}
+
+// dialVsock connects to the v.sock of the record's jail beneath jailDir, if its VMM holds it
+func dialVsock(ctx context.Context, jailDir string, rec records.Record) (*os.File, error) {
+	rel, err := jailRel(jailDir, rec.Jail)
+	if err != nil {
+		return nil, err
+	}
+	base, err := openDir(jailDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = base.Close() }()
+	// a jail folder belongs to its VM's uid, so no step below the jails folder may be a symlink
+	root, err := jail.OpenBeneath(base, rel, unix.O_PATH|unix.O_DIRECTORY)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	c, err := jail.Connect(ctx, root, jail.VsockSocket, rec.PID)
+	if err != nil {
+		return nil, err
+	}
+	// the core writes and reads nothing on it, the helper gets the only open copy
+	f, err := c.File()
+	_ = c.Close()
+	return f, err
 }

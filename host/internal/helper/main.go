@@ -37,25 +37,36 @@ const (
 func Main(vsock, core *os.File) int {
 	vc, cc, err := setup(vsock, core)
 	if err != nil {
+		if cc != nil {
+			refuseSetup(cc)
+		}
 		return 1
 	}
 	serve(vc, cc, time.Now)
 	return 0
 }
 
-// setup refuses root, takes both sockets, bounds the runtime and hardens the process
+// setup closes what it inherited, refuses root, takes both sockets and hardens the process
 func setup(vsock, core *os.File) (net.Conn, net.Conn, error) {
+	// fds 3 and 4 are the sockets, anything above came by mistake and stays out of the relay
+	inherited := closeInherited()
+	cc, err := fileConn(core)
+	if err != nil {
+		_ = vsock.Close()
+		return nil, nil, err
+	}
+	// cc goes back with every later failure, so the core hears why the call fails
+	if inherited != nil {
+		_ = vsock.Close()
+		return nil, cc, inherited
+	}
 	if os.Geteuid() == 0 || os.Getegid() == 0 {
-		return nil, nil, errors.New("helper: never as root")
+		_ = vsock.Close()
+		return nil, cc, errors.New("helper: never as root")
 	}
 	vc, err := fileConn(vsock)
 	if err != nil {
-		return nil, nil, err
-	}
-	cc, err := fileConn(core)
-	if err != nil {
-		_ = vc.Close()
-		return nil, nil, err
+		return nil, cc, err
 	}
 	debug.SetMemoryLimit(memoryLimit)
 	// A fixed count keeps the threads well under pids.max and stops the runtime's CPU-limit reads
@@ -63,10 +74,20 @@ func setup(vsock, core *os.File) (net.Conn, net.Conn, error) {
 	// Both sockets are pollable before the filter, which leaves no call to make them so
 	if err := harden(); err != nil {
 		_ = vc.Close()
-		_ = cc.Close()
-		return nil, nil, err
+		return nil, cc, err
 	}
 	return vc, cc, nil
+}
+
+// refuseSetup waits for the core's call, then fails it with FailSetup, so the core sees why
+func refuseSetup(cc net.Conn) {
+	defer func() { _ = cc.Close() }()
+	_ = cc.SetDeadline(time.Now().Add(callWait))
+	if _, err := envelope.Read(cc); err != nil {
+		return
+	}
+	_ = envelope.Write(cc, envelope.Envelope{Kind: envelope.KindFail,
+		Body: []byte{envelope.FailSetup}})
 }
 
 // fileConn turns an inherited socket into a connection whose deadlines work, closing the file

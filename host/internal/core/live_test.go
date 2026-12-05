@@ -3,7 +3,11 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +23,10 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+
+	hostv1 "github.com/bugnet-sh/bugnet-proto/gen/go/bugnet/host/v1"
+	"github.com/bugnet-sh/bugnet-proto/gen/go/bugnet/host/v1/hostv1connect"
 	"github.com/bugnet-sh/bugnet-run/agentwire"
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/abuse"
@@ -132,7 +141,7 @@ func liveCore(t *testing.T, share bool, sizes ...string) (*Core, hostcfg.Config)
 		Disks: testvm.Pool(t).Pool, Memory: SystemMemory{}, Cgroups: SystemCgroups{},
 		Templates: tpls, Host: hostReader{}, Jails: SystemJails{},
 		Waiters: SystemWaiters{Exe: exe}, VMMs: SystemVMMs{}, Slots: SystemSlots{},
-		Agents:   testvm.Agents{Exe: testvm.Exe(t), Parent: testvm.HelpersCgroup(t)},
+		Agents:   NewAgents(cfg, testvm.Exe(t), testvm.HelpersCgroup(t)),
 		Detector: abuse.New(cfg.Detector), Facts: liveFacts{}, Policy: policy,
 		Heartbeat: records.NewHeartbeat(filepath.Join(dir, "heartbeat")),
 		LogsDir:   filepath.Join(dir, "logs"), HelpersCgroup: testvm.HelpersCgroup(t),
@@ -154,7 +163,14 @@ func prodCaller(cfg hostcfg.Config) Caller {
 // liveCreate makes one VM of size through the core and ends it after the test
 func liveCreate(t *testing.T, c *Core, cfg hostcfg.Config, size string) records.Record {
 	t.Helper()
-	q := req("live-"+strconv.FormatInt(time.Now().UnixNano(), 36), size, 10*time.Minute)
+	return liveCreateFor(t, c, cfg, size, 10*time.Minute)
+}
+
+// liveCreateFor is liveCreate of a VM that lives life
+func liveCreateFor(t *testing.T, c *Core, cfg hostcfg.Config, size string,
+	life time.Duration) records.Record {
+	t.Helper()
+	q := req("live-"+strconv.FormatInt(time.Now().UnixNano(), 36), size, life)
 	q.ImageVersion = testvm.Version
 	start := time.Now()
 	rec, err := c.Create(context.Background(), prodCaller(cfg), q)
@@ -523,4 +539,498 @@ func TestATickHealsARunningVMHeldPaused(t *testing.T) {
 	if _, err := run(ctx, c, rec, "cat", "/proc/uptime"); err != nil {
 		t.Errorf("the healed VM runs nothing: %v", err)
 	}
+}
+
+// liveServer serves HostService over the live core on loopback, its self-client owning the VMs
+func liveServer(t *testing.T, c *Core) hostv1connect.HostServiceClient {
+	t.Helper()
+	return newHarnessWith(t, c, c.d.Records).streamClient(t, "self-client")
+}
+
+// execOut runs argv through the server and answers its stdout and exit code
+func execOut(ctx context.Context, cl hostv1connect.HostServiceClient, id string,
+	argv ...string) ([]byte, int32, error) {
+	stream, err := cl.Exec(ctx, connect.NewRequest(&hostv1.ExecRequest{Id: id, Argv: argv}))
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = stream.Close() }()
+	var out []byte
+	for stream.Receive() {
+		switch f := stream.Msg().GetFrame().(type) {
+		case *hostv1.ExecResponse_Stdout:
+			out = append(out, f.Stdout...)
+		case *hostv1.ExecResponse_ExitCode:
+			return out, f.ExitCode, nil
+		}
+	}
+	if err := stream.Err(); err != nil {
+		return out, 0, err
+	}
+	return out, 0, errors.New("the exec stream ended with no exit code")
+}
+
+// mustExec is execOut that fails the test on an error or a non-zero exit
+func mustExec(t *testing.T, cl hostv1connect.HostServiceClient, id string,
+	argv ...string) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	out, code, err := execOut(ctx, cl, id, argv...)
+	if err != nil || code != 0 {
+		t.Fatalf("%v exited %d: %v\n%s", argv, code, err, out)
+	}
+	return out
+}
+
+// helpers lists the groups of the helpers running under the test's helpers group
+func helpers(t *testing.T) []string {
+	t.Helper()
+	es, err := os.ReadDir(testvm.HelpersCgroup(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range es {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "helper-") {
+			out = append(out, filepath.Join(testvm.HelpersCgroup(t), e.Name()))
+		}
+	}
+	return out
+}
+
+// socketInodes lists the socket inodes a process holds, as its fd links name them
+func socketInodes(t *testing.T, pid string) map[string]bool {
+	t.Helper()
+	dir := "/proc/" + pid + "/fd"
+	es, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for _, e := range es {
+		if link, err := os.Readlink(filepath.Join(dir, e.Name())); err == nil &&
+			strings.HasPrefix(link, "socket:") {
+			out[link] = true
+		}
+	}
+	return out
+}
+
+func TestCoreConnectsAndPassesFD(t *testing.T) {
+	c, cfg := liveCore(t, true, "canary")
+	rec := liveCreate(t, c, cfg, "canary")
+	cl := liveServer(t, c)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	stream, err := cl.Exec(ctx, connect.NewRequest(&hostv1.ExecRequest{Id: rec.ID,
+		Argv: []string{"sh", "-c", "echo up; exec sleep 600"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.Close() }()
+	if !stream.Receive() || string(stream.Msg().GetStdout()) != "up\n" {
+		t.Fatalf("the exec sent %v: %v", stream.Msg(), stream.Err())
+	}
+	groups := helpers(t)
+	if len(groups) != 1 {
+		t.Fatalf("%d helpers run for one call", len(groups))
+	}
+	procs, err := os.ReadFile(filepath.Join(groups[0], "cgroup.procs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := strings.TrimSpace(string(procs))
+	st, err := os.ReadFile("/proc/" + pid + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := strconv.Itoa(cfg.Firecracker.HelperUIDBase + rec.Slot)
+	if !strings.Contains(string(st), "\nUid:\t"+uid+"\t"+uid+"\t"+uid+"\t"+uid+"\n") {
+		t.Errorf("the helper does not run as slot %d's helper uid %s", rec.Slot, uid)
+	}
+	// the helper holds the v.sock connection and its socket pair end, the core neither of them
+	theirs, ours := socketInodes(t, pid), socketInodes(t, "self")
+	if len(theirs) < 2 {
+		t.Errorf("the helper holds %d sockets, want the vsock one and its pair end", len(theirs))
+	}
+	for s := range theirs {
+		if ours[s] {
+			t.Errorf("the core holds the helper's %s too", s)
+		}
+	}
+	cancel()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(helpers(t)) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the helper outlived its cancelled call")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestEveryCallOnARealVM(t *testing.T) {
+	c, cfg := liveCore(t, true, "canary")
+	rec := liveCreate(t, c, cfg, "canary")
+	cl := liveServer(t, c)
+	ctx := context.Background()
+
+	t.Run("exec binary stdout exact", func(t *testing.T) {
+		out := mustExec(t, cl, rec.ID, "sh", "-c",
+			"head -c 3145728 /dev/urandom | tr '\\n' x | tee /root/blob")
+		sum := mustExec(t, cl, rec.ID, "sha256sum", "/root/blob")
+		got := sha256.Sum256(out)
+		if len(out) != 3<<20 || !strings.HasPrefix(string(sum), hex.EncodeToString(got[:])) {
+			t.Fatalf("%d bytes came with sha256 %x, the guest's file reads %s", len(out), got,
+				sum)
+		}
+	})
+	t.Run("exec exit and refusal", func(t *testing.T) {
+		if _, code, err := execOut(ctx, cl, rec.ID, "sh", "-c", "exit 7"); err != nil ||
+			code != 7 {
+			t.Errorf("exit 7 came back %d: %v", code, err)
+		}
+		_, _, err := execOut(ctx, cl, rec.ID, "no-such-command")
+		if _, code := refusal(t, err); code != hostv1.RefusalCode_REFUSAL_CODE_INVALID {
+			t.Errorf("a missing command answered %v", err)
+		}
+	})
+	body := make([]byte, 1000)
+	if _, err := rand.Read(body); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("write, stat, read and list", func(t *testing.T) {
+		if _, err := cl.WriteFile(ctx, connect.NewRequest(&hostv1.WriteFileRequest{
+			Id: rec.ID, Path: "/root/w/sub/f", Data: body, Mode: 0o640})); err != nil {
+			t.Fatal(err)
+		}
+		st, err := cl.StatFile(ctx, connect.NewRequest(&hostv1.StatFileRequest{Id: rec.ID,
+			Path: "/root/w/sub/f"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e := st.Msg.GetEntry(); e.GetSize() != 1000 || !e.GetRegular() ||
+			e.GetMode()&0o777 != 0o640 || e.GetModified().AsTime().IsZero() {
+			t.Errorf("the stat answered %v", e)
+		}
+		rd, err := cl.ReadFile(ctx, connect.NewRequest(&hostv1.ReadFileRequest{Id: rec.ID,
+			Path: "/root/w/sub/f", Offset: 100, Length: 200}))
+		if err != nil || !bytes.Equal(rd.Msg.GetData(), body[100:300]) || rd.Msg.GetEof() {
+			t.Errorf("a read of 200 at 100 answered %d bytes eof %v: %v",
+				len(rd.Msg.GetData()), rd.Msg.GetEof(), err)
+		}
+		rd, err = cl.ReadFile(ctx, connect.NewRequest(&hostv1.ReadFileRequest{Id: rec.ID,
+			Path: "/root/w/sub/f", Offset: 900, Length: 200}))
+		if err != nil || !bytes.Equal(rd.Msg.GetData(), body[900:]) || !rd.Msg.GetEof() {
+			t.Errorf("a read to the end answered %d bytes eof %v: %v",
+				len(rd.Msg.GetData()), rd.Msg.GetEof(), err)
+		}
+		ls, err := cl.ListFiles(ctx, connect.NewRequest(&hostv1.ListFilesRequest{Id: rec.ID,
+			Path: "/root/w", Depth: 2, Limit: 10}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var paths []string
+		for _, e := range ls.Msg.GetEntries() {
+			paths = append(paths, e.GetPath())
+		}
+		if !slices.Equal(paths, []string{"/root/w/sub", "/root/w/sub/f"}) ||
+			ls.Msg.GetTruncated() {
+			t.Errorf("the list answered %q truncated %v", paths, ls.Msg.GetTruncated())
+		}
+		_, err = cl.StatFile(ctx, connect.NewRequest(&hostv1.StatFileRequest{Id: rec.ID,
+			Path: "/root/none"}))
+		if _, code := refusal(t, err); code != hostv1.RefusalCode_REFUSAL_CODE_NOT_FOUND {
+			t.Errorf("a missing path answered %v", err)
+		}
+	})
+	t.Run("open reader from an offset", func(t *testing.T) {
+		blob := mustExec(t, cl, rec.ID, "cat", "/root/blob")
+		stream, err := cl.OpenReader(ctx, connect.NewRequest(&hostv1.OpenReaderRequest{
+			Id: rec.ID, Path: "/root/blob", Offset: 1000}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = stream.Close() }()
+		if !stream.Receive() || stream.Msg().GetEntry().GetSize() != 3<<20 {
+			t.Fatalf("the first message is %v: %v", stream.Msg(), stream.Err())
+		}
+		var got []byte
+		for stream.Receive() {
+			got = append(got, stream.Msg().GetData()...)
+		}
+		if err := stream.Err(); err != nil || !bytes.Equal(got, blob[1000:]) {
+			t.Errorf("the reader carried %d bytes of %d: %v", len(got), len(blob)-1000, err)
+		}
+	})
+	t.Run("open writer commits on its sum alone", func(t *testing.T) {
+		big := make([]byte, 1<<20)
+		if _, err := rand.Read(big); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(big)
+		s := writeStream(ctx, t, cl, rec.ID, "/root/up/f", big)
+		if err := s.Send(commit(sum[:])); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := s.CloseAndReceive()
+		if err != nil || resp.Msg.GetEntry().GetSize() != 1<<20 {
+			t.Fatalf("the commit answered %v: %v", resp, err)
+		}
+		want := hex.EncodeToString(sum[:])
+		check := func(what string) {
+			t.Helper()
+			got := mustExec(t, cl, rec.ID, "sha256sum", "/root/up/f")
+			if !strings.HasPrefix(string(got), want) {
+				t.Errorf("after %s the file reads %s, want %s", what, got, want)
+			}
+			if left := mustExec(t, cl, rec.ID, "ls", "-a", "/root/up"); strings.Contains(
+				string(left), ".part") {
+				t.Errorf("after %s a temporary file stays: %s", what, left)
+			}
+		}
+		check("the commit")
+		other := bytes.Repeat([]byte("z"), 1<<20)
+		s = writeStream(ctx, t, cl, rec.ID, "/root/up/f", other)
+		wrong := sha256.Sum256([]byte("wrong"))
+		_ = s.Send(commit(wrong[:]))
+		_, err = s.CloseAndReceive()
+		if _, code := refusal(t, err); code != hostv1.RefusalCode_REFUSAL_CODE_INVALID {
+			t.Errorf("a wrong sum answered %v", err)
+		}
+		check("a wrong sum")
+		cctx, cancel := context.WithCancel(ctx)
+		s = writeStream(cctx, t, cl, rec.ID, "/root/up/f", other[:512<<10])
+		cancel()
+		_, _ = s.CloseAndReceive()
+		// the agent drops the temporary file once its connection closes
+		time.Sleep(500 * time.Millisecond)
+		check("a cancelled stream")
+	})
+	t.Run("a full disk is no_space", func(t *testing.T) {
+		mustExec(t, cl, rec.ID, "sh", "-c",
+			"mkdir -p /mnt/small && mount -t tmpfs -o size=64k tmpfs /mnt/small")
+		big := make([]byte, 1<<20)
+		sum := sha256.Sum256(big)
+		s := writeStream(ctx, t, cl, rec.ID, "/mnt/small/f", big)
+		_ = s.Send(commit(sum[:]))
+		_, err := s.CloseAndReceive()
+		if c, code := refusal(t, err); c != connect.CodeResourceExhausted ||
+			code != hostv1.RefusalCode_REFUSAL_CODE_NO_SPACE {
+			t.Errorf("a write past a 64 KiB disk answered %v", err)
+		}
+	})
+	if n := len(helpers(t)); n != 0 {
+		t.Errorf("%d helpers outlived their calls", n)
+	}
+}
+
+func TestExecCancelEndsTheCommand(t *testing.T) {
+	c, cfg := liveCore(t, true, "canary")
+	rec := liveCreate(t, c, cfg, "canary")
+	cl := liveServer(t, c)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := cl.Exec(ctx, connect.NewRequest(&hostv1.ExecRequest{Id: rec.ID,
+		Argv: []string{"sh", "-c", "echo started; exec sleep 613"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stream.Receive() {
+		t.Fatal(stream.Err())
+	}
+	at := time.Now()
+	cancel()
+	for len(helpers(t)) != 0 {
+		if time.Since(at) > time.Second {
+			t.Fatal("the helper outlived the cancel by a second")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Logf("the helper ended %v after the cancel", time.Since(at).Round(time.Millisecond))
+	// the agent kills the command's process group once its connection closes
+	for {
+		out := mustExec(t, cl, rec.ID, "sh", "-c", "for p in /proc/[0-9]*; do "+
+			"tr '\\0' ' ' < $p/cmdline 2>/dev/null; echo; done | grep -c '^sleep 613 ' || true")
+		if strings.TrimSpace(string(out)) == "0" {
+			break
+		}
+		if time.Since(at) > 5*time.Second {
+			t.Fatalf("the command still runs 5s after the cancel: %s", out)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func TestPausedVMWakesForACallLive(t *testing.T) {
+	c, cfg := liveCore(t, true, "canary")
+	rec := liveCreate(t, c, cfg, "canary")
+	cl := liveServer(t, c)
+	v := c.live(rec.ID)
+	// the idle pause as a sweep starts it, the balloon filled while the guest runs
+	c.pause(v, time.Now())
+	if !c.paused(rec.ID) {
+		t.Fatal("the VM did not pause")
+	}
+	start := time.Now()
+	out := mustExec(t, cl, rec.ID, "cat", "/proc/sys/kernel/random/boot_id")
+	t.Logf("an exec on a paused VM answered in %v", time.Since(start).Round(time.Millisecond))
+	if len(out) != 37 || c.paused(rec.ID) {
+		t.Errorf("the exec answered %q and left paused %v", out, c.paused(rec.ID))
+	}
+}
+
+func TestPeerMismatchLive(t *testing.T) {
+	c, cfg := liveCore(t, true, "canary")
+	rec := liveCreate(t, c, cfg, "canary")
+	cl := liveServer(t, c)
+	v := c.live(rec.ID)
+	// the core's record names another process, as a VMM that lost its socket to another would
+	c.mu.Lock()
+	v.rec.PID = os.Getpid()
+	c.mu.Unlock()
+	_, _, err := execOut(context.Background(), cl, rec.ID, "id")
+	if code, rc := refusal(t, err); code != connect.CodeInternal || rc != 0 {
+		t.Errorf("an exec over a foreign v.sock answered %v", err)
+	}
+	if n := len(helpers(t)); n != 0 {
+		t.Errorf("%d helpers started for it", n)
+	}
+	got := waitEnd(t, c, rec.ID, 10*time.Second)
+	if got.EndReason != records.EndVMMCrash {
+		t.Errorf("the VM ended %s, want vmm_crash", got.EndReason)
+	}
+	c.Sweep()
+	h := c.Host(prodCaller(cfg), testvm.Version)
+	if !h.GetCordoned() || !slices.ContainsFunc(h.GetProblems(), func(p string) bool {
+		return strings.HasPrefix(p, "escape suspected")
+	}) {
+		t.Errorf("the host reads cordoned %v with problems %q", h.GetCordoned(), h.GetProblems())
+	}
+	leftOf(t, c, rec)
+}
+
+// sweeping runs the core's sweep and second rounds until the test ends, as Run would
+func sweeping(t *testing.T, c *Core) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sweep, second := time.NewTicker(SweepEvery), time.NewTicker(time.Second)
+		defer sweep.Stop()
+		defer second.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sweep.C:
+				c.Sweep()
+			case <-second.C:
+				c.Second()
+			}
+		}
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+}
+
+// fiftyStreams holds 50 exec streams on one VM for d, each printing a count every 5 s
+func fiftyStreams(t *testing.T, d time.Duration) {
+	const streams, every = 50, 5 * time.Second
+	c, cfg := liveCore(t, true, "2x2")
+	rec := liveCreateFor(t, c, cfg, "2x2", d+10*time.Minute)
+	cl := liveServer(t, c)
+	sweeping(t, c)
+	lines := int(d / every)
+	script := fmt.Sprintf("i=0; while [ $i -lt %d ]; do echo $i; i=$((i+1)); sleep %d; done",
+		lines, int(every.Seconds()))
+	errs := make(chan error, streams)
+	start := time.Now()
+	for n := range streams {
+		go func() {
+			stream, err := cl.Exec(context.Background(), connect.NewRequest(
+				&hostv1.ExecRequest{Id: rec.ID, Argv: []string{"sh", "-c", script}}))
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer func() { _ = stream.Close() }()
+			next, last, buf := 0, time.Now(), ""
+			for stream.Receive() {
+				switch f := stream.Msg().GetFrame().(type) {
+				case *hostv1.ExecResponse_Stdout:
+					// a gap past one count and a sweep means the stream stalled
+					if gap := time.Since(last); gap > every+SweepEvery {
+						errs <- fmt.Errorf("stream %d waited %v for line %d", n, gap, next)
+						return
+					}
+					last = time.Now()
+					buf += string(f.Stdout)
+					for {
+						line, rest, ok := strings.Cut(buf, "\n")
+						if !ok {
+							break
+						}
+						if line != strconv.Itoa(next) {
+							errs <- fmt.Errorf("stream %d read %q, want %d", n, line, next)
+							return
+						}
+						next, buf = next+1, rest
+					}
+				case *hostv1.ExecResponse_ExitCode:
+					if f.ExitCode != 0 || next != lines {
+						errs <- fmt.Errorf("stream %d exited %d after %d lines of %d", n,
+							f.ExitCode, next, lines)
+						return
+					}
+					errs <- nil
+					return
+				}
+			}
+			errs <- fmt.Errorf("stream %d ended after %d lines: %v", n, next, stream.Err())
+		}()
+	}
+	// once a minute the VM must read running, never paused, with every stream's helper alive
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	done := 0
+	for done < streams {
+		select {
+		case err := <-errs:
+			done++
+			if err != nil {
+				t.Error(err)
+			}
+		case <-tick.C:
+			h := len(helpers(t))
+			got, _ := c.Get(prodCaller(cfg), rec.ID)
+			t.Logf("%v in: %d helpers, %d calls held, state %s, paused %v",
+				time.Since(start).Round(time.Second), h, c.calls(rec.ID), got.State, got.Paused)
+			if c.paused(rec.ID) || got.State != records.StateRunning {
+				t.Errorf("the VM reads %s paused %v with %d streams open", got.State,
+					c.paused(rec.ID), streams-done)
+			}
+		}
+	}
+	t.Logf("%d streams of %d lines ended in %v", streams, lines,
+		time.Since(start).Round(time.Second))
+	deadline := time.Now().Add(5 * time.Second)
+	for len(helpers(t)) != 0 || c.calls(rec.ID) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d helpers and %d calls stay after the streams", len(helpers(t)),
+				c.calls(rec.ID))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestFiftyStreams(t *testing.T) {
+	fiftyStreams(t, time.Minute)
+}
+
+func TestFiftyStreamsForAnHour(t *testing.T) {
+	if os.Getenv("BUGNET_HOST_LONG") != "1" {
+		t.Skip("an hour long, set BUGNET_HOST_LONG=1")
+	}
+	fiftyStreams(t, time.Hour)
 }

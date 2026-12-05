@@ -705,28 +705,59 @@ func (s *fakeSlots) AllowDev(a netip.Addr, _ time.Duration) error {
 	return nil
 }
 
+// script answers one call as a helper would, with envelopes and an end
+type script func(ctx context.Context, rec records.Record, req agentwire.Request, in io.Reader,
+	out func(envelope.Envelope) error) (envelope.End, error)
+
 type fakeAgents struct {
 	r  *rig
 	mu sync.Mutex
 	// silent makes pings fail, as a guest whose agent stopped answering
 	silent bool
 	reqs   []agentwire.Request
+	// scripts answer the calls they name, every other call ends with an empty end
+	scripts map[string]script
 }
 
-func (a *fakeAgents) Call(_ context.Context, rec records.Record, req agentwire.Request,
-	_ io.Reader, _ func(envelope.Envelope) error) (envelope.End, error) {
+// script makes s answer every later call named call
+func (a *fakeAgents) script(call string, s script) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.scripts == nil {
+		a.scripts = map[string]script{}
+	}
+	a.scripts[call] = s
+}
+
+// last is the newest request named call, false for none
+func (a *fakeAgents) last(call string) (agentwire.Request, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i := len(a.reqs) - 1; i >= 0; i-- {
+		if a.reqs[i].Call == call {
+			return a.reqs[i], true
+		}
+	}
+	return agentwire.Request{}, false
+}
+
+func (a *fakeAgents) Call(ctx context.Context, rec records.Record, req agentwire.Request,
+	in io.Reader, out func(envelope.Envelope) error) (envelope.End, error) {
 	if rec.PID <= 0 || rec.Jail == "" {
 		return envelope.End{}, errors.New("an agent call with no VMM pid or jail")
 	}
 	a.mu.Lock()
 	a.reqs = append(a.reqs, req)
-	silent := a.silent
+	silent, s := a.silent, a.scripts[req.Call]
 	a.mu.Unlock()
 	if err := a.r.step(req.Call); err != nil {
 		return envelope.End{}, err
 	}
 	if silent && req.Call == agentwire.CallPing {
 		return envelope.End{}, errors.New("the agent is silent")
+	}
+	if s != nil {
+		return s(ctx, rec, req, in, out)
 	}
 	return envelope.End{}, nil
 }

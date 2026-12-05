@@ -152,6 +152,8 @@ type vm struct {
 	flips uint64
 	// unsaved is true while the disk lacks the record as the core holds it, a sweep writes it
 	unsaved bool
+	// calls counts the agent calls open on the VM, any of which keeps it from an idle pause
+	calls int
 	// torn is true once an ended VM's slot is torn down, its number freed when the disk says so
 	torn bool
 }
@@ -177,6 +179,8 @@ type Core struct {
 	building     map[string]int
 	leftovers    []*slot
 	pendingDisks []uint32
+	// helperGroups are helpers' groups a Close left, each sweep removes them again
+	helperGroups map[string]bool
 	// tombs are ended VMs whose tombstone the disk has not taken yet, each sweep writes them
 	tombs        map[string]*vm
 	usedMiB      int64
@@ -237,6 +241,7 @@ func NewCore(d CoreDeps) *Core {
 		pool: map[string][]*slot{}, building: map[string]int{}, cordons: map[string]string{},
 		devSources: map[netip.Addr]time.Time{}, cuts: map[string]string{},
 		cutAt: map[string]time.Time{}, tombs: map[string]*vm{}, closing: make(chan struct{}),
+		helperGroups: map[string]bool{},
 		// admission refuses until the first sweep read real use and the templates (R26)
 		useErr: errNotRead, templatesErr: errNotRead}
 	if d.Facts != nil {

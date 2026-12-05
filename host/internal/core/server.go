@@ -40,6 +40,9 @@ type Lifecycle interface {
 	Destroy(ctx context.Context, c Caller, id, reason string) error
 	SetLifetime(c Caller, id string, until time.Time) error
 	Wake(ctx context.Context, id string) error
+	// Call runs one agent call for a live VM, woken first and held awake until the call ends
+	Call(ctx context.Context, id string, req agentwire.Request, in io.Reader,
+		out func(envelope.Envelope) error) (envelope.End, error)
 	OpenGate(ctx context.Context, c Caller, id string, port int) (token string, err error)
 	// Host answers for imageVersion's templates, every size not ready and not admitting for ""
 	Host(c Caller, imageVersion string) *hostv1.HostResponse
@@ -57,7 +60,6 @@ type Deps struct {
 	Records    *records.Store
 	Now        func() time.Time
 	VMs        Lifecycle
-	Agents     AgentCaller
 	DevSources DevSources
 }
 

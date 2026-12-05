@@ -13,6 +13,7 @@ import (
 
 	"github.com/bugnet-sh/bugnet-run/agentwire"
 
+	"github.com/bugnet-sh/bugnet-router/host/internal/helper"
 	"github.com/bugnet-sh/bugnet-router/host/internal/records"
 )
 
@@ -204,12 +205,42 @@ func (c *Core) retryTombs() {
 	}
 }
 
-// retryLeftovers finishes the pooled slots' teardowns and the disk deletes an end could not
+// noteGroupsLocked keeps the helper groups' line while any stays, err the newest failure
+func (c *Core) noteGroupsLocked(err error) {
+	n := len(c.helperGroups)
+	switch {
+	case n == 0:
+		c.noteLocked("helper groups", nil)
+	case err == nil:
+		c.noteLocked("helper groups", fmt.Errorf("%d left", n))
+	default:
+		c.noteLocked("helper groups", fmt.Errorf("%d left, %w", n, err))
+	}
+}
+
+// retryLeftovers finishes the pooled slots' teardowns, the disk deletes and the helper groups
 func (c *Core) retryLeftovers() {
 	c.mu.Lock()
 	slots, disks := c.leftovers, c.pendingDisks
 	c.leftovers, c.pendingDisks = nil, nil
+	groups := slices.Collect(maps.Keys(c.helperGroups))
 	c.mu.Unlock()
+	var last error
+	for _, g := range groups {
+		err := helper.RemoveGroup(g)
+		c.mu.Lock()
+		if err == nil {
+			delete(c.helperGroups, g)
+		} else {
+			last = err
+		}
+		c.mu.Unlock()
+	}
+	if len(groups) > 0 {
+		c.mu.Lock()
+		c.noteGroupsLocked(last)
+		c.mu.Unlock()
+	}
 	for _, sl := range slots {
 		c.dropSlot(sl)
 	}

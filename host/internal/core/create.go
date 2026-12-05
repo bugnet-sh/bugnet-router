@@ -334,10 +334,7 @@ func (c *Core) agentCall(ctx context.Context, v *vm, req agentwire.Request,
 	defer cancel()
 	ctx, stop := joinCtx(ctx, v.ctx)
 	defer stop()
-	c.mu.Lock()
-	rec := v.rec
-	c.mu.Unlock()
-	end, err := c.d.Agents.Call(ctx, rec, req, nil, func(envelope.Envelope) error { return nil })
+	end, err := c.callAgent(ctx, v, req, nil, func(envelope.Envelope) error { return nil })
 	if err != nil {
 		return err
 	}

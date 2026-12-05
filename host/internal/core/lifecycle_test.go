@@ -456,6 +456,8 @@ func TestEveryCallWakesAPausedVM(t *testing.T) {
 	if got := r.steps(); !subsequence(got, []string{"resume", "balloon 0"}) {
 		t.Errorf("a relay request to a paused VM did %v, want a wake first", got)
 	}
+	// ReadFile, OpenWriter, ListFiles and Exec go through the server's handlers (S24)
+	wakeEveryCall(t, r, rec.ID)
 }
 
 func TestDestroyAndLifetimeOnAPausedVM(t *testing.T) {

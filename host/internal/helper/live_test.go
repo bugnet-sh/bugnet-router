@@ -8,7 +8,9 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -29,6 +31,9 @@ const testUID = 201000
 // probeKind runs one forbidden call under the filter, see probe
 const probeKind = "helper-probe"
 
+// fdsKind runs closeInherited with leaked descriptors at 5 and 6, see fdsProbe
+const fdsKind = "helper-fds"
+
 // TestMain runs this binary as the helper, or as a probe of its filter, when a test starts it so
 func TestMain(m *testing.M) {
 	if len(os.Args) >= 2 {
@@ -37,6 +42,8 @@ func TestMain(m *testing.M) {
 			os.Exit(Main(os.NewFile(3, "vsock"), os.NewFile(4, "core")))
 		case probeKind:
 			os.Exit(probe(os.Args[2:]))
+		case fdsKind:
+			os.Exit(fdsProbe())
 		}
 	}
 	os.Exit(m.Run())
@@ -72,6 +79,35 @@ func probe(args []string) int {
 		return busy()
 	}
 	return 3
+}
+
+// fdsProbe closes what it inherited once the poller runs, exit 0 when 3, 4 and the poller stay
+func fdsProbe() int {
+	// an open of a regular file starts the runtime's poller, whose descriptors must stay
+	f, err := os.Open("/proc/self/stat")
+	if err != nil {
+		return 10
+	}
+	if err := closeInherited(); err != nil {
+		return 11
+	}
+	_ = f.Close()
+	for fd, open := range map[int]bool{3: true, 4: true, 5: false, 6: false} {
+		_, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		if (err == nil) != open {
+			return 20 + fd
+		}
+	}
+	// the core's socket still turns pollable and carries bytes, so the poller survived
+	c, err := fileConn(os.NewFile(4, "core"))
+	if err != nil {
+		return 30
+	}
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Write([]byte("ok")); err != nil {
+		return 31
+	}
+	return 0
 }
 
 // sink holds what busy allocates, so the heap grows for real
@@ -341,4 +377,77 @@ func runProbe(t *testing.T, exe, parent, what string) string {
 		return "signal " + ws.Signal().String()
 	}
 	return "exit " + strconv.Itoa(ws.ExitStatus())
+}
+
+func TestHelperClosesInheritedFDs(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, vh := pair(t)
+	ca, ch := pair(t)
+	files := []*os.File{fileOf(t, vh.(interface{ File() (*os.File, error) })),
+		fileOf(t, ch.(interface{ File() (*os.File, error) }))}
+	// two descriptors a careless parent leaked, a file and a socket
+	leak, err := os.Open(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lsa, _ := pair(t)
+	files = append(files, leak, fileOf(t, lsa.(interface{ File() (*os.File, error) })))
+	cmd := exec.Command(self, fdsKind)
+	cmd.ExtraFiles = files
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		_ = f.Close()
+	}
+	_ = ch.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("the probe kept a leaked descriptor or lost its poller: %v", err)
+	}
+	b := make([]byte, 2)
+	_ = ca.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(ca, b); err != nil || string(b) != "ok" {
+		t.Errorf("the probe's core socket carried %q: %v", b, err)
+	}
+}
+
+func TestHelperThatFailsSetupSaysSo(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("a helper started as root fails its setup, which needs root")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, vh := pair(t)
+	ca, ch := pair(t)
+	vsock := fileOf(t, vh.(interface{ File() (*os.File, error) }))
+	core := fileOf(t, ch.(interface{ File() (*os.File, error) }))
+	cmd := exec.Command(self, Kind)
+	cmd.ExtraFiles = []*os.File{vsock, core}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_ = vsock.Close()
+	_ = core.Close()
+	_ = ch.Close()
+	h := &Helper{pid: cmd.Process.Pid, core: ca, deadline: time.Now().Add(time.Minute), cmd: cmd,
+		exited: make(chan struct{})}
+	go func() {
+		_ = cmd.Wait()
+		close(h.exited)
+	}()
+	end, err := h.Call(context.Background(), ping(), nil, (&collect{}).out)
+	var fe *FailError
+	if end.Code != envelope.CodeInternal || !errors.As(err, &fe) ||
+		fe.Reason != envelope.FailSetup {
+		t.Fatalf("a helper run as root ended the call %+v: %v, want reason %d", end, err,
+			envelope.FailSetup)
+	}
+	if code := cmd.ProcessState.ExitCode(); code != 1 {
+		t.Errorf("the helper exited %d, want 1", code)
+	}
 }

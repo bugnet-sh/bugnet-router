@@ -260,11 +260,9 @@ func (f *fakeVMs) Host(c Caller, imageVersion string) *hostv1.HostResponse {
 	return f.host
 }
 
-// noAgents fails every agent call, which no test here makes
-type noAgents struct{}
-
-func (noAgents) Call(context.Context, records.Record, agentwire.Request, io.Reader,
-	func(envelope.Envelope) error) (envelope.End, error) {
+func (f *fakeVMs) Call(_ context.Context, id string, _ agentwire.Request, _ io.Reader,
+	_ func(envelope.Envelope) error) (envelope.End, error) {
+	f.called("call", id)
 	return envelope.End{}, errors.New("no agent")
 }
 
@@ -282,6 +280,12 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessWith(t, nil, nil)
+}
+
+// newHarnessWith serves vms over store, or a fakeVMs over a store of its own when vms is nil
+func newHarnessWith(t *testing.T, vms Lifecycle, store *records.Store) *harness {
+	t.Helper()
 	h := &harness{pki: newPKI(t), certs: map[string]tls.Certificate{}}
 	pins := map[string]string{}
 	for _, name := range []string{"self-client", "dev-client", "stranger"} {
@@ -297,9 +301,11 @@ func newHarness(t *testing.T) *harness {
 		Identities: identities(loop.String(), pins["self-client"], pins["dev-client"], ""),
 		Relay:      hostcfg.Relay{CertDir: h.certDir},
 	}
-	store, err := records.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+	if store == nil {
+		var err error
+		if store, err = records.Open(t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	h.store = store
 	h.dev = &fakeDev{until: map[netip.Addr]time.Time{loop: time.Now().Add(time.Hour)}}
@@ -310,8 +316,10 @@ func newHarness(t *testing.T) *harness {
 		Sizes:    []*hostv1.SizeState{{Name: "2x2", TemplateReady: true, Admits: true}},
 		Problems: []string{"escape suspected"},
 	}}
-	s := NewServer(Deps{Cfg: h.cfg, Records: store, VMs: h.vms, Agents: noAgents{},
-		DevSources: h.dev})
+	if vms == nil {
+		vms = h.vms
+	}
+	s := NewServer(Deps{Cfg: h.cfg, Records: store, VMs: vms, DevSources: h.dev})
 	srv, err := Listen(h.cfg, s.Handler(), h.pki.files)
 	if err != nil {
 		t.Fatal(err)
@@ -324,6 +332,18 @@ func newHarness(t *testing.T) *harness {
 // client is a HostService client over HTTP/2 and TLS 1.3 showing the named certificate
 func (h *harness) client(t *testing.T, name string) hostv1connect.HostServiceClient {
 	t.Helper()
+	return h.clientFor(t, name, 10*time.Second)
+}
+
+// streamClient is client with no time limit, for streams that run longer than a call
+func (h *harness) streamClient(t *testing.T, name string) hostv1connect.HostServiceClient {
+	t.Helper()
+	return h.clientFor(t, name, 0)
+}
+
+func (h *harness) clientFor(t *testing.T, name string,
+	limit time.Duration) hostv1connect.HostServiceClient {
+	t.Helper()
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
 	tr := &http.Transport{Protocols: protocols, TLSClientConfig: &tls.Config{
@@ -331,7 +351,7 @@ func (h *harness) client(t *testing.T, name string) hostv1connect.HostServiceCli
 		Certificates: []tls.Certificate{h.certs[name]},
 	}}
 	t.Cleanup(tr.CloseIdleConnections)
-	hc := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	hc := &http.Client{Transport: tr, Timeout: limit}
 	return hostv1connect.NewHostServiceClient(hc, "https://"+h.srv.Addr)
 }
 

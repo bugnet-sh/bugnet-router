@@ -31,7 +31,8 @@ func (c *Core) idle(now time.Time) {
 		// guest CPU at or over 2% counts as activity, so a busy VM pauses once it went quiet
 		busy := known && share(cpu-v.cpu, now.Sub(v.cpuAt)) >= idleShare
 		v.cpu, v.cpuAt = cpu, now
-		if busy {
+		// an open call is a router call to the VM, however quiet its guest (3.10)
+		if busy || v.calls > 0 {
 			v.active = now
 		}
 		due := known && now.Sub(v.active) >= c.cfg.Admission.IdleAfter
