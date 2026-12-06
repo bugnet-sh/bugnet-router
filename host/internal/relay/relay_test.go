@@ -985,20 +985,22 @@ func TestRelayBoundsItsLines(t *testing.T) {
 
 func TestBudget(t *testing.T) {
 	b := newBudget(10, 6)
+	ta, tb := &target{id: vmA, held: b}, &target{id: vmB, held: b}
 	for _, step := range []struct {
-		id   string
+		t    *target
 		n    int64
 		want error
 	}{
-		{vmA, 4, nil}, {vmA, 3, errVMFull}, {vmA, 2, nil}, {vmB, 4, nil}, {vmB, 1, errRelayFull},
+		// b at its fair share of 5 with the charge ends none of a's, though a holds past its own
+		{ta, 4, nil}, {ta, 3, errVMFull}, {ta, 2, nil}, {tb, 4, nil}, {tb, 2, errRelayFull},
 	} {
-		if err := b.take(step.id, step.n); err != step.want {
-			t.Fatalf("taking %d for %s gave %v, want %v", step.n, step.id, err, step.want)
+		if err := b.take(step.t, step.n); err != step.want {
+			t.Fatalf("taking %d for %s gave %v, want %v", step.n, step.t.id, err, step.want)
 		}
 	}
-	b.give(vmA, 6)
-	b.give(vmB, 4)
-	if b.used != 0 || len(b.byVM) != 0 {
+	b.give(ta, 6)
+	b.give(tb, 4)
+	if b.used != 0 || len(b.byVM) != 0 || ta.charged != 0 || tb.charged != 0 {
 		t.Errorf("after every give the budget holds %d bytes for %v", b.used, b.byVM)
 	}
 }

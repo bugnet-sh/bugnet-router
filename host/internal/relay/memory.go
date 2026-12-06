@@ -110,8 +110,17 @@ func newBackstop(read func() (int64, int64, string), now func() time.Time,
 
 // full refuses while the memory read in the last 20 ms and what was charged since pass the line
 func (b *backstop) full(n int64) error {
+	line, err := b.check(n)
+	if line != "" {
+		logf("%s", line)
+	}
+	return err
+}
+
+// check is full for a caller under its own lock, which writes the line it answers once let go
+func (b *backstop) check(n int64) (string, error) {
 	if b == nil {
-		return nil
+		return "", nil
 	}
 	b.mu.Lock()
 	now := b.now()
@@ -123,7 +132,7 @@ func (b *backstop) full(n int64) error {
 	if b.used+b.since+n <= b.line {
 		b.since += n
 		b.mu.Unlock()
-		return nil
+		return "", nil
 	}
 	b.refused++
 	line := ""
@@ -137,11 +146,8 @@ func (b *backstop) full(n int64) error {
 		b.freed = now
 	}
 	b.mu.Unlock()
-	if line != "" {
-		logf("%s", line)
-	}
 	if free && b.free != nil {
 		go b.free()
 	}
-	return errMemoryFull
+	return line, errMemoryFull
 }

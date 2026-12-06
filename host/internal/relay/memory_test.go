@@ -239,17 +239,46 @@ func TestBackstopRefusesACharge(t *testing.T) {
 func TestBackstopCountsTheChargesTaken(t *testing.T) {
 	const line = 1 << 20
 	b := newBudget(1<<30, 20<<10)
-	b.mem = newBackstop(func() (int64, int64, string) { return line - 30<<10, line, "a test" },
-		time.Now, func() {})
-	if err := b.take(vmA, 25<<10); err != errVMFull {
+	// one reading serves every charge, as the clock never moves 20 ms
+	c := &clock{now: time.Unix(1000, 0)}
+	var reads atomic.Int64
+	b.mem = newBackstop(func() (int64, int64, string) {
+		reads.Add(1)
+		return line - 30<<10, line, "a test"
+	}, c.Now, func() {})
+	if err := b.take(&target{id: vmA, held: b}, 25<<10); err != errVMFull {
 		t.Fatalf("a charge past a's share gave %v", err)
 	}
 	// the refused charge never reaches the backstop, so it leaves room for one the budget takes
-	if err := b.take(vmB, 20<<10); err != nil {
+	if err := b.take(&target{id: vmB, held: b}, 20<<10); err != nil {
 		t.Errorf("b's charge under the line after a's refusal gave %v", err)
 	}
-	if err := b.take("", 20<<10); err != errMemoryFull {
-		t.Errorf("a second charge past the line gave %v", err)
+	if err := b.take(nil, 20<<10); err != errMemoryFull || reads.Load() != 1 {
+		t.Errorf("a second charge past the line gave %v after %d readings", err, reads.Load())
+	}
+}
+
+// TestBackstopWritesItsLineOutsideTheBudget checks no charge waits on the journal
+func TestBackstopWritesItsLineOutsideTheBudget(t *testing.T) {
+	b := newBudget(1<<30, 1<<30)
+	b.mem = newBackstop(func() (int64, int64, string) { return 2 << 20, 1 << 20, "a test" },
+		time.Now, func() {})
+	var lines []string
+	logf = func(format string, args ...any) {
+		// a line written under the budget's lock would hold every charge and give meanwhile
+		if !b.mu.TryLock() {
+			t.Errorf("the line %q was written under the budget's lock", format)
+			return
+		}
+		b.mu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	t.Cleanup(func() { logf = func(string, ...any) {} })
+	if err := b.take(&target{id: vmA, held: b}, 1<<10); err != errMemoryFull {
+		t.Fatalf("a charge past the line gave %v", err)
+	}
+	if len(lines) != 1 || !strings.HasPrefix(lines[0], "relay: memory would reach ") {
+		t.Errorf("the refusal wrote %q", lines)
 	}
 }
 

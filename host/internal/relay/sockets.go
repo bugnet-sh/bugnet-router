@@ -3,6 +3,7 @@ package relay
 import (
 	"net"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -15,6 +16,8 @@ const (
 	edgeUnsent = 16 << 10
 	// gateBuffer bounds each way of a gate connection, as the guest controls the far end
 	gateBuffer = 32 << 10
+	// streamCloseWait bounds how long a stream's gate connection keeps bytes past the relay's close
+	streamCloseWait = 10 * time.Second
 )
 
 // What the kernel may hold of a request, each way of a socket twice its buffer and one packet
@@ -88,6 +91,24 @@ func capGate(c net.Conn) error {
 		return err
 	}
 	return tc.SetWriteBuffer(gateBuffer)
+}
+
+// endGate closes a gate connection, abortively unless it carries an upgraded stream
+func endGate(c net.Conn, stream bool) error {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = lingerGate(tc, stream)
+	}
+	return c.Close()
+}
+
+// lingerGate sets what a gate connection's close does with bytes the gate has not read
+func lingerGate(c *net.TCPConn, stream bool) error {
+	if !stream {
+		// a reset drops them, so no closed socket keeps an upload's queue past its charge
+		return c.SetLinger(0)
+	}
+	// a stream's last bytes reach a gate that reads, and a zero window keeps them 10 s at most
+	return setUserTimeout(c, streamCloseWait)
 }
 
 // setBuffers sets a socket's receive and send buffers, where 0 leaves one to the kernel

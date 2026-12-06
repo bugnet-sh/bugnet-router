@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -67,6 +68,8 @@ const (
 	heldBudget = 128 << 20
 	// vmBudget bounds a VM's share, 64 requests with 64 KiB headers of 20 lines and two WebSockets
 	vmBudget = 32 << 20
+	// endingBudget bounds what requests ended to make room hold past heldBudget until Go lets go
+	endingBudget = 16 << 20
 	// requestCost and the header charges cover a held request, measured at 105 to 163 KiB
 	requestCost = 160 << 10
 	// connCost covers a connection between requests, measured at 45 to 85 KiB, and its last line
@@ -91,6 +94,8 @@ const (
 const (
 	lineBurst  = 10
 	lineWindow = 10 * time.Second
+	// endLineEvery bounds the lines about each VM whose requests the relay ended for room
+	endLineEvery = time.Minute
 )
 
 // The refusals of a request whose memory the relay will not take
@@ -101,6 +106,8 @@ var (
 	errTrailers = errors.New(
 		"the sandbox's gate announced too many or too long trailer keys")
 	errRequestTrailers = errors.New("the request announces too many or too long trailer keys")
+	// errEnded answers a request the relay ended for a sandbox under its fair share of the relay
+	errEnded = errors.New("the relay ended the request to make room for other sandboxes")
 )
 
 // readsFull ends a connection whose big header finds every read and every wait taken
@@ -171,7 +178,7 @@ func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
 				err = t.dialed(c)
 			}
 			if err != nil {
-				_ = c.Close()
+				_ = endGate(c, false)
 				return nil, err
 			}
 			return &gateConn{Conn: c, t: t}, nil
@@ -208,7 +215,7 @@ func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
 			}
 			switch {
 			case errors.Is(err, errVMFull) || errors.Is(err, errRelayFull) ||
-				errors.Is(err, errMemoryFull):
+				errors.Is(err, errMemoryFull) || errors.Is(err, errEnded):
 				refuse(w, r, http.StatusServiceUnavailable, err.Error())
 			case errors.Is(err, errTrailers):
 				refuse(w, r, http.StatusBadGateway, errTrailers.Error())
@@ -277,10 +284,11 @@ type target struct {
 	id   string
 	rt   routes.Route
 	held *budget
-	mu   sync.Mutex
-	// charged is what the request holds of the budget, given back at end
-	charged int64
-	ended   bool
+	// cancel ends the request's context and edge is its connection, nil where Server did not serve
+	cancel context.CancelFunc
+	edge   *gatedConn
+	mu     sync.Mutex
+	ended  bool
 	// gate is the request's connection to its gate, closed at end
 	gate net.Conn
 	// scan finds the end of the gate's answer header, whose bytes, lines and commas are counted
@@ -294,6 +302,16 @@ type target struct {
 	long bool
 	// upload is what the charge holds for the kernel's buffers of the request's upload
 	upload int64
+	// stream is set once the gate's 101 made the request a stream, whose gate closes gracefully
+	stream bool
+	// charged is what the request holds of the budget, guarded by held.mu as are the fields below
+	charged int64
+	// live is set while the handler runs and done once it returned, seq orders the live ones
+	live bool
+	done bool
+	seq  uint64
+	// out is set once the relay ended the request to make room, its charge then outside its share
+	out bool
 }
 
 // charge takes n bytes of the budget for the request, unless it has ended
@@ -307,11 +325,7 @@ func (t *target) chargeLocked(n int64) error {
 	if t.ended {
 		return net.ErrClosed
 	}
-	if err := t.held.take(t.id, n); err != nil {
-		return err
-	}
-	t.charged += n
-	return nil
+	return t.held.take(t, n)
 }
 
 // upgraded charges the kernel's buffers of an upload with no end, unless the request holds them
@@ -321,7 +335,7 @@ func (t *target) upgraded() error {
 	if err := t.chargeLocked(uploadCost - t.upload); err != nil {
 		return err
 	}
-	t.upload = uploadCost
+	t.upload, t.stream = uploadCost, true
 	return nil
 }
 
@@ -336,10 +350,44 @@ func (t *target) finish() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.ended = true
+	t.held.unlive(t)
 	// the transport drains a body closed early for up to 50 ms, holding its answer meanwhile
 	if t.gate != nil {
-		_ = t.gate.Close()
+		_ = endGate(t.gate, t.stream)
 	}
+}
+
+// abort ends a request the budget took back for a VM under its fair share, while its handler runs
+func (t *target) abort() {
+	t.mu.Lock()
+	// finish sets ended as the handler returns, after which there is nothing left to end
+	returned := t.ended
+	t.ended = true
+	if t.failed == nil {
+		t.failed = errEnded
+	}
+	if !returned {
+		// the gate goes first, as the proxy would close a stream's gate gracefully once cancelled
+		if t.gate != nil {
+			_ = endGate(t.gate, false)
+		}
+		// an answer under way stops at once, though its handler waits on an edge taking nothing
+		if t.answered && t.edge != nil {
+			// the lock keeps the handler from returning, so the edge carries this request alone
+			_ = t.edge.Close()
+		}
+	}
+	t.mu.Unlock()
+	if !returned && t.cancel != nil {
+		t.cancel()
+	}
+}
+
+// streaming answers whether the gate's 101 made the request a stream
+func (t *target) streaming() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.stream
 }
 
 // free gives back what the request holds, once Go's server has let go of it
@@ -349,12 +397,7 @@ func (t *target) free() {
 
 // idle gives back what the request holds but up to k, which stays charged to the relay alone
 func (t *target) idle(k int64) int64 {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	k = min(k, t.charged)
-	t.held.keep(t.id, t.charged, k)
-	t.charged = 0
-	return k
+	return t.held.keep(t, k)
 }
 
 // dialed keeps the gate connection for end to close, unless the request has already ended
@@ -405,7 +448,8 @@ func (t *target) parsed(keys, size int) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.answered || t.ended {
-		return nil
+		// a request the relay ended for room gets 503 from the error handler, not this answer
+		return t.failed
 	}
 	took := answerParse*t.answer + fieldCost*(t.lines+t.commas)
 	// a 1xx answer's bytes go once forwarded, its lines stay in the header map clear never shrinks
@@ -421,8 +465,7 @@ func (t *target) parsed(keys, size int) error {
 			return err
 		}
 	} else {
-		t.held.give(t.id, took-keep)
-		t.charged -= took - keep
+		t.held.give(t, took-keep)
 	}
 	t.answered = true
 	return nil
@@ -538,6 +581,11 @@ type gateConn struct {
 	t *target
 }
 
+// Close ends the connection as the transport lets go of it, gracefully for a stream alone
+func (c *gateConn) Close() error {
+	return endGate(c.Conn, c.t.streaming())
+}
+
 func (c *gateConn) Read(p []byte) (int, error) {
 	if err := c.t.readFailed(); err != nil {
 		return 0, err
@@ -587,9 +635,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.shut(w, r, http.StatusRequestHeaderFieldsTooLarge, errRequestTrailers.Error())
 		return
 	}
+	// the relay may end the request to make room for a VM under its fair share, as it would cancel
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	edge, _ := r.Context().Value(connKey{}).(*gatedConn)
 	// the header is in memory until Go lets go of it, so it is charged before the core is asked
 	t := &target{id: id, held: h.held, long: lineBytes(r) > longLine,
-		upload: uploadHeld(r.ContentLength)}
+		upload: uploadHeld(r.ContentLength), cancel: cancel, edge: edge}
 	// the kernel's buffers of both connections hold an answer, and an upload, while an end waits
 	if err := t.charge(requestCost + downloadCost + t.upload + requestBytes(r)); err != nil {
 		h.lines.logf("relay: %s: %v", id, err)
@@ -619,7 +671,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	t.rt = rt
-	h.proxy.ServeHTTP(flushed{w}, r.WithContext(context.WithValue(r.Context(), targetKey{}, t)))
+	h.proxy.ServeHTTP(flushed{w}, r.WithContext(context.WithValue(ctx, targetKey{}, t)))
 }
 
 // flushed sends a final answer's header at once, as the proxy flushes only after a body write
@@ -685,10 +737,10 @@ func answerAndClose(c net.Conn, held *budget, code int, msg string) {
 	b.WriteString("\r\n" + msg + "\n")
 	_, err := io.WriteString(c, b.String())
 	// the wait holds the connection alone, and only while the relay can hold it
-	if err != nil || held.take("", connCost) != nil {
+	if err != nil || held.take(nil, connCost) != nil {
 		return
 	}
-	defer held.give("", connCost)
+	defer held.give(nil, connCost)
 	raw := c
 	if tc, ok := c.(*tls.Conn); ok {
 		_ = tc.CloseWrite()
@@ -757,48 +809,253 @@ func requestBytes(r *http.Request) int64 {
 type budget struct {
 	total int64
 	perVM int64
+	// endMax bounds ending, what the requests the relay ended for room still hold
+	endMax int64
 	// mem refuses every charge while the relay's memory is past its line, nil for no backstop
-	mem  *backstop
-	mu   sync.Mutex
-	used int64
-	byVM map[string]int64
+	mem *backstop
+	now func() time.Time
+	mu  sync.Mutex
+	// used counts every charge, byVM each VM's share of it, ending what ended requests hold
+	used   int64
+	byVM   map[string]int64
+	ending int64
+	// live is each VM's requests whose handlers run, which a VM under its fair share may end
+	live map[string]map[*target]struct{}
+	seq  uint64
+	// ends is the line due for each VM whose requests the relay ended
+	ends map[string]*endLine
+}
+
+// endLine is a VM's ended requests no line has counted yet, and when its last line was written
+type endLine struct {
+	at time.Time
+	n  int
 }
 
 func newBudget(total, perVM int64) *budget {
-	return &budget{total: total, perVM: perVM, byVM: map[string]int64{}}
+	return &budget{total: total, perVM: perVM, endMax: endingBudget, now: time.Now,
+		byVM: map[string]int64{}, live: map[string]map[*target]struct{}{},
+		ends: map[string]*endLine{}}
 }
 
-// take charges n bytes to VM id, or to the relay alone for no id, or answers why it will not
-func (b *budget) take(id string, n int64) error {
+// take charges n bytes to request t, or to the relay alone for nil, or answers why it will not
+func (b *budget) take(t *target, n int64) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if id != "" && b.byVM[id]+n > b.perVM {
-		return errVMFull
+	ended, lines, err := b.takeLocked(t, n)
+	b.mu.Unlock()
+	// an ended request's own lock may wait on this lock, so it is ended once this one is let go
+	for _, v := range ended {
+		v.abort()
 	}
+	for _, l := range lines {
+		logf("%s", l)
+	}
+	return err
+}
+
+func (b *budget) takeLocked(t *target, n int64) ([]*target, []string, error) {
+	id := ""
+	if t != nil {
+		if t.out {
+			return nil, nil, errEnded
+		}
+		id = t.id
+	}
+	if id != "" && b.byVM[id]+n > b.perVM {
+		return nil, nil, errVMFull
+	}
+	var ended []*target
 	if b.used+n > b.total {
-		return errRelayFull
+		var ok bool
+		if ended, ok = b.room(id, n); !ok {
+			return nil, nil, errRelayFull
+		}
 	}
 	// the backstop counts each charge since its last reading, so it sees only those the budget took
-	if err := b.mem.full(n); err != nil {
-		return err
+	line, err := b.mem.check(n)
+	var lines []string
+	if line != "" {
+		lines = append(lines, line)
 	}
+	if err != nil {
+		return nil, lines, err
+	}
+	lines = append(lines, b.end(ended)...)
 	b.used += n
-	if id != "" {
-		b.byVM[id] += n
+	if t == nil {
+		return ended, lines, nil
 	}
-	return nil
+	t.charged += n
+	if id != "" {
+		// a share is kept only while it holds bytes, so it counts among the VMs holding charges
+		if n > 0 {
+			b.byVM[id] += n
+		}
+		if !t.live && !t.done {
+			b.seq++
+			t.live, t.seq = true, b.seq
+			if b.live[id] == nil {
+				b.live[id] = map[*target]struct{}{}
+			}
+			b.live[id][t] = struct{}{}
+		}
+	}
+	return ended, lines, nil
 }
 
-// give returns n bytes VM id took, or the relay alone for no id
-func (b *budget) give(id string, n int64) {
-	b.keep(id, n, 0)
+// room picks the live requests to end so n fits for VM id, from the VMs past their fair share
+func (b *budget) room(id string, n int64) ([]*target, bool) {
+	if id == "" || b.used+n > b.total+b.endMax {
+		return nil, false
+	}
+	// the requester holds no more than its fair share with n, or it may end nobody's request
+	if b.byVM[id]+n > b.fair(b.byVM, id) {
+		return nil, false
+	}
+	held := maps.Clone(b.byVM)
+	ending := b.ending
+	var plan []*target
+	picked := map[*target]bool{}
+	for b.used-ending+n > b.total {
+		fair := b.fair(held, id)
+		if held[id]+n > fair {
+			return nil, false
+		}
+		v := b.oldest(held, fair, id, picked)
+		if v == nil {
+			return nil, false
+		}
+		picked[v] = true
+		plan = append(plan, v)
+		ending += v.charged
+		if held[v.id] -= v.charged; held[v.id] <= 0 {
+			delete(held, v.id)
+		}
+	}
+	return plan, true
 }
 
-// keep returns n bytes VM id took but k, which stay charged to the relay alone
-func (b *budget) keep(id string, n, k int64) {
+// fair is the relay's budget split between the VMs holding charges and VM id
+func (b *budget) fair(held map[string]int64, id string) int64 {
+	vms := int64(len(held))
+	if _, ok := held[id]; !ok {
+		vms++
+	}
+	return b.total / vms
+}
+
+// oldest is the first live request of the VM furthest past fair, ties to the lower id, or nil
+func (b *budget) oldest(held map[string]int64, fair int64, id string,
+	picked map[*target]bool) *target {
+	var best *target
+	var over int64
+	for vm, c := range held {
+		if vm == id || c <= fair {
+			continue
+		}
+		// a VM less far past its share than the best so far, or as far with a higher id, waits
+		if best != nil && (c-fair < over || c-fair == over && vm > best.id) {
+			continue
+		}
+		var first *target
+		for v := range b.live[vm] {
+			if !picked[v] && (first == nil || v.seq < first.seq) {
+				first = v
+			}
+		}
+		if first != nil {
+			best, over = first, c-fair
+		}
+	}
+	return best
+}
+
+// end moves the charges of requests ended for room out of their shares, and answers the lines due
+func (b *budget) end(ended []*target) []string {
+	if len(ended) == 0 {
+		return nil
+	}
+	now := b.now()
+	var lines []string
+	for _, v := range ended {
+		v.out = true
+		b.drop(v)
+		b.ending += v.charged
+		b.unshare(v.id, v.charged)
+		e := b.ends[v.id]
+		if e == nil {
+			e = &endLine{}
+			b.ends[v.id] = e
+		}
+		e.n++
+	}
+	// one line a minute for each VM, and a VM with none due is forgotten after a minute
+	for vm, e := range b.ends {
+		if !e.at.IsZero() && now.Sub(e.at) < endLineEvery {
+			continue
+		}
+		if e.n == 0 {
+			delete(b.ends, vm)
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("relay: ended %d requests of %s to make room for "+
+			"sandboxes under their fair share", e.n, vm))
+		e.at, e.n = now, 0
+	}
+	return lines
+}
+
+// unlive takes a request whose handler returned off those a VM under its fair share may end
+func (b *budget) unlive(t *target) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.used -= n - k
+	t.done = true
+	b.drop(t)
+}
+
+func (b *budget) drop(t *target) {
+	if !t.live {
+		return
+	}
+	t.live = false
+	delete(b.live[t.id], t)
+	if len(b.live[t.id]) == 0 {
+		delete(b.live, t.id)
+	}
+}
+
+// give returns n bytes request t took, or the relay alone for nil
+func (b *budget) give(t *target, n int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.used -= n
+	if t != nil {
+		t.charged -= n
+		b.release(t, n)
+	}
+}
+
+// keep gives back what request t holds but up to k, which stays charged to the relay alone
+func (b *budget) keep(t *target, k int64) int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	k = min(k, t.charged)
+	b.used -= t.charged - k
+	b.release(t, t.charged)
+	t.charged = 0
+	return k
+}
+
+// release takes n that t gave back off its VM's share, or off ending once the relay ended t
+func (b *budget) release(t *target, n int64) {
+	if t.out {
+		b.ending -= n
+		return
+	}
+	b.unshare(t.id, n)
+}
+
+func (b *budget) unshare(id string, n int64) {
 	if id == "" {
 		return
 	}
@@ -1050,7 +1307,7 @@ func (c *gatedConn) settle(s http.ConnState) {
 	c.hijacked = c.hijacked || s == http.StateHijacked
 	c.mu.Unlock()
 	if idle > 0 {
-		held.give("", idle)
+		held.give(nil, idle)
 	}
 	if req == nil {
 		return
@@ -1064,7 +1321,7 @@ func (c *gatedConn) settle(s http.ConnState) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.gone {
-		held.give("", k)
+		held.give(nil, k)
 		return
 	}
 	c.idle = k
@@ -1196,7 +1453,7 @@ func (c *gatedConn) Close() error {
 	c.req, c.idle = nil, 0
 	c.mu.Unlock()
 	if idle > 0 {
-		held.give("", idle)
+		held.give(nil, idle)
 	}
 	if req != nil {
 		req.free()

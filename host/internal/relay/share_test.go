@@ -1,0 +1,507 @@
+package relay
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/bugnet-sh/bugnet-router/host/internal/routes"
+)
+
+// charged makes a request of VM id that holds n of b, as a handler that is running
+func charged(t *testing.T, b *budget, id string, n int64) *target {
+	t.Helper()
+	tg := &target{id: id, held: b}
+	if err := tg.charge(n); err != nil {
+		t.Fatalf("charging %d for %s: %v", n, id, err)
+	}
+	return tg
+}
+
+// endedFor answers which of the requests the relay ended for room
+func endedFor(ts ...*target) []*target {
+	var out []*target
+	for _, tg := range ts {
+		tg.mu.Lock()
+		if errors.Is(tg.failed, errEnded) {
+			out = append(out, tg)
+		}
+		tg.mu.Unlock()
+	}
+	return out
+}
+
+func TestFairShares(t *testing.T) {
+	var lines []string
+	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	t.Cleanup(func() { logf = func(string, ...any) {} })
+	b := newBudget(12, 9)
+	a1, a2, a3 := charged(t, b, vmA, 3), charged(t, b, vmA, 3), charged(t, b, vmA, 3)
+	b1 := charged(t, b, vmB, 3)
+	all := []*target{a1, a2, a3, b1}
+	// three VMs hold charges with c, so each fair share is 4, and a holds 9 of the relay's 12
+	const vmC = "vm-cccccccccccccccccccc"
+	c1 := &target{id: vmC, held: b}
+	if err := c1.charge(2); err != nil {
+		t.Fatalf("c under its fair share gave %v", err)
+	}
+	if got := endedFor(all...); !slices.Equal(got, []*target{a1}) || !a1.out || !a1.ended {
+		t.Fatalf("c's charge ended %d requests, want a's oldest alone", len(got))
+	}
+	if b.byVM[vmA] != 6 || b.byVM[vmB] != 3 || b.byVM[vmC] != 2 || b.ending != 3 || b.used != 14 {
+		t.Errorf("the budget holds %v, ending %d of %d, want a 6, b 3, c 2, ending 3 of 14",
+			b.byVM, b.ending, b.used)
+	}
+	want := "relay: ended 1 requests of " + vmA +
+		" to make room for sandboxes under their fair share"
+	if len(lines) != 1 || lines[0] != want {
+		t.Errorf("the end wrote %q, want %q", lines, want)
+	}
+	// a ended request takes nothing more, and its handler sees why it ended
+	if err := a1.charge(1); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("a charge of the ended request gave %v", err)
+	}
+	if err := b.take(a1, 1); !errors.Is(err, errEnded) {
+		t.Errorf("a charge the budget saw for the ended request gave %v, want %v", err, errEnded)
+	}
+	// a holds 6 past its 4, so c ends its next oldest, and no line comes within the minute
+	c2 := &target{id: vmC, held: b}
+	if err := c2.charge(2); err != nil {
+		t.Fatalf("c's second charge gave %v", err)
+	}
+	if got := endedFor(all...); !slices.Equal(got, []*target{a1, a2}) || len(lines) != 1 {
+		t.Errorf("c's second charge ended %d of a's requests and wrote %q", len(got), lines)
+	}
+	// c at its fair share ends nothing
+	if err := (&target{id: vmC, held: b}).charge(1); err != errRelayFull {
+		t.Errorf("c past its fair share gave %v, want %v", err, errRelayFull)
+	}
+	// b under its share fits in the room a's ended requests left, and ends nothing more
+	b2 := &target{id: vmB, held: b}
+	if err := b2.charge(1); err != nil {
+		t.Errorf("b under its share with room left gave %v", err)
+	}
+	if got := endedFor(all...); len(got) != 2 || len(endedFor(c1, c2, b2)) != 0 {
+		t.Errorf("the later charges ended more requests: %d of a's and b's", len(got))
+	}
+	// what the ended requests hold goes from ending as Go lets go of them, not from a's share
+	a1.end()
+	a2.end()
+	if b.ending != 0 || b.byVM[vmA] != 3 || b.used != 11 {
+		t.Errorf("after the ended requests let go the budget holds %v, ending %d of %d",
+			b.byVM, b.ending, b.used)
+	}
+	for _, tg := range []*target{a3, b1, b2, c1, c2} {
+		tg.end()
+	}
+	if b.used != 0 || len(b.byVM) != 0 || len(b.live) != 0 {
+		t.Errorf("after every request ended the budget holds %d for %v, %d VMs live", b.used,
+			b.byVM, len(b.live))
+	}
+}
+
+func TestTwoVMsUnderTheirSharesEndNothing(t *testing.T) {
+	b := newBudget(10, 10)
+	a1, b1 := charged(t, b, vmA, 4), charged(t, b, vmB, 4)
+	// idle connections hold the rest, which is the relay's alone
+	if err := b.take(nil, 2); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{vmA, vmB} {
+		if err := (&target{id: id, held: b}).charge(1); err != errRelayFull {
+			t.Errorf("%s under its share of 5 gave %v, want %v", id, err, errRelayFull)
+		}
+	}
+	if got := endedFor(a1, b1); len(got) != 0 || b.ending != 0 {
+		t.Errorf("two VMs under their shares had %d requests ended", len(got))
+	}
+}
+
+func TestVMAtItsShareKeepsItsRequests(t *testing.T) {
+	b := newBudget(12, 12)
+	a1, b1 := charged(t, b, vmA, 4), charged(t, b, vmB, 4)
+	if err := b.take(nil, 4); err != nil {
+		t.Fatal(err)
+	}
+	// with c each share is 4, which a and b hold exactly
+	const vmC = "vm-cccccccccccccccccccc"
+	if err := (&target{id: vmC, held: b}).charge(1); err != errRelayFull {
+		t.Errorf("c with no VM past its share gave %v, want %v", err, errRelayFull)
+	}
+	if got := endedFor(a1, b1); len(got) != 0 {
+		t.Errorf("VMs at their shares had %d requests ended", len(got))
+	}
+}
+
+func TestTheVMFurthestPastItsShareEndsFirst(t *testing.T) {
+	b := newBudget(12, 12)
+	b1 := charged(t, b, vmB, 5)
+	a1, a2 := charged(t, b, vmA, 4), charged(t, b, vmA, 3)
+	// with c each share is 4, a is 3 past it and b 1, so a's oldest ends though b's came first
+	const vmC = "vm-cccccccccccccccccccc"
+	if err := (&target{id: vmC, held: b}).charge(1); err != nil {
+		t.Fatalf("c under its share gave %v", err)
+	}
+	if got := endedFor(b1, a1, a2); !slices.Equal(got, []*target{a1}) {
+		t.Errorf("c's charge ended %d requests, want a's oldest alone", len(got))
+	}
+}
+
+func TestEndingIsBounded(t *testing.T) {
+	b := newBudget(10, 10)
+	b.endMax = 3
+	a1, a2 := charged(t, b, vmA, 4), charged(t, b, vmA, 4)
+	b1 := charged(t, b, vmB, 2)
+	const vmC, vmD = "vm-cccccccccccccccccccc", "vm-dddddddddddddddddddd"
+	if err := (&target{id: vmC, held: b}).charge(2); err != nil {
+		t.Fatalf("c under its share gave %v", err)
+	}
+	// a's ended request holds 4 until Go lets go, so the relay holds 12 and may hold 13 at most
+	if err := (&target{id: vmD, held: b}).charge(2); err != errRelayFull {
+		t.Errorf("d past the bound on ending gave %v, want %v", err, errRelayFull)
+	}
+	if got := endedFor(a1, a2, b1); !slices.Equal(got, []*target{a1}) {
+		t.Errorf("the bound let %d requests end, want a's oldest alone", len(got))
+	}
+	a1.end()
+	if err := (&target{id: vmD, held: b}).charge(2); err != nil || len(endedFor(a2)) != 0 {
+		t.Errorf("d once the ended request let go gave %v", err)
+	}
+}
+
+func TestEndLines(t *testing.T) {
+	var lines []string
+	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	t.Cleanup(func() { logf = func(string, ...any) {} })
+	clk := &clock{now: time.Unix(1000, 0)}
+	b := newBudget(1<<30, 1<<30)
+	b.now = clk.Now
+	const vmC = "vm-cccccccccccccccccccc"
+	end := func(d time.Duration, ids ...string) []string {
+		t.Helper()
+		clk.add(d)
+		var ts []*target
+		for _, id := range ids {
+			ts = append(ts, &target{id: id, held: b})
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.end(ts)
+	}
+	line := func(n int, id string) string {
+		return fmt.Sprintf("relay: ended %d requests of %s to make room for sandboxes under their "+
+			"fair share", n, id)
+	}
+	for _, step := range []struct {
+		d    time.Duration
+		ids  []string
+		want []string
+	}{
+		{0, []string{vmA, vmA}, []string{line(2, vmA)}},
+		{10 * time.Second, []string{vmA}, nil},
+		{10 * time.Second, []string{vmB}, []string{line(1, vmB)}},
+		{30 * time.Second, []string{vmA}, nil},
+		// a minute after a's line its count is due, with the end that comes then
+		{10 * time.Second, []string{vmA}, []string{line(3, vmA)}},
+		// b's count was written, so b is forgotten a minute on, and c's end writes c's line
+		{40 * time.Second, []string{vmC}, []string{line(1, vmC)}},
+	} {
+		if got := end(step.d, step.ids...); !slices.Equal(got, step.want) {
+			t.Errorf("at +%v ending %v wrote %q, want %q", step.d, step.ids, got, step.want)
+		}
+	}
+	if _, ok := b.ends[vmB]; ok || len(b.ends) != 2 {
+		t.Errorf("the lines due are kept for %d VMs, b's among them %v", len(b.ends), ok)
+	}
+	if len(lines) != 0 {
+		t.Errorf("end wrote %q itself, where its caller writes once the budget is let go", lines)
+	}
+}
+
+// shareGate holds what VMs past the first five send, answers the sixth, and counts the requests
+type shareGate struct {
+	ok     string
+	upload bool
+	mu     sync.Mutex
+	heads  map[string]int
+	conns  []net.Conn
+}
+
+func (g *shareGate) count(id string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.heads[id]
+}
+
+func (g *shareGate) dial(context.Context, netip.Addr) (net.Conn, error) {
+	relaySide, gateSide := net.Pipe()
+	g.mu.Lock()
+	g.conns = append(g.conns, gateSide)
+	g.mu.Unlock()
+	go func() {
+		br := bufio.NewReader(gateSide)
+		id := ""
+		for {
+			l, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if v, ok := strings.CutPrefix(l, HeaderVM+": "); ok {
+				id = strings.TrimSpace(v)
+			}
+			if l == "\r\n" {
+				break
+			}
+		}
+		g.mu.Lock()
+		g.heads[id]++
+		g.mu.Unlock()
+		switch {
+		case id == g.ok:
+			_, _ = io.WriteString(gateSide, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+			_, _ = io.Copy(io.Discard, br)
+		case g.upload:
+			// the gate takes no upload and gives no answer, so the request holds its charge
+		default:
+			if _, err := io.WriteString(gateSide, streamAnswer); err != nil {
+				return
+			}
+			buf := make([]byte, 16<<10)
+			for {
+				if _, err := gateSide.Write(buf); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return relaySide, nil
+}
+
+// streamAnswer is an answer that never ends, which a visitor who reads nothing stalls
+const streamAnswer = "HTTP/1.1 200 OK\r\nContent-Length: 100000000000\r\n\r\n"
+
+// smallReads dials the relay with a small receive buffer, so a visitor who reads nothing stalls
+func smallReads(addr string, cfg *tls.Config) (*tls.Conn, error) {
+	d := &net.Dialer{Control: func(_, _ string, raw syscall.RawConn) error {
+		return setBuffers(raw, 16<<10, 0)
+	}}
+	return tls.DialWithDialer(d, "tcp", addr, cfg)
+}
+
+// TestRelayEndsARequestPastItsFairShare fills the relay from five VMs, as one tenant may
+func TestRelayEndsARequestPastItsFairShare(t *testing.T) {
+	for _, upload := range []bool{true, false} {
+		name := "stalled answers"
+		if upload {
+			name = "stalled uploads"
+		}
+		t.Run(name, func(t *testing.T) { fairShare(t, upload) })
+	}
+}
+
+func fairShare(t *testing.T, upload bool) {
+	rc := &fakeRoutes{b: &book{}, routes: map[string]routes.Route{}}
+	ids := make([]string, 6)
+	toks := make([]string, 6)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("vm-%020x", i+1)
+		tok, hash := mint(t)
+		toks[i] = tok
+		rc.routes[ids[i]] = routes.Route{ID: ids[i], Slot: i + 1,
+			Addr: netip.AddrFrom4([4]byte{10, 12, 0, byte(2*i + 1)}), Port: GatePort,
+			TokenHash: hash}
+	}
+	g := &shareGate{ok: ids[5], upload: upload, heads: map[string]int{}}
+	t.Cleanup(func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		for _, c := range g.conns {
+			_ = c.Close()
+		}
+	})
+	req := func(i int) string {
+		head := "Host: h1.hosts.bugnet.sh\r\nBugnet-Vm: " + ids[i] + "\r\nBugnet-Route-Token: " +
+			toks[i] + "\r\n"
+		if i == 5 {
+			return "GET /x HTTP/1.1\r\n" + head + "\r\n"
+		}
+		if upload {
+			return "POST /up HTTP/1.1\r\n" + head + "Content-Length: 100000000000\r\n\r\n"
+		}
+		return "GET /down HTTP/1.1\r\n" + head + "\r\n"
+	}
+	cost := func(i int) int64 {
+		parsed, err := http.ReadRequest(bufio.NewReader(strings.NewReader(req(i))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := requestCost + downloadCost + uploadHeld(parsed.ContentLength) + requestBytes(parsed)
+		if i < 5 && !upload {
+			n += int64(len(streamAnswer) + fieldCost*strings.Count(streamAnswer, "\n"))
+		}
+		return n
+	}
+	one := cost(0)
+	// five VMs of two requests each fill the relay, and each VM's own share holds three
+	held := newBudget(10*one+one/4, 3*one+one/2)
+	addr, cfg := relayConfig(t, newHandler(rc, g.dial, held))
+	type result struct {
+		vm, n int
+		code  int
+		body  string
+	}
+	results := make(chan result, 16)
+	clients := &conns{}
+	t.Cleanup(func() {
+		for _, c := range clients.all() {
+			_ = c.Close()
+		}
+	})
+	var streams [5][2]*http.Response
+	send := func(vm, n int) {
+		t.Helper()
+		c, err := smallReads(addr, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clients.add(c)
+		if _, err := io.WriteString(c, req(vm)); err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(c)
+		if upload {
+			go func() {
+				buf := make([]byte, 16<<10)
+				for {
+					if _, err := c.Write(buf); err != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				resp, err := http.ReadResponse(br, nil)
+				if err != nil {
+					return
+				}
+				b, _ := io.ReadAll(resp.Body)
+				results <- result{vm, n, resp.StatusCode, string(b)}
+			}()
+			return
+		}
+		_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("vm %d's stream gave %v (%v)", vm, resp, err)
+		}
+		// the visitor reads nothing more, so the stream stalls in its buffers
+		streams[vm][n] = resp
+	}
+	for vm := range 5 {
+		for n := range 2 {
+			send(vm, n)
+			waitFor(t, fmt.Sprintf("vm %d's request %d at the gate", vm, n),
+				func() bool { return g.count(ids[vm]) == n+1 })
+		}
+	}
+	waitFor(t, "the relay to fill", func() bool { return held.usedNow() == 10*one })
+	ask := func(vm int) (int, string) {
+		t.Helper()
+		c, err := tls.Dial("tcp", addr, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		if _, err := io.WriteString(c, strings.Replace(req(vm), "Content-Length: 100000000000",
+			"Content-Length: 0", 1)); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatalf("vm %d's request gave %v", vm, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	// a VM past its fair share ends nobody's request to make its own room
+	if code, body := ask(0); code != http.StatusServiceUnavailable ||
+		body != errRelayFull.Error()+"\n" {
+		t.Errorf("a third request of vm 0 gave %d %q, want 503 %q", code, body, errRelayFull)
+	}
+	if code, body := ask(5); code != http.StatusOK || body != "ok" {
+		t.Fatalf("the sixth VM's request gave %d %q, want 200", code, body)
+	}
+	// vm 0 is first of the five equally past their shares, and its oldest request ends
+	if upload {
+		select {
+		case r := <-results:
+			if r.vm != 0 || r.n != 0 || r.code != http.StatusServiceUnavailable ||
+				r.body != errEnded.Error()+"\n" {
+				t.Errorf("the ended request was vm %d's %d with %d %q, want vm 0's first with "+
+					"503 %q", r.vm, r.n, r.code, r.body, errEnded)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no stalled upload ended")
+		}
+	} else {
+		// the relay lets go of the ended stream though its visitor still reads nothing
+		waitFor(t, "the ended stream to let go", func() bool {
+			held.mu.Lock()
+			defer held.mu.Unlock()
+			return held.ending == 0
+		})
+		ended := streams[0][0]
+		done := make(chan error, 1)
+		go func() {
+			_, err := io.Copy(io.Discard, ended.Body)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Error("vm 0's first stream ended as if whole")
+			}
+		case <-time.After(8 * time.Second):
+			t.Fatal("vm 0's first stream did not end")
+		}
+	}
+	// the ended request lets go of its charge, and every other one holds its own
+	waitFor(t, "the ended request to let go", func() bool {
+		held.mu.Lock()
+		defer held.mu.Unlock()
+		return held.ending == 0 && held.byVM[ids[0]] == one
+	})
+	held.mu.Lock()
+	for vm := 1; vm < 5; vm++ {
+		if held.byVM[ids[vm]] != 2*one {
+			t.Errorf("vm %d holds %d, want its two requests' %d", vm, held.byVM[ids[vm]], 2*one)
+		}
+	}
+	held.mu.Unlock()
+	select {
+	case r := <-results:
+		t.Errorf("a second request ended: vm %d's %d with %d", r.vm, r.n, r.code)
+	case <-time.After(300 * time.Millisecond):
+	}
+	for _, c := range clients.all() {
+		_ = c.Close()
+	}
+	g.mu.Lock()
+	for _, c := range g.conns {
+		_ = c.Close()
+	}
+	g.mu.Unlock()
+	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+}
