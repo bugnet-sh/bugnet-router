@@ -56,8 +56,8 @@ ship_reason=ship-host
 fail_reason="ship-host status not ok"
 # An earlier cordon a ship carries is cut to this many bytes, so the failed wait's fits in 200
 held_max=170
-# The server half's lock and log, a dropped SSH session leaving the run going to its end
-lock=/run/lock/bugnet-ship-host.lock
+# The server half's lock, in a folder root's alone to write, and its log, which outlives an SSH drop
+lock=/run/bugnet-ship-host.lock
 log=/var/log/bugnet-ship-host.log
 version_re='^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$'
 
@@ -1027,6 +1027,13 @@ open_sales() {
 	taking
 }
 
+# lock_free stops a second ship in the server's checks, before its build and copy
+lock_free() {
+	exec 9>>"$lock"
+	flock -n 9 || die "another ship-host.sh run holds $lock"
+	exec 9>&-
+}
+
 # lock_and_log keeps a second ship out and logs every line, so a dropped SSH session ends nothing
 lock_and_log() {
 	exec 9>>"$lock"
@@ -1060,7 +1067,9 @@ remote_main() {
 	[[ $units == - || $units =~ ^[a-z0-9.,-]+$ ]] || die "the unit list is bad"
 	if ((dry)); then
 		stage='<stage>'
-	elif ((!check)); then
+	elif ((check)); then
+		lock_free
+	else
 		lock_and_log
 	fi
 	old=$(link_target "$current")

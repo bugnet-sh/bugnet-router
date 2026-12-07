@@ -127,11 +127,14 @@ In order, a ship:
    the ship stops it at once, leaving the cordon for the window's reboot to clear. The core
    that comes up after that reboot runs the new release uncordoned with its status never read,
    so read `bugnet-hostctl status` then, and cordon it until that reads ok.
-10. Uncordons and reads the core take creates, unless a reason was kept, whose cordon stays.
+10. Uncordons and reads the core take creates. A kept reason's cordon stays instead, and the
+    script reads that every part of it still stands: a core that restarted during the ship and
+    lost it is cordoned for it again, and the ship stops.
 
-The server half holds `/run/lock/bugnet-ship-host.lock`, so a second ship waits its turn, and
-writes every line to `/var/log/bugnet-ship-host.log`, so a dropped SSH session leaves the ship
-going to its end. Read that log after a drop.
+The server half holds `/run/bugnet-ship-host.lock`, in a folder only root writes, so a second
+ship or rollback stops at once, in the server's checks before its build and copy. It writes
+every line to `/var/log/bugnet-ship-host.log`, so a dropped SSH session leaves the ship going
+to its end. Read that log after a drop.
 
 `--first` has no core to cordon: after step 5 it runs the release's `setup-host.sh --pool`,
 enables and starts the units and the timers, and starts `bugnet-host-fcwatch.service` once

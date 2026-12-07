@@ -1591,7 +1591,7 @@ var shipStubs = map[string]string{
 	"sudo": `[ "$1" = -n ] && shift; exec "$@"`,
 	"systemctl": `log; case "$1 $*" in is-enabled*timer*) echo disabled; exit 1;; ` +
 		`is-enabled*) echo enabled; exit 0;; is-active*) exit 0;; esac; exit 0`,
-	// now is 2026-12-07T03:00:00Z, and -d reads a time of December 2026 alone
+	// now is 0300 UTC on 2026-12-07, and -d reads a time of December 2026 alone
 	"date": `case "$*" in *%Y%m%d*) echo 20261207-0300;; "-u +%s") echo 1796612400;; ` +
 		`"-u -d "*" +%s") set -- $(echo "$3" | tr 'T:Z-' '    '); ` +
 		`echo $((1796601600 + (1$3 - 107) * 86400 + (1$4 - 100) * 3600 + (1$5 - 100) * 60 + ` +
@@ -2310,6 +2310,27 @@ echo "after the ship: $(sed -n 2p <<<"$("$current/bugnet-hostctl" status)")"
 		!strings.Contains(calls, "cordon --reason ship-host\n") ||
 		!strings.Contains(calls, "cordon --reason ship-host\nstatus\nuncordon\nstatus\n") {
 		t.Errorf("a plain ship does not end taking creates:\n%s\n%s", out, calls)
+	}
+}
+
+// r2 adv M1, the lock sits where only root makes files, and a held one stops the checks at once
+func TestShipHostLockFree(t *testing.T) {
+	if _, err := exec.LookPath("flock"); err != nil {
+		t.Skip("flock is not installed")
+	}
+	out := shipFuncs(t, map[string]string{"DIR": t.TempDir()}, `
+echo "lock at $lock"
+lock=$DIR/lock
+( lock_free ) && echo "a free lock passes"
+exec 8>>"$lock"
+flock -n 8
+if ! ( lock_free ) 2>&1; then echo "a held lock stops it"; fi
+`)
+	for _, want := range []string{"lock at /run/bugnet-ship-host.lock\n", "a free lock passes\n",
+		"another ship-host.sh run holds", "a held lock stops it\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the lock check lacks %q:\n%s", want, out)
+		}
 	}
 }
 
