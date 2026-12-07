@@ -1680,6 +1680,9 @@ func shipRepo(t *testing.T, pinned bool) string {
 	toml := read(t, "host.toml")
 	if pinned {
 		toml = pinHostToml(toml)
+	} else {
+		toml = regexp.MustCompile(`cert_sha256 = "[0-9a-f]{64}"`).
+			ReplaceAllString(toml, `cert_sha256 = ""`)
 	}
 	tag := regexp.MustCompile(`(?m)^KERNEL_TAG=(.+)$`).FindStringSubmatch(read(t, "pins.conf"))
 	for name, body := range map[string]string{

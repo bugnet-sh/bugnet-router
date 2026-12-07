@@ -13,10 +13,12 @@ import (
 // production is the settings file ship-host.sh installs as /etc/bugnet-host/host.toml
 const production = "../../../deploy/host/host.toml"
 
-// The pin lines of the two network identities, each found once in host.toml
+// The pins of the two network identities and their lines, each found once in host.toml
 const (
-	selfPin = "from = \"62.72.21.74\"\nmax_vms = 512\ncert_sha256 = \"\""
-	devPin  = "from = \"dev_sources\"\nmax_vms = 2\ncert_sha256 = \"\""
+	selfSum = `"e4006db21f227cba5ffede50b6a37d5d9ddd5253eebf90b4b9af8176b89d48a8"`
+	devSum  = `"326233c6700dc2b980b48131af9b693754d0db04330cd7d8b9e36a37da8957d8"`
+	selfPin = "from = \"62.72.21.74\"\nmax_vms = 512\ncert_sha256 = " + selfSum
+	devPin  = "from = \"dev_sources\"\nmax_vms = 2\ncert_sha256 = " + devSum
 )
 
 // denyBlock is host.toml's deny_ranges list as written
@@ -99,8 +101,10 @@ func TestLoadProductionHostToml(t *testing.T) {
 		t.Errorf("admission\n got %+v\nwant %+v", c.Admission, adm)
 	}
 	ids := []Identity{
-		{Name: "self-client", Deployment: "main", From: "62.72.21.74", MaxVMs: 512},
-		{Name: "dev-client", Deployment: "dev", From: "dev_sources", MaxVMs: 2},
+		{Name: "self-client", Deployment: "main", From: "62.72.21.74", MaxVMs: 512,
+			CertSHA256: strings.Trim(selfSum, `"`)},
+		{Name: "dev-client", Deployment: "dev", From: "dev_sources", MaxVMs: 2,
+			CertSHA256: strings.Trim(devSum, `"`)},
 		{Name: "lab", Deployment: "lab", From: "local", MaxVMs: 2},
 	}
 	if !reflect.DeepEqual(c.Identities, ids) {
@@ -199,7 +203,7 @@ func TestLoadRefusesBadValues(t *testing.T) {
 		{`from = "dev_sources"`, `from = "anywhere"`, "identities[1].from"},
 		{`name = "lab"`, `name = "dev-client"`, "identities[2].name"},
 		{`deployment = "lab"`, `deployment = "dev"`, "identities[2].deployment"},
-		{devPin, strings.Replace(devPin, `""`, `"abc"`, 1), "identities[1].cert_sha256"},
+		{devPin, strings.Replace(devPin, devSum, `"abc"`, 1), "identities[1].cert_sha256"},
 		{"\"dev_sources\"\nmax_vms = 2", "\"dev_sources\"\nmax_vms = 513",
 			"identities[1].max_vms"},
 		{`name = "4x8"`, `name = "2x2"`, "sizes[3].name"},
@@ -242,7 +246,8 @@ func TestLoadRefusesMissingFile(t *testing.T) {
 }
 
 func TestCheckPins(t *testing.T) {
-	c, err := Load(production)
+	c, err := Load(variant(t, selfPin, strings.Replace(selfPin, selfSum, `""`, 1),
+		devPin, strings.Replace(devPin, devSum, `""`, 1)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,8 +256,7 @@ func TestCheckPins(t *testing.T) {
 		!strings.Contains(err.Error(), "dev-client") || strings.Contains(err.Error(), "lab") {
 		t.Errorf("empty pins of the network identities: %v", err)
 	}
-	c, err = Load(variant(t, selfPin, strings.Replace(selfPin, `""`, pinOf("ab"), 1),
-		devPin, strings.Replace(devPin, `""`, pinOf("cd"), 1)))
+	c, err = Load(production)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,8 +271,8 @@ func pinOf(pair string) string {
 }
 
 func TestLoadRefusesSharedPin(t *testing.T) {
-	_, err := Load(variant(t, selfPin, strings.Replace(selfPin, `""`, pinOf("ab"), 1),
-		devPin, strings.Replace(devPin, `""`, pinOf("ab"), 1)))
+	_, err := Load(variant(t, selfPin, strings.Replace(selfPin, selfSum, pinOf("ab"), 1),
+		devPin, strings.Replace(devPin, devSum, pinOf("ab"), 1)))
 	if err == nil || !strings.Contains(err.Error(), "identities[1].cert_sha256 must differ") {
 		t.Fatalf("two identities with one pin load: %v", err)
 	}

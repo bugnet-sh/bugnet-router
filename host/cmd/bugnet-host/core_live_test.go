@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,6 +73,8 @@ func scratchConfig(t *testing.T, work, bin string) string {
 		}
 		doc = strings.Replace(doc, old, repl, 1)
 	}
+	pin := regexp.MustCompile(`cert_sha256 = "[0-9a-f]{64}"`)
+	doc = pin.ReplaceAllString(doc, `cert_sha256 = ""`)
 	p := filepath.Join(work, "host.toml")
 	if err := os.WriteFile(p, []byte(doc), 0o644); err != nil {
 		t.Fatal(err)
