@@ -899,6 +899,21 @@ func TestDetectorFireCutsThenEnds(t *testing.T) {
 	}
 }
 
+func TestDetectorCountsABurstBeforeTheFirstReading(t *testing.T) {
+	r := newRig(t)
+	rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+	// the guest's burst lands before the core's first reading of its slot
+	r.advance(5 * time.Second)
+	r.slots.mu.Lock()
+	r.slots.counters[rec.Slot] = netslot.Counters{Mining: 30}
+	r.slots.mu.Unlock()
+	r.core.Sweep()
+	if got := r.record(rec.ID); got.EndReason != records.EndAbuseMining {
+		t.Errorf("a burst before the first reading left the VM %s %s, want abuse_mining",
+			got.State, got.EndReason)
+	}
+}
+
 func TestProblemLines(t *testing.T) {
 	cases := map[string]struct {
 		set  func(r *rig)
