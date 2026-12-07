@@ -57,7 +57,7 @@ cert_sha256 = "e4006db21f227cba5ffede50b6a37d5d9ddd5253eebf90b4b9af8176b89d48a8"
 name = "dev-client"
 deployment = "dev"
 from = "dev_sources"
-max_vms = 2
+max_vms = 512
 cert_sha256 = "326233c6700dc2b980b48131af9b693754d0db04330cd7d8b9e36a37da8957d8"
 
 [[identities]]
