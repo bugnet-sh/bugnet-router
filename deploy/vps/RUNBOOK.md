@@ -1273,9 +1273,9 @@ production ships run from `lanes/c1/router` on `deploy/prod`.
 
    The steps, in order: check the server (`current`, the core unit, the API's keys, the relay's
    `gate.pem`, the two heartbeat lines of `host.env`, a release name not used yet) and say so
-   when the Firecracker version changes; build `bugnet-host` and `bugnet-hostctl` for
-   linux/amd64 with `CGO_ENABLED=0`; take Firecracker, the jailer and the guest kernel of
-   `deploy/host/pins.conf`, each checked against its pin; copy them with the committed
+   when the Firecracker version changes; take Firecracker, the jailer and the guest kernel of
+   `deploy/host/pins.conf`, each checked against its pin; build `bugnet-host` and
+   `bugnet-hostctl` for linux/amd64 with `CGO_ENABLED=0`; copy them all with the committed
    `deploy/host` and mining list over admin SSH to `/opt/bugnet/host/<v>/` and check
    `SHA256SUMS` there; point `current` at it and `previous` at the old one; install `host.toml`,
    the mining list and every unit of `deploy/host/systemd`; read the core's problem lines and
@@ -1302,7 +1302,11 @@ production ships run from `lanes/c1/router` on `deploy/prod`.
    If `status` does not read `ok` within 180 s, the script prints the lines that hold it and
    stops, and the core stays cordoned `ship-host status not ok`. Fix those lines, check
    `status`, then `sudo /opt/bugnet/host/current/bugnet-hostctl uncordon`, or roll back.
-4. **Check.** `status` prints `ok`, and the release's own check prints no `fail`:
+   Two lines ask for a plan rather than a fix, so they cannot clear then:
+   `Firecracker v<new> is out, v<old> is shipped` (13.4) and `SMART warning: ...`. Read their
+   row in 13.9 and uncordon past them. `status` shows them until the plan is done.
+4. **Check.** `status` prints `ok`, or only a line uncordoned past in step 3, and the release's
+   own check prints no `fail`:
 
    ```sh
    sudo /opt/bugnet/host/current/deploy/host/check-host.sh
@@ -1323,7 +1327,9 @@ A rollback across a Firecracker change makes every template built on the newer F
 not ready, since a snapshot loads only on the Firecracker that took it. `self` then sells again
 once the router names an image version with templates of the Firecracker that runs: the previous
 image version, if it is not retired yet, or a new build (13.4). So retire the older image version
-only after a new Firecracker has served a day.
+only after a new Firecracker has served a day. When the newer Firecracker is also the newest
+release, the rolled back core shows `Firecracker v<new> is out, v<old> is shipped` as a new line,
+which holds the status wait: uncordon past it, as step 3 says.
 
 Settings: a change to `deploy/host/host.toml` is a commit and a ship, never an edit on the
 server. The `host.env` lines also go through the ship: `--env FILE` names a private file on the
@@ -1462,9 +1468,11 @@ the window with no person needed (spec 8.5, decision 12.6 c):
    ends. The core waits up to 10 minutes for production VMs to end, then reboots.
 4. After the boot, recovery ends any VM still recorded as `host_reboot`, an outage refund. The
    templates load and admission opens. The cordon and `drain_by` are gone, since the window's
-   state lives on a tmpfs. The reboot stops both heartbeats (13.9) until the core reads well
-   again. Whether that pages depends on the outside check's grace, which is set to cover a
-   window's reboot: `<after Task 37>`.
+   state lives on a tmpfs. A window pages through its own lines in any case: the pending fix's
+   line (`reboot required`, or the security fix line of 13.9) holds the outside heartbeat failed
+   from then on, and the window's cordon is a new problem line at 04:00 UTC. The reboot also
+   stops both heartbeats (13.9) until the core reads well again. Whether those missed pings page
+   on top depends on the outside check's grace: `<after Task 37>`.
 
 Check a window afterwards:
 
@@ -1513,13 +1521,17 @@ The server holds no money state and nothing a user keeps, so it has no backup. A
 record, the CA on the Mac and the `host.env` lines. Every VM is lost; the router reads each one
 gone and refunds it as Bugnet's own outage.
 
-1. **Founder.** Reinstall Ubuntu 22.04 from OneProvider's panel, or have the disk replaced, with
-   the admin user `bugnet`, the Mac's key `~/.ssh/bugnet_sandbox.pub` and passwordless sudo. A new
-   address also needs a new `h1.hosts.bugnet.sh` A record and a code change at every place the
-   router names `62.210.129.131`. `git grep -n 62.210.129.131` in `router` lists them: the
-   daemon's `host.toml`, host table and units, `host/internal/netslot/rules.go`, the default SSH
-   destinations of `ship-host.sh`, `image.sh` and `host-test.sh`, `[self] addr` in
-   `config/router.toml`, and their tests.
+1. **Founder.** Reinstall Ubuntu 22.04 from OneProvider's panel, with the admin user `bugnet`,
+   the Mac's key `~/.ssh/bugnet_sandbox.pub` and passwordless sudo. A replaced disk takes the
+   reinstall too, even `sdb` alone: the system on `sda` keeps the dead pool's
+   `/var/lib/bugnet-host/thin.json`, templates and records and an enabled core, so
+   `setup-host.sh --pool` skips the new disk and step 6's `--first` refuses. The reinstall gives
+   the server a new host key: on the Mac, drop the old one with `ssh-keygen -R 62.210.129.131`
+   before step 2. A new address also needs a new `h1.hosts.bugnet.sh` A record and a code change
+   at every place the router names `62.210.129.131`. `git grep -n 62.210.129.131` in `router`
+   lists them: the daemon's `host.toml`, host table and units, `host/internal/netslot/rules.go`,
+   the default SSH destinations of `ship-host.sh`, `image.sh` and `host-test.sh`, `[self] addr`
+   in `config/router.toml`, and their tests.
 2. **Copy the setup scripts** from the Mac, in `lanes/c1/router`. `COPYFILE_DISABLE=1` and the two
    flags keep macOS's `._` files out (11.3):
 
@@ -1590,9 +1602,11 @@ gone and refunds it as Bugnet's own outage.
    with `certs put`, and waits up to 180 s for `status` to read `ok`. On a first ship every
    problem line holds it. If one stands, such as `reboot required` or `clock unsynced`, the core
    stays cordoned `ship-host status not ok`: fix the line, check `status`, then
-   `sudo /opt/bugnet/host/current/bugnet-hostctl uncordon`. A `--first` that stopped before the
-   core started runs again under a new version name. Once the core has started, `--first`
-   refuses, and later ships are plain ones.
+   `sudo /opt/bugnet/host/current/bugnet-hostctl uncordon`. While the pin lags Firecracker's
+   newest release, every first ship meets `Firecracker v<new> is out, v<old> is shipped`.
+   Uncordon past it, and past a `SMART warning`, as 13.2 step 3 says. A `--first` that stopped
+   before the core started runs again under a new version name. Once the core has started,
+   `--first` refuses, and later ships are plain ones.
 
    Then delete the Mac's copies of `host-server-key.pem` and the relay's `key.pem`, as the script
    says.
@@ -1603,6 +1617,8 @@ gone and refunds it as Bugnet's own outage.
    scripts/image.sh check self --channel prod --version <image>
    ```
 
+   The build writes each size's bytes into `deploy/image/builds/prod-<image>.json`. Commit and
+   push that change, as 13.4 step 5 does, or the next ship refuses the checkout.
 8. **The router's pair.** Install the `vps/` folder of step 4 with `deploy.sh mtls-host` and deploy
    the current version again (13.7 steps 3 and 5). The router reaches the server from then on.
    Doing it after step 7 keeps the core from raising `template missing` for the router's version.
@@ -1671,8 +1687,14 @@ old pair, so `self` sells nothing between steps 4 and 5. Do them back to back:
    ```
 
 2. Put the new `self-client` and `dev-client` pins into `deploy/host/host.toml`, and commit.
-3. Copy the `vps/` folder to the VPS: `scp -P 2222 -r ~/bugnet-host-mtls-<date>/vps
-   <admin>@62.72.21.74:self-mtls`.
+3. Copy the `vps/` folder to a new folder on the VPS. Never reuse the first install's
+   `self-mtls`: `scp -r` into a folder that exists puts the files one level down, where step 5
+   does not find them.
+
+   ```sh
+   scp -P 2222 -r ~/bugnet-host-mtls-<date>/vps <admin>@62.72.21.74:self-mtls-<date>
+   ```
+
 4. Ship the daemon with the new pins and the `server/` folder (13.2), then delete the Mac's
    `host-server-key.pem`, as the script says. The old `self-client` stops working now: quotes
    show `self` unavailable, and `/monitor` shows `self host not reached for <n> s`.
@@ -1685,13 +1707,13 @@ old pair, so `self` sells nothing between steps 4 and 5. Do them back to back:
    `router-api` and `router-worker` read it at their start (deploy README "First deploy"):
 
    ```sh
-   sudo ~/bugnet-deploy/<current>/deploy.sh mtls-host self-mtls
+   sudo ~/bugnet-deploy/<current>/deploy.sh mtls-host ~/self-mtls-<date>
    cd ~/bugnet-deploy/<current> && sudo ./deploy.sh <current> ./bin
    ```
 
 6. Check: `/monitor` has no `self` line, and `certs` on the server shows the new `api` date.
-   Delete every file a `delete_once_copied=` line named. The `dev/` folder stays on the Mac for
-   the live tests.
+   Delete every file a `delete_once_copied=` line named. On the VPS, `rm -r ~/self-mtls-<date>`,
+   whose key `mtls-host` deleted already. The `dev/` folder stays on the Mac for the live tests.
 
 ### 13.8 Dev source entries
 
@@ -1738,9 +1760,9 @@ The core keeps a list of problem lines. Three places show them:
 | `cordoned: <reasons>` | No create is taken. Reasons: an operator's text (`operator` when none was given), `window`, `recovery has not finished`, `host table missing or changed: ...`, `disk failed: ...`, `the thin pool is full`, `escape suspected`, `the Firecracker version is unread, ...`, or a recovery hold's error | Read the reason; the other lines name the cause. `uncordon` lifts only the operator's, the window's, an escape's and a healed disk's |
 | `escape suspected: VM <id>: <cause>` | A VM's socket peer was not its own Firecracker. The core ended that VM as `vmm_crash` and cordoned | Treat as an incident. Tell the founder, keep the cordon, read the VM's record and `logs/<id>`, and uncordon only once the cause is known |
 | `host table missing or changed` (in the cordon) | `inet bugnet_host` does not read back by its hash | `sudo /opt/bugnet/host/current/deploy/host/check-host.sh host-table nftables`. Rules change only through `setup-host.sh` (ruling R4) |
-| `disk error: ...`, `disk failed` (in the cordon) | The thin pool reads failed or read-only, or the kernel logged an I/O error on a pool disk. Every VM ended `disk_failed`, an outage refund | `sudo smartctl -a /dev/sdb`, then a disk swap and a rebuild (13.6) |
+| `disk error: ...`, `disk failed` (in the cordon) | The thin pool reads failed or read-only, or the kernel logged an I/O error on a pool disk. Every VM ended `disk_failed`, an outage refund | `sudo smartctl -a /dev/sdb`, then a disk swap, which takes a reinstall and a rebuild (13.6) |
 | `thin pool over 80%: data <n>%, metadata <n>%` | The sandboxes' disk fills. At 100% the core cordons | Retire old image versions (13.4). Many large live VMs are the other cause |
-| `SMART warning: ...` | `smartd` saw a disk warning | Plan a disk swap with OneProvider before it fails |
+| `SMART warning: ...` | `smartd` saw a disk warning | Plan a disk swap with OneProvider before it fails. A swap is a rebuild (13.6) |
 | `reboot required` | An update waits for the Tuesday window | Nothing; the window reboots (13.5). For a VM escape fix, `window now` |
 | `clock unsynced` | chrony is not in sync. The router stops `self` starts past 2 s of skew | `chronyc tracking`, `systemctl status chrony` |
 | `memory under the floor: <n> MiB free, floor 2048 MiB` | Free memory, less the templates' cache, is under the host floor | Look at `status`. Reclaim starts under 1,024 MiB (13.10) |
