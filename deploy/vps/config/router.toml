@@ -93,7 +93,7 @@ enabled = false
 cost_alert_fraction = 0.03
 
 [abuse]
-self_degraded = "provider_failed"  # a self VM that stays degraded is an outage
+self_degraded = "provider_failed"  # a provider failure under the daily cap, not an outage (2.8)
 self_abuse = "control_lost"   # decision 12.15 a, a detector end gives a strike, abuse blocks
 self_crash_outage = false     # true once the lab shows no guest can cause vmm_crash or oom
 
