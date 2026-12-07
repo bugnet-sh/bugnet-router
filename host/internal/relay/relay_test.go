@@ -1339,6 +1339,13 @@ func (b *budget) usedNow() int64 {
 	return b.used
 }
 
+// emptyNow says a budget holds no charge and no answer's idle slot
+func (b *budget) emptyNow() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used == 0 && b.promised == 0
+}
+
 // shortLines is n header lines of 65 bytes each, every one a field of its own
 func shortLines(n int) string {
 	var b strings.Builder
@@ -1394,7 +1401,7 @@ func TestGateAnswerLinesJoinTheCharge(t *testing.T) {
 				t.Errorf("an answer past the share gave %d %q with the gate's mark %q, want 503 %q",
 					resp.StatusCode, body, resp.Header.Get("Bugnet-Gate-Response"), errVMFull)
 			}
-			waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+			waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 		})
 	}
 }
@@ -1448,7 +1455,7 @@ func TestGateAnswerKeepsItsBytesAndLinesOnceParsed(t *testing.T) {
 				t.Errorf("the streaming answer holds %d bytes of the budget, want %d", got, want)
 			}
 			_ = resp.Body.Close()
-			waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+			waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 		})
 	}
 }
@@ -1494,7 +1501,7 @@ func TestBodyReadWithTheHeaderHoldsNothing(t *testing.T) {
 			headCharge)
 	}
 	_ = resp.Body.Close()
-	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 }
 
 func TestGateAnswerTrailerKeys(t *testing.T) {
@@ -1587,7 +1594,7 @@ func TestGateAnswerTrailerKeys(t *testing.T) {
 				resp.StatusCode, body, marked, len(resp.Trailer), c.want)
 		}
 	}
-	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 }
 
 func TestParsedChargesTheKeysItKeeps(t *testing.T) {
@@ -1819,7 +1826,7 @@ func TestRequestLetsGoOfItsHeaderAsItEnds(t *testing.T) {
 			if c.name == "relayed" && waits == 0 {
 				t.Error("the relayed request never reached Go's close wait, so nothing was shown")
 			}
-			waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+			waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 		})
 	}
 }
@@ -1877,7 +1884,7 @@ func TestRequestTrailerKeys(t *testing.T) {
 			t.Errorf("a request of %s asked the core %d times and reached the gate", c.name, asked)
 		}
 	}
-	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 	// each trailer key is charged twice beside its field, as the transport writes it again
 	q := &http.Request{Method: http.MethodPost, RequestURI: "/x", Header: http.Header{}}
 	bare := requestBytes(q)
@@ -1945,7 +1952,7 @@ func TestRequestFieldsJoinTheCharge(t *testing.T) {
 			t.Errorf("a request of %d fields gave %d, want %d", fields, resp.StatusCode, want)
 		}
 	}
-	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 }
 
 func TestShareHoldsTheEdgesRequests(t *testing.T) {
@@ -2109,7 +2116,7 @@ func TestGateAnswersStayInTheShare(t *testing.T) {
 			for _, c := range conns {
 				_ = c.Close()
 			}
-			waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+			waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 		})
 	}
 }

@@ -231,7 +231,7 @@ func TestBackstopRefusesACharge(t *testing.T) {
 		close(g.release)
 		a := <-got
 		refused(t, a.resp, a.text)
-		waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+		waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 	})
 }
 
@@ -500,7 +500,7 @@ func TestCloseWaitStaysInTheCharge(t *testing.T) {
 					"%.1f MiB", n, float64(kept-used)/(1<<20), float64(used)/(1<<20),
 					float64(bound)/(1<<20))
 			}
-			waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+			waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 		})
 	}
 }
@@ -573,7 +573,7 @@ func edgeRate(t *testing.T, held *budget, s cutShape, vms, workers int,
 	close(stop)
 	wg.Wait()
 	peak = stopPeak()
-	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 	return peak, lead, codes, g.heads.Load()
 }
 
@@ -699,14 +699,14 @@ func TestConnectionHoldsItsChargeUntilGoLetsGo(t *testing.T) {
 	}
 	held.mu.Unlock()
 	tr.CloseIdleConnections()
-	waitFor(t, "the closed connection's charge to go", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the closed connection's charge to go", func() bool { return held.emptyNow() })
 	// a line Go keeps while its connection idles ends the connection with its answer
 	if resp := send("/x?q=" + strings.Repeat("q", longLine)); resp.StatusCode != http.StatusOK ||
 		!resp.Close {
 		t.Errorf("a long line gave %d, closing %v, want its connection closed", resp.StatusCode,
 			resp.Close)
 	}
-	waitFor(t, "the long line's charge to go", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the long line's charge to go", func() bool { return held.emptyNow() })
 	// the relay's own refusal of a long line ends its connection too
 	q, _ := http.NewRequest(http.MethodGet, "https://"+addr+"/x?q="+strings.Repeat("q", longLine),
 		nil)
@@ -720,7 +720,7 @@ func TestConnectionHoldsItsChargeUntilGoLetsGo(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden || !resp.Close {
 		t.Errorf("a long line with a bad token gave %d, closing %v", resp.StatusCode, resp.Close)
 	}
-	waitFor(t, "the refused long line's charge to go", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the refused long line's charge to go", func() bool { return held.emptyNow() })
 }
 
 // TestEarlyAnswerReachesTheEdge sends a POST whose body never comes to a gate that answers at once
@@ -753,7 +753,7 @@ func TestEarlyAnswerReachesTheEdge(t *testing.T) {
 				t.Fatalf("3 s after the gate answered, the client has %v (%v)", resp, err)
 			}
 			_ = c.Close()
-			waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+			waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 		})
 	}
 }

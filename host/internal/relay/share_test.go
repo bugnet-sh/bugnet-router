@@ -472,7 +472,7 @@ func endStalled(t *testing.T, hints bool) {
 	_ = c.Close()
 	_ = cb.Close()
 	g.closeAll()
-	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 }
 
 func fairShare(t *testing.T, upload bool) {
@@ -667,7 +667,7 @@ func fairShare(t *testing.T, upload bool) {
 		_ = c.Close()
 	}
 	g.mu.Unlock()
-	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 }
 
 func TestIdleConnectionsHaveABound(t *testing.T) {
@@ -713,7 +713,7 @@ func TestIdleConnectionsHaveABound(t *testing.T) {
 		t.Errorf("two VMs beside 10 MiB of idle connections have shares of %d, want 15 MiB", got)
 	}
 	want := "relay: closed 1 connections from the edge after their answers, past the 10 MiB " +
-		"idle connections may hold"
+		"that idle connections and the answers keeping theirs may hold"
 	if !slices.Equal(lines, []string{want}) {
 		t.Errorf("the close wrote %q, want %q", lines, want)
 	}
@@ -1146,7 +1146,7 @@ func TestIdleConnectionsLeaveRoomForOtherVMs(t *testing.T) {
 	for _, c := range clients.all() {
 		_ = c.Close()
 	}
-	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 	if held.promised != 0 {
 		t.Errorf("the empty budget still holds %d idle slots", held.promised)
 	}
@@ -1196,7 +1196,7 @@ func TestIdleConnectionGivesBackItsChargeAsItIsReused(t *testing.T) {
 			"idle charge of %d", n, used, idle, idleCost)
 	}
 	_ = c.Close()
-	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 }
 
 // stallListener hands out connections whose writes wait once stalled, until release is closed
@@ -1462,7 +1462,7 @@ func TestRelayEndsARequestHeldPastItsHandler(t *testing.T) {
 	for _, c := range clients.all() {
 		_ = c.Close()
 	}
-	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 	held.mu.Lock()
 	defer held.mu.Unlock()
 	if len(held.live) != 0 || len(held.lingering) != 0 || len(held.byVM) != 0 {

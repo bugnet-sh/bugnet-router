@@ -282,7 +282,7 @@ func TestRefusedUpgradeEndsItsConnection(t *testing.T) {
 		t.Errorf("a refused upgrade gave %d %q, closing %v, %v", resp.StatusCode, b, resp.Close,
 			resp.Header)
 	}
-	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the budget to empty", func() bool { return held.emptyNow() })
 }
 
 func TestGateCloseOptionsThatFailWriteALine(t *testing.T) {
@@ -294,9 +294,8 @@ func TestGateCloseOptionsThatFailWriteALine(t *testing.T) {
 		lines = append(lines, fmt.Sprintf(format, args...))
 	})
 	// a fresh limit, as earlier runs in the process may have taken its window's lines
-	old := closeLines
-	closeLines = newCloseLines()
-	t.Cleanup(func() { closeLines = old })
+	old := closeLines.Swap(newCloseLines())
+	t.Cleanup(func() { closeLines.Store(old) })
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

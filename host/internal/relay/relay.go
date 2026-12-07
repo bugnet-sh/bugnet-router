@@ -890,7 +890,7 @@ type budget struct {
 	perVM int64
 	// endMax bounds ending, what the requests the relay ended for room still hold
 	endMax int64
-	// idleMax bounds idle, past it a connection closes as it goes idle instead of holding a charge
+	// idleMax bounds idle and the slots answers hold, past it an answer's header ends its link
 	idleMax int64
 	// mem refuses every charge while the relay's memory is past its line, nil for no backstop
 	mem *backstop
@@ -1109,7 +1109,8 @@ func (b *budget) endLines() []string {
 	}
 	if n, _ := b.due(&b.shut, now); n > 0 {
 		lines = append(lines, fmt.Sprintf("relay: closed %d connections from the edge after their "+
-			"answers, past the %d MiB idle connections may hold", n, b.idleMax>>20))
+			"answers, past the %d MiB that idle connections and the answers keeping theirs "+
+			"may hold", n, b.idleMax>>20))
 	}
 	return lines
 }
@@ -1226,7 +1227,7 @@ func (b *budget) closes(t *target) bool {
 	return full
 }
 
-// keep gives back all t holds but k, kept for the relay alone unless idle would pass idleMax
+// keep gives back all t holds but k, kept for the relay unless idle and held slots pass idleMax
 func (b *budget) keep(t *target, k int64) (int64, bool) {
 	b.mu.Lock()
 	// the slot t's answer held goes back first, so its connection finds it free as it goes idle

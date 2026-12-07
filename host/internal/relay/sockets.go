@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -98,7 +99,9 @@ func capGate(c net.Conn) error {
 }
 
 // closeLines carries the lines about gate sockets whose close the kernel would not set up
-var closeLines = newCloseLines()
+var closeLines atomic.Pointer[lineLimit]
+
+func init() { closeLines.Store(newCloseLines()) }
 
 // newCloseLines is a limit for lines about gate sockets, writing to the relay's writer of the time
 func newCloseLines() *lineLimit {
@@ -114,7 +117,7 @@ func endGate(c net.Conn, stream bool) error {
 		return c.Close()
 	}
 	if err := lingerGate(tc, stream); err != nil {
-		closeLines.logf("relay: a gate socket's close options: %v", err)
+		closeLines.Load().logf("relay: a gate socket's close options: %v", err)
 	}
 	if !stream {
 		return tc.Close()
@@ -201,7 +204,7 @@ func (s draining) done(now time.Time) bool {
 	case err != nil:
 		// the user timeout alone bounds a socket whose queue cannot be read
 		if !errors.Is(err, net.ErrClosed) {
-			closeLines.logf("relay: a stream gate socket's queue: %v", err)
+			closeLines.Load().logf("relay: a stream gate socket's queue: %v", err)
 		}
 	case n > 0 && now.Before(s.until):
 		return false

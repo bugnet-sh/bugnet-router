@@ -172,7 +172,7 @@ func TestClosedGateKeepsNoUpload(t *testing.T) {
 			t.Fatalf("the gate's early answer gave %v (%v)", resp, err)
 		}
 	}
-	waitFor(t, "the requests to end", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the requests to end", func() bool { return held.emptyNow() })
 	if len(dialed.all()) != n {
 		t.Fatalf("%d requests dialed %d gate connections", n, len(dialed.all()))
 	}
@@ -224,7 +224,7 @@ func TestStreamCloseDeliversItsLastFrame(t *testing.T) {
 		}
 		_ = c.Close()
 		// the request lets go of its charge once the relay closed both sides
-		waitFor(t, "the stream to end", func() bool { return held.usedNow() == 0 })
+		waitFor(t, "the stream to end", func() bool { return held.emptyNow() })
 		closed := time.Now()
 		if n := finWait1(t, g.port); n != 1 {
 			t.Fatalf("%d closed gate sockets queue the last frame, want 1", n)
@@ -327,7 +327,7 @@ func TestStreamCloseResetsATricklingGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = c.Close()
-	waitFor(t, "the stream to end", func() bool { return held.usedNow() == 0 })
+	waitFor(t, "the stream to end", func() bool { return held.emptyNow() })
 	closed := time.Now()
 	if n := finWait1(t, port); n != 1 {
 		t.Fatalf("%d closed gate sockets queue the last frame, want 1", n)
