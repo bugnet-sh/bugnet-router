@@ -41,7 +41,9 @@ func TestSelfPriceTable(t *testing.T) {
 		price func(selfPrice) int64
 	}{
 		{"b", nil, func(r selfPrice) int64 { return r.b }},
-		{"a", func(s *config.Self) { s.MinOrderMicros = 0 }, func(r selfPrice) int64 { return r.a }},
+		{"a", func(s *config.Self) {
+			s.MinOrderMicros = 0
+		}, func(r selfPrice) int64 { return r.a }},
 		{"c", func(s *config.Self) {
 			s.VCPUHourPriceMicros, s.GiBHourPriceMicros = 3500, 1800
 		}, func(r selfPrice) int64 { return r.c }},
@@ -101,7 +103,10 @@ func selfPriceOf(
 		land, ok := selfLanding(e, cfg, w)
 		return land.PriceMicros, ok
 	}
-	base, _ := c.Get(p.ExtensionOf)
+	base, ok := c.Get(p.ExtensionOf)
+	if !ok {
+		t.Fatalf("the catalog has no %s, the base of %s", p.ExtensionOf, id)
+	}
 	land, ok := selfLanding(e, cfg, base)
 	if !ok || minutes != p.Minutes {
 		return 0, false

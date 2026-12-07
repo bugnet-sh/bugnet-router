@@ -2,6 +2,7 @@ package catalog_test
 
 import (
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +34,7 @@ func productionRegistry(t *testing.T) (*provider.Registry, config.Config) {
 	return productionRegistryWith(t, nil)
 }
 
-// productionRegistryWith builds production's providers once set, when not nil, changed the settings
+// productionRegistryWith builds production's providers after set, if not nil, changes the settings
 func productionRegistryWith(
 	t *testing.T, set func(*config.Config),
 ) (*provider.Registry, config.Config) {
@@ -129,6 +130,33 @@ func TestProductionCatalogAtTheCut(t *testing.T) {
 	}
 }
 
+// TestProductionSettingsAtTheCut holds each stage 1 setting to the decision behind it
+func TestProductionSettingsAtTheCut(t *testing.T) {
+	cfg, err := config.LoadFile("../../deploy/vps/config/router.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []struct {
+		name string
+		ok   bool
+	}{
+		{"self first in providers (spec 10 stage 1)", len(cfg.Providers) > 0 &&
+			cfg.Providers[0] == "self"},
+		{"self in previews.providers", slices.Contains(cfg.Previews.Providers, "self")},
+		{"self in secrets.providers", slices.Contains(cfg.Secrets.Providers, "self")},
+		{"wallets.max_concurrent at no cap (12.9)", cfg.Wallets.MaxConcurrent == 1000000},
+		{"abuse.self_degraded provider_failed (2.8)", cfg.Abuse.SelfDegraded == "provider_failed"},
+		{"abuse.self_abuse control_lost (12.15 a)", cfg.Abuse.SelfAbuse == "control_lost"},
+		{"abuse.self_crash_outage false (R12)", !cfg.Abuse.SelfCrashOutage},
+		{"self.ops_per_second 500 (R34)", cfg.ProviderOps["self"] == 500},
+		{"self.max_lifetime 24h7m (12.5 c)", cfg.Self.MaxLifetime == 24*time.Hour+7*time.Minute},
+	} {
+		if !s.ok {
+			t.Errorf("production misses %s", s.name)
+		}
+	}
+}
+
 // landed names each landing's provider and size
 func landed(lands []placement.Landing) []string {
 	var out []string
@@ -160,10 +188,11 @@ func TestProductionWindows(t *testing.T) {
 	if !ok || lium.MaxLifetime < 110*time.Minute+placement.LifetimeSlack {
 		t.Errorf("lium runs %s at most, want 110m and the slack", lium.MaxLifetime)
 	}
-	// self runs the day-long CPU window the cut sells
-	day := time.Duration(most.CPU)*time.Minute + placement.LifetimeSlack
+	// self runs the day-long CPU window the cut sells, and 2 minutes of boot before ready
+	day := time.Duration(most.CPU)*time.Minute + placement.LifetimeSlack + 2*time.Minute
 	if self, ok := caps["self"]; !ok || self.MaxLifetime < day {
-		t.Errorf("self runs %s at most, want %d minutes and the slack", self.MaxLifetime, most.CPU)
+		t.Errorf("self runs %s at most, want %d minutes, the slack and the boot", self.MaxLifetime,
+			most.CPU)
 	}
 	if got := placement.LongestRun(caps["e2b"].MaxLifetime, 10, 120); got != 50 {
 		t.Errorf("e2b's longest 10-minute window is %d, want 50", got)
