@@ -142,7 +142,11 @@ func (c *Core) ping(now time.Time) {
 
 // prune removes tombstones past their day with the drain's files of each (R28)
 func (c *Core) prune(now time.Time) {
-	ids, err := c.d.Records.Prune(now, c.cfg.Tombstone)
+	// a tomb the core still holds names a slot still held, its record stays until it settles
+	c.mu.Lock()
+	held := slices.Collect(maps.Keys(c.tombs))
+	c.mu.Unlock()
+	ids, err := c.d.Records.Prune(now, c.cfg.Tombstone, held...)
 	c.note("prune", err)
 	if c.d.LogsDir == "" || len(ids) == 0 {
 		return

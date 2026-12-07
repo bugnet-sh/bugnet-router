@@ -276,6 +276,10 @@ func TestPruneKeepsTombstones24h(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// an id the caller still holds stays however old
+	if ids, err := s.Prune(now, 24*time.Hour, old.ID); err != nil || len(ids) != 0 {
+		t.Fatalf("Prune holding %s = %v, %v, want none", old.ID, ids, err)
+	}
 	ids, err := s.Prune(now, 24*time.Hour)
 	if err != nil || !slices.Equal(ids, []string{old.ID}) {
 		t.Fatalf("Prune = %v, %v, want [%s]", ids, err, old.ID)

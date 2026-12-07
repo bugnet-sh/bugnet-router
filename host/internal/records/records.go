@@ -322,15 +322,15 @@ func (s *Store) RemoveStrayFiles() ([]string, error) {
 	return out, nil
 }
 
-// Prune removes tombstones that ended more than keep before now with their files, naming them
-func (s *Store) Prune(now time.Time, keep time.Duration) ([]string, error) {
+// Prune removes tombstones ended more than keep before now with their files, held ids kept
+func (s *Store) Prune(now time.Time, keep time.Duration, held ...string) ([]string, error) {
 	all, err := s.All()
 	if err != nil {
 		return nil, err
 	}
 	var ids []string
 	for _, r := range all {
-		if r.State != StateGone || now.Sub(r.EndedAt) <= keep {
+		if r.State != StateGone || now.Sub(r.EndedAt) <= keep || slices.Contains(held, r.ID) {
 			continue
 		}
 		// The waiter's files go first, so a crash between never leaves them without a record

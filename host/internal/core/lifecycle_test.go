@@ -2029,7 +2029,8 @@ func TestPauseWritesItsRecordFirst(t *testing.T) {
 			!slices.Contains(got, "balloon 0") {
 			t.Fatalf("a pause whose record the disk refused did %v", got)
 		}
-		// the next sweep pauses it with its record, and a restart holds it paused and healthy
+		// the next sweep writes the owed record, the one after pauses, a restart keeps it healthy
+		r.core.Sweep()
 		r.core.Sweep()
 		if !r.core.paused(rec.ID) || !r.record(rec.ID).Paused {
 			t.Fatal("the idle VM did not pause once the store mended")

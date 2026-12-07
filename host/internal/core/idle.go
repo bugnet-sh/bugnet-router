@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/bugnet-sh/bugnet-router/host/internal/records"
 )
 
 // balloonShare of an idle guest's memory goes to its balloon before the pause (Task 3a)
@@ -35,7 +37,9 @@ func (c *Core) idle(now time.Time) {
 		if busy || v.calls > 0 {
 			v.active = now
 		}
-		due := known && now.Sub(v.active) >= c.cfg.Admission.IdleAfter
+		// a degraded VM stays running for the sweep's pings, an owed record's pause write would fail
+		due := known && now.Sub(v.active) >= c.cfg.Admission.IdleAfter && !v.unsaved &&
+			v.rec.State != records.StateDegraded
 		since := v.active
 		c.mu.Unlock()
 		if due {
@@ -220,6 +224,8 @@ func (c *Core) tick(v *vm) {
 			c.mu.Unlock()
 			return
 		}
+		// a pause call that failed may still have taken, a resume makes sure the VM runs
+		_ = vm.Resume(ctx)
 	}
 	// a real wake deflates and counts as activity
 	_ = vm.SetBalloon(ctx, 0)

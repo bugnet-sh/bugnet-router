@@ -247,21 +247,21 @@ func (c *Core) teardownSlot(sl *slot) error {
 		if err := c.d.Jails.Remove(sl.spec, sl.dir); err != nil {
 			errs = append(errs, err)
 		} else {
-			sl.made.jail = false
+			c.unmake(&sl.made.jail)
 		}
 	}
 	if sl.made.netns {
 		if err := c.d.Slots.Teardown(sl.net); err != nil {
 			errs = append(errs, err)
 		} else {
-			sl.made.netns = false
+			c.unmake(&sl.made.netns)
 		}
 	}
 	if sl.made.scope {
 		if err := c.d.Cgroups.Remove(sl.scope); err != nil {
 			errs = append(errs, err)
 		} else {
-			sl.made.scope = false
+			c.unmake(&sl.made.scope)
 		}
 	}
 	c.closePipes(sl)
@@ -282,6 +282,13 @@ func (c *Core) teardownSlot(sl *slot) error {
 		c.d.Detector.Forget(sl.n)
 	}
 	return errors.Join(errs...)
+}
+
+// unmake clears a part a teardown removed under the lock refresh reads the parts with
+func (c *Core) unmake(part *bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	*part = false
 }
 
 // deleteDisk deletes a VM's volume, retrying while the device is still open (R28)

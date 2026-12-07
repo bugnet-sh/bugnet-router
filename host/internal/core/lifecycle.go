@@ -177,6 +177,8 @@ type Core struct {
 	readyWait time.Duration
 	// testSleep stands in for the balloon and tick waits, which a wake cuts short otherwise
 	testSleep func(time.Duration)
+	// saved, set by tests, runs once a record's write let go of its lock
+	saved func(id string, err error)
 	// notes are the core's own failures by what failed, each a problem line until it clears
 	notes map[string]string
 
@@ -552,7 +554,8 @@ func (c *Core) SetLifetime(_ Caller, id string, until time.Time) error {
 		// a change the disk did not take is no change, the router was told it failed
 		c.mu.Lock()
 		if !v.ending && v.rec.ExpiresAt.Equal(until) {
-			v.rec.ExpiresAt = was
+			// a write that raced the refusal may hold the change, so the sweep writes it back
+			v.rec.ExpiresAt, v.unsaved = was, true
 		}
 		c.mu.Unlock()
 		return err
@@ -563,6 +566,15 @@ func (c *Core) SetLifetime(_ Caller, id string, until time.Time) error {
 
 // save writes the VM's record as it is now, one writer at a time, so no older copy lands last
 func (c *Core) save(v *vm) error {
+	err := c.put(v)
+	if c.saved != nil {
+		c.saved(v.id, err)
+	}
+	return err
+}
+
+// put writes the record under the VM's write lock, an error leaving it owed
+func (c *Core) put(v *vm) error {
 	v.putMu.Lock()
 	defer v.putMu.Unlock()
 	c.mu.Lock()
@@ -667,7 +679,8 @@ func (c *Core) OpenGate(ctx context.Context, _ Caller, id string, port int) (str
 		// the relay never wants a token the router did not get
 		c.mu.Lock()
 		if !v.ending && v.rec.RouteTokenHash == hash {
-			v.rec.RouteTokenHash, v.rec.GatePort = wasHash, wasPort
+			// a write that raced the refusal may hold the token, so the sweep writes it back
+			v.rec.RouteTokenHash, v.rec.GatePort, v.unsaved = wasHash, wasPort, true
 		}
 		c.mu.Unlock()
 		return "", err
