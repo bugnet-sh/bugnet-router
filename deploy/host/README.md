@@ -86,13 +86,16 @@ In order, a ship:
    the relay's `gate.pem`, the two heartbeat lines of `host.env`, and that the version is new
    (never `current`, `previous` or a name ending in `.new`). It says so when the Firecracker
    version changes (below). It refuses while the patch window cordons the core or the core's
-   `drain_by` (the window's time or one an operator set with `drain-by`) comes within 1022 s,
-   about 17 minutes, the longest the server half runs from that read to its uncordon: a ship's
+   `drain_by` (the window's time or one an operator set with `drain-by`) comes within 1112 s,
+   about 19 minutes, the longest the server half runs from that read to its uncordon: a ship's
    own cordon hides the window from the router, and its uncordon would call the window off.
-   Ship once the window's reboot is done. While no core answers `status`, the window time the
-   core saved this boot (`/run/bugnet-host/window.json`) counts instead, past or within that
-   time: a ship refuses, and a `--rollback`, the way back from a core that does not answer,
-   goes on with a note.
+   Ship once the window's reboot is done. The weekly time of `host.toml`'s `[window]` counts
+   too, since a ship can make a fix pending itself (a Firecracker it ships, a reboot it needs).
+   A ship refuses while the core unit runs but its core answers no `status` (recovering or
+   hung): wait until it answers, roll back, or stop the unit, after which a ship starts it.
+   While no core runs, the window time it saved this boot (`/run/bugnet-host/window.json`)
+   counts instead, past or within that time. A `--rollback`, the way back from a core that
+   does not answer, goes on near a window with a note.
 2. Builds `bugnet-host` and `bugnet-hostctl` for linux/amd64 with `CGO_ENABLED=0` (their
    seccomp filters assume no cgo), takes Firecracker, the jailer and the guest kernel from the
    cache `host-test.sh` fills, each checked against `pins.conf`, and the committed
@@ -108,12 +111,16 @@ In order, a ship:
    the parts a restart may forget: an operator's reason, a suspected escape and a failed disk
    (a new core finds a kernel I/O line only while the kernel's ring still holds it). A person
    uncordons a kept disk part once the disk is replaced. The parts the core sets itself
-   (recovery, a full pool, host table, Firecracker, the window) it sets again on its own. Just
-   before the restart it reads the old core once more and keeps a part raised during the wait.
+   (recovery and its holds, such as `chrony unsynced` or `templates not read back`, a full
+   pool, host table, Firecracker, the window) it sets again on its own, and the ship waits for
+   them to clear. An operator's reason that reads like one of those is not kept. Just before
+   the restart it reads the old core once more and keeps a part raised during the wait, ahead
+   of the kept reason, which is cut to 170 bytes.
 7. Restarts the core, the relay and the log drain, and the relay's socket too when its unit
-   changed. VMs keep running. A core forgets its cordons as it restarts, so the new core is
-   cordoned at once, with the kept reason if there is one, as soon as it answers (up to
-   10 minutes while it adopts its VMs).
+   changed. VMs keep running. A core that answered no call takes no cordon, and serves no API
+   either, so a rollback restarts it uncordoned. A core forgets its cordons as it restarts, so
+   the new core is cordoned at once, with the kept reason if there is one, as soon as it
+   answers (up to 10 minutes while it adopts its VMs).
 8. Writes `fc-shipped` after the restart, so the old core never reads a version it does not
    run, puts a `--relay` pair through `bugnet-hostctl certs put`, and enables the patch window,
    heartbeat and release check timers.
@@ -131,10 +138,13 @@ In order, a ship:
     script reads that every part of it still stands: a core that restarted during the ship and
     lost it is cordoned for it again, and the ship stops.
 
-The server half holds `/run/bugnet-ship-host.lock`, in a folder only root writes, so a second
-ship or rollback stops at once, in the server's checks before its build and copy. It writes
-every line to `/var/log/bugnet-ship-host.log`, so a dropped SSH session leaves the ship going
-to its end. Read that log after a drop.
+The server half holds `/run/bugnet-ship-host.lock`, in a folder only root writes. A second
+ship or rollback started while the first one's server half runs stops in its server checks,
+before its build and copy. One started earlier, during the first one's build and copy, stops
+at its own server half instead. The server half writes every line to
+`/var/log/bugnet-ship-host.log`, so a dropped SSH session leaves the ship going to its end.
+Read that log after a drop. A stopped run names its way back: a ship's is `--rollback`, while
+a rollback's is a fixed release, since a second `--rollback` brings back the release it left.
 
 `--first` has no core to cordon: after step 5 it runs the release's `setup-host.sh --pool`,
 enables and starts the units and the timers, and starts `bugnet-host-fcwatch.service` once
@@ -203,3 +213,4 @@ there, and the weekly patch window reboots the host unattended.
 - `BUGNET_HOST_ROOT`: moves every server path under a test folder, with `--dry-run` only.
 
 The tests run on macOS's bash 3.2 and in a Linux container with bash 5.
+`TestShipHostLockFree` needs `flock`, which macOS lacks, so it runs in the container alone.
