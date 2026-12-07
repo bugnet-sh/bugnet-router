@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -121,8 +122,24 @@ func (readsFull) Timeout() bool { return true }
 // Temporary completes net.Error, so crypto/tls keeps Timeout as it passes the error on
 func (readsFull) Temporary() bool { return true }
 
-// logf writes the relay's lines, never a token or a key, a test silences it
-var logf = log.Printf
+// logs holds the writer of the relay's lines, which a test swaps while a limit's timer may write
+var logs = writerOf(log.Printf)
+
+// writerOf holds f as the writer of lines
+func writerOf(f func(string, ...any)) *atomic.Pointer[func(string, ...any)] {
+	var p atomic.Pointer[func(string, ...any)]
+	p.Store(&f)
+	return &p
+}
+
+// setLog makes f the writer of the relay's lines
+func setLog(f func(string, ...any)) { logs.Store(&f) }
+
+// logNow is the writer of the relay's lines as it is now
+func logNow() func(string, ...any) { return *logs.Load() }
+
+// logf writes the relay's lines, never a token or a key
+func logf(format string, args ...any) { logNow()(format, args...) }
 
 // endWait runs f once d passes, for the count of ends a budget writes when its minute closes
 var endWait = func(d time.Duration, f func()) { time.AfterFunc(d, f) }
@@ -1103,7 +1120,8 @@ func (b *budget) due(e *endLine, now time.Time) (int, bool) {
 	if !e.at.IsZero() && now.Sub(e.at) < endLineEvery {
 		if e.n > 0 && !e.timed {
 			e.timed = true
-			b.after(e.at.Add(endLineEvery).Sub(now), b.flushEnds)
+			w := logNow()
+			b.after(e.at.Add(endLineEvery).Sub(now), func() { b.flushEnds(w) })
 		}
 		return 0, false
 	}
@@ -1116,13 +1134,13 @@ func (b *budget) due(e *endLine, now time.Time) (int, bool) {
 	return n, true
 }
 
-// flushEnds writes the lines due once a VM's minute closed, outside the budget's lock
-func (b *budget) flushEnds() {
+// flushEnds writes the lines due once a VM's minute closed to w, outside the budget's lock
+func (b *budget) flushEnds(w func(string, ...any)) {
 	b.mu.Lock()
 	lines := b.endLines()
 	b.mu.Unlock()
 	for _, l := range lines {
-		logf("%s", l)
+		w("%s", l)
 	}
 }
 
@@ -1308,6 +1326,7 @@ func (b *buffers) Put(buf []byte) {
 type lineLimit struct {
 	now   func() time.Time
 	after func(time.Duration, func())
+	// write is where the lines go, the relay's writer as it is at each line where nil
 	write func(string, ...any)
 	// about names what the lines are about in the count of those dropped
 	about   string
@@ -1318,12 +1337,13 @@ type lineLimit struct {
 }
 
 func newLineLimit(now func() time.Time, about string) *lineLimit {
-	return &lineLimit{now: now, write: logf, about: about,
+	return &lineLimit{now: now, write: logNow(), about: about,
 		after: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
 }
 
 // logf writes a line while the window has room, and a past window's dropped count before it
 func (l *lineLimit) logf(format string, args ...any) {
+	w := l.sink()
 	l.mu.Lock()
 	t := l.now()
 	dropped := 0
@@ -1337,21 +1357,29 @@ func (l *lineLimit) logf(format string, args ...any) {
 	} else {
 		if l.dropped == 0 {
 			// the window's count is written when it closes, though no later line comes
-			l.after(l.start.Add(lineWindow).Sub(t), l.flush)
+			l.after(l.start.Add(lineWindow).Sub(t), func() { l.flush(w) })
 		}
 		l.dropped++
 	}
 	l.mu.Unlock()
 	if dropped > 0 {
-		l.write("relay: %d lines about %s were dropped", dropped, l.about)
+		w("relay: %d lines about %s were dropped", dropped, l.about)
 	}
 	if pass {
-		l.write(format, args...)
+		w(format, args...)
 	}
 }
 
-// flush writes a closed window's dropped count, unless a later line already wrote it
-func (l *lineLimit) flush() {
+// sink is where the limit writes now
+func (l *lineLimit) sink() func(string, ...any) {
+	if l.write != nil {
+		return l.write
+	}
+	return logNow()
+}
+
+// flush writes a closed window's dropped count to w, unless a later line already wrote it
+func (l *lineLimit) flush(w func(string, ...any)) {
 	l.mu.Lock()
 	dropped := 0
 	if !l.now().Before(l.start.Add(lineWindow)) {
@@ -1359,7 +1387,7 @@ func (l *lineLimit) flush() {
 	}
 	l.mu.Unlock()
 	if dropped > 0 {
-		l.write("relay: %d lines about %s were dropped", dropped, l.about)
+		w("relay: %d lines about %s were dropped", dropped, l.about)
 	}
 }
 

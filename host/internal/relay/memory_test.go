@@ -29,12 +29,11 @@ const memoryMax = MemoryLimit + 64<<20
 func TestBackstop(t *testing.T) {
 	var lines []string
 	var mu sync.Mutex
-	logf = func(format string, args ...any) {
+	logTo(t, func(format string, args ...any) {
 		mu.Lock()
 		defer mu.Unlock()
 		lines = append(lines, fmt.Sprintf(format, args...))
-	}
-	t.Cleanup(func() { logf = func(string, ...any) {} })
+	})
 	c := &clock{now: time.Unix(1000, 0)}
 	var used atomic.Int64
 	used.Store(100 << 20)
@@ -264,7 +263,7 @@ func TestBackstopWritesItsLineOutsideTheBudget(t *testing.T) {
 	b.mem = newBackstop(func() (int64, int64, string) { return 2 << 20, 1 << 20, "a test" },
 		time.Now, func() {})
 	var lines []string
-	logf = func(format string, args ...any) {
+	logTo(t, func(format string, args ...any) {
 		// a line written under the budget's lock would hold every charge and give meanwhile
 		if !b.mu.TryLock() {
 			t.Errorf("the line %q was written under the budget's lock", format)
@@ -272,8 +271,7 @@ func TestBackstopWritesItsLineOutsideTheBudget(t *testing.T) {
 		}
 		b.mu.Unlock()
 		lines = append(lines, fmt.Sprintf(format, args...))
-	}
-	t.Cleanup(func() { logf = func(string, ...any) {} })
+	})
 	if err := b.take(&target{id: vmA, held: b}, 1<<10); err != errMemoryFull {
 		t.Fatalf("a charge past the line gave %v", err)
 	}
@@ -762,8 +760,9 @@ func TestEarlyAnswerReachesTheEdge(t *testing.T) {
 
 func TestHandlerHasABackstop(t *testing.T) {
 	var lines []string
-	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-	t.Cleanup(func() { logf = func(string, ...any) {} })
+	logTo(t, func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
 	h, ok := Handler(&fakeRoutes{b: &book{}}, nil).(*handler)
 	if !ok || h.held.mem == nil || h.held.total != heldBudget || h.held.perVM != vmBudget ||
 		h.held.idleMax != 32<<20 {

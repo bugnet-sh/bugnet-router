@@ -52,10 +52,32 @@ const (
 var gA = netip.MustParseAddr("10.12.0.7")
 
 func TestMain(m *testing.M) {
-	logf = func(string, ...any) {}
+	setLog(quiet)
 	// a wait that outlived its test would write into another test's lines
 	endWait = func(time.Duration, func()) {}
 	os.Exit(m.Run())
+}
+
+// quiet drops the relay's lines
+func quiet(string, ...any) {}
+
+// logTo sends the relay's lines to f until the test ends, and drops those a timer writes later
+func logTo(t *testing.T, f func(string, ...any)) {
+	var mu sync.Mutex
+	ended := false
+	setLog(func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !ended {
+			f(format, args...)
+		}
+	})
+	t.Cleanup(func() {
+		setLog(quiet)
+		mu.Lock()
+		ended = true
+		mu.Unlock()
+	})
 }
 
 // mint answers a route token as the core sends it and the hex hash its record keeps (S25)
@@ -660,8 +682,9 @@ func TestCertSourceRereadsEveryTenSeconds(t *testing.T) {
 
 func TestCertSourceKeepsTheLastGoodPair(t *testing.T) {
 	var lines []string
-	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-	t.Cleanup(func() { logf = func(string, ...any) {} })
+	logTo(t, func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
 	dir := t.TempDir()
 	clk := &clock{now: time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)}
 	a, ak, _ := testPair(t, 1)
@@ -909,8 +932,9 @@ func TestRelayTakesTheEdgesHeaderSize(t *testing.T) {
 
 func TestLineLimit(t *testing.T) {
 	var lines []string
-	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-	t.Cleanup(func() { logf = func(string, ...any) {} })
+	logTo(t, func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
 	clk := &clock{now: time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)}
 	l := newLineLimit(clk.Now, "requests")
 	var flushes []func()
@@ -965,12 +989,11 @@ func TestLineLimit(t *testing.T) {
 func TestRelayBoundsItsLines(t *testing.T) {
 	var mu sync.Mutex
 	n := 0
-	logf = func(string, ...any) {
+	logTo(t, func(string, ...any) {
 		mu.Lock()
 		defer mu.Unlock()
 		n++
-	}
-	t.Cleanup(func() { logf = func(string, ...any) {} })
+	})
 	r := newRig(t, okGate)
 	r.gate.Close()
 	for range 3 * lineBurst {
@@ -983,6 +1006,75 @@ func TestRelayBoundsItsLines(t *testing.T) {
 	if n != lineBurst {
 		t.Errorf("%d failed requests wrote %d lines, want %d", 3*lineBurst, n, lineBurst)
 	}
+}
+
+func TestLimitTimersWriteWhereTheyWereArmed(t *testing.T) {
+	t.Cleanup(func() { setLog(quiet) })
+	collect := func() (func(string, ...any), func() []string) {
+		var mu sync.Mutex
+		var lines []string
+		return func(format string, args ...any) {
+				mu.Lock()
+				defer mu.Unlock()
+				lines = append(lines, fmt.Sprintf(format, args...))
+			}, func() []string {
+				mu.Lock()
+				defer mu.Unlock()
+				return slices.Clone(lines)
+			}
+	}
+	first, firstLines := collect()
+	setLog(first)
+	clk := &clock{now: time.Unix(1000, 0)}
+	var fires []func()
+	l := newCloseLines()
+	l.now = clk.Now
+	l.after = func(_ time.Duration, f func()) { fires = append(fires, f) }
+	for i := range lineBurst + 3 {
+		l.logf("line %d", i)
+	}
+	b := newBudget(12, 12)
+	b.now = clk.Now
+	b.after = func(_ time.Duration, f func()) { fires = append(fires, f) }
+	// b's charge ends a's request twice within the minute, which arms the budget's timer
+	for range 2 {
+		a := charged(t, b, vmA, 12)
+		v := charged(t, b, vmB, 6)
+		a.end()
+		v.end()
+	}
+	// the writer changes before the timers fire, as a later test's would
+	second, secondLines := collect()
+	setLog(second)
+	clk.add(time.Minute)
+	if len(fires) != 2 {
+		t.Fatalf("the limits set %d timers, want 2", len(fires))
+	}
+	for _, f := range fires {
+		f()
+	}
+	if got := secondLines(); len(got) != 0 {
+		t.Errorf("timers armed under the first writer wrote %q to the second", got)
+	}
+	got := firstLines()
+	want := []string{"relay: 3 lines about gate sockets were dropped",
+		"relay: ended 1 requests of " + vmA + " to make room for sandboxes under their fair share"}
+	if len(got) != lineBurst+3 || !slices.Equal(got[lineBurst+1:], want) {
+		t.Errorf("the first writer got %q, want %d lines ending %q", got, lineBurst+3, want)
+	}
+	// lines written while the writer changes are no race
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for i := range 200 {
+				logf("line %d", i)
+			}
+		})
+	}
+	for range 200 {
+		setLog(quiet)
+	}
+	wg.Wait()
 }
 
 func TestBudget(t *testing.T) {

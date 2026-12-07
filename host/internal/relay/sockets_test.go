@@ -288,12 +288,11 @@ func TestRefusedUpgradeEndsItsConnection(t *testing.T) {
 func TestGateCloseOptionsThatFailWriteALine(t *testing.T) {
 	var mu sync.Mutex
 	var lines []string
-	logf = func(format string, args ...any) {
+	logTo(t, func(format string, args ...any) {
 		mu.Lock()
 		defer mu.Unlock()
 		lines = append(lines, fmt.Sprintf(format, args...))
-	}
-	t.Cleanup(func() { logf = func(string, ...any) {} })
+	})
 	// a fresh limit, as earlier runs in the process may have taken its window's lines
 	old := closeLines
 	closeLines = newCloseLines()
@@ -331,8 +330,9 @@ func TestGateCloseOptionsThatFailWriteALine(t *testing.T) {
 
 func TestCloseLinesCountGateSockets(t *testing.T) {
 	var lines []string
-	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-	t.Cleanup(func() { logf = func(string, ...any) {} })
+	logTo(t, func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
 	clk := &clock{now: time.Unix(1000, 0)}
 	l := newCloseLines()
 	l.now = clk.Now

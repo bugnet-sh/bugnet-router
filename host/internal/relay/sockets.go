@@ -100,10 +100,10 @@ func capGate(c net.Conn) error {
 // closeLines carries the lines about gate sockets whose close the kernel would not set up
 var closeLines = newCloseLines()
 
-// newCloseLines is a limit for lines about gate sockets, writing through logf as it is at the time
+// newCloseLines is a limit for lines about gate sockets, writing to the relay's writer of the time
 func newCloseLines() *lineLimit {
 	l := newLineLimit(time.Now, "gate sockets")
-	l.write = func(f string, a ...any) { logf(f, a...) }
+	l.write = nil
 	return l
 }
 

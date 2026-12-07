@@ -49,8 +49,9 @@ func endedFor(ts ...*target) []*target {
 
 func TestFairShares(t *testing.T) {
 	var lines []string
-	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-	t.Cleanup(func() { logf = func(string, ...any) {} })
+	logTo(t, func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
 	b := newBudget(12, 9)
 	a1, a2, a3 := charged(t, b, vmA, 3), charged(t, b, vmA, 3), charged(t, b, vmA, 3)
 	b1 := charged(t, b, vmB, 3)
@@ -187,8 +188,9 @@ func TestEndingIsBounded(t *testing.T) {
 
 func TestEndLines(t *testing.T) {
 	var lines []string
-	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-	t.Cleanup(func() { logf = func(string, ...any) {} })
+	logTo(t, func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
 	clk := &clock{now: time.Unix(1000, 0)}
 	b := newBudget(1<<30, 1<<30)
 	b.now = clk.Now
@@ -670,8 +672,9 @@ func fairShare(t *testing.T, upload bool) {
 
 func TestIdleConnectionsHaveABound(t *testing.T) {
 	var lines []string
-	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-	t.Cleanup(func() { logf = func(string, ...any) {} })
+	logTo(t, func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
 	clk := &clock{now: time.Unix(1000, 0)}
 	b := newBudget(40<<20, 40<<20)
 	b.now = clk.Now
@@ -889,12 +892,11 @@ func TestAnswersHoldTheirIdleSlot(t *testing.T) {
 func TestIdleConnectionsLeaveRoomForOtherVMs(t *testing.T) {
 	var mu sync.Mutex
 	var lines []string
-	logf = func(format string, args ...any) {
+	logTo(t, func(format string, args ...any) {
 		mu.Lock()
 		defer mu.Unlock()
 		lines = append(lines, fmt.Sprintf(format, args...))
-	}
-	t.Cleanup(func() { logf = func(string, ...any) {} })
+	})
 	// twelve VMs of one tenant send the edge's 64 requests each, and their visitors stay connected
 	const attackers, perVM = 12, 64
 	rc := &fakeRoutes{b: &book{}, routes: map[string]routes.Route{}}
