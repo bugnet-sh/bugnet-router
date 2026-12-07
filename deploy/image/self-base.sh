@@ -120,6 +120,12 @@ check_tree() {
         die "the manifest is not $VERSION"
 }
 if [ "$DRY" = 1 ]; then echo "+ check_tree $TREE"; else check_tree "$TREE"; fi
+# the guest's os and tools go to the record, which the router's [images.self] copies
+if [ "$DRY" = 0 ]; then
+    OS="$(jq -r '.os // empty' "$TREE/etc/bugnet/image.json")"
+    TOOLS="$(jq -c '.tools | objects' "$TREE/etc/bugnet/image.json")"
+    [ -n "$OS" ] && [ -n "$TOOLS" ] && [ "$TOOLS" != "{}" ] || die "the manifest lacks os or tools"
+fi
 
 # 4. the ext4, the tree's bytes plus a quarter and 256 MiB, whole MiB
 if [ "$DRY" = 1 ]; then
@@ -151,16 +157,17 @@ REF="$SELF_REPOSITORY:$VERSION-$CHANNEL"
 if [ "$DRY" = 1 ]; then
     echo "+ cd $WORK && oras push --artifact-type $SELF_ARTIFACT_TYPE $REF" \
         "base.ext4.gz:$SELF_MEDIA_TYPE"
-    echo "+ jq .self = {digest, base_sha256, blob_sha256, kernel_sha256, templates} $RECORD"
+    echo "+ jq .self = {digest, base_sha256, blob_sha256, kernel_sha256, os, tools, templates}" \
+        "$RECORD"
     exit 0
 fi
 (cd "$WORK" && oras push --artifact-type "$SELF_ARTIFACT_TYPE" "$REF" \
     "base.ext4.gz:$SELF_MEDIA_TYPE")
 tmp="$(mktemp "$RECORD.XXXXXX")"
 jq --arg digest "sha256:$BLOB_SHA" --arg base "$BASE_SHA" --arg blob "$BLOB_SHA" \
-    --arg kernel "$KERNEL" \
+    --arg kernel "$KERNEL" --arg os "$OS" --argjson tools "$TOOLS" \
     '.self = {digest: $digest, base_sha256: $base, blob_sha256: $blob, kernel_sha256: $kernel,
-              templates: {}}' "$RECORD" >"$tmp"
+              os: $os, tools: $tools, templates: {}}' "$RECORD" >"$tmp"
 # The job's next step reads the record as the runner, so it keeps the owner and mode it had
 chown --reference="$RECORD" "$tmp"
 chmod --reference="$RECORD" "$tmp"

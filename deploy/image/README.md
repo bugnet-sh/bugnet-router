@@ -114,8 +114,10 @@ image, so nothing from the image runs on the server outside a jailed VM:
 3. `mke2fs -t ext4 -d <tree>` makes the base, gzip compresses it, and `oras` (pinned by
    `ORAS_VERSION` and `ORAS_SHA256_AMD64`) pushes the gzip to `SELF_REPOSITORY` as
    `<version>-<channel>`, one blob of type `SELF_MEDIA_TYPE`.
-4. The record gains `self.digest` (the blob's), `self.base_sha256`, `self.blob_sha256` and
-   `self.kernel_sha256`, the guest kernel of `deploy/host/pins.conf` the templates must boot.
+4. The record gains `self.digest` (the blob's), `self.base_sha256`, `self.blob_sha256`,
+   `self.kernel_sha256`, the guest kernel of `deploy/host/pins.conf` the templates must boot, and
+   `self.os` and `self.tools` from the tree's manifest, which `[images.self]` in the router's
+   settings copies.
 
 On the server, `scripts/image.sh build self --channel C` runs over admin SSH: `bugnet-hostctl
 image pull` fetches the blob by its digest as `bnimage` and checks both SHA-256, the core copies
@@ -139,6 +141,6 @@ version retired first or a new image version.
 `builds/<channel>-<version>.json` holds `version`, `channel`, `inputs_sha256`, `runner_sha256`,
 `oci.ref`, and a section per provider: `e2b.templates` (name, size and id), `boxd.refs` (size to
 snapshot), `koyeb.ref` and `boat.ref`, each with the `os` and `tools` that `image check` measured,
-and `self` with `digest`, `base_sha256`, `blob_sha256`, `kernel_sha256` and `templates` (each
-size's `mem_bytes` and `non_zero_bytes`).
+and `self` with `digest`, `base_sha256`, `blob_sha256`, `kernel_sha256`, the guest manifest's `os`
+and `tools`, and `templates` (each size's `mem_bytes` and `non_zero_bytes`).
 It names no secret.
