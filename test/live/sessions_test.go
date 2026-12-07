@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -318,6 +319,12 @@ func (s *stack) jobStreams(t *testing.T, jobID string) int {
 // restartWorker restarts router-worker, which runs session_expiry as it starts
 func (s *stack) restartWorker(t *testing.T) {
 	t.Helper()
+	s.stopWorker(t)()
+}
+
+// stopWorker ends router-worker and answers a func that starts it again, once however often called
+func (s *stack) stopWorker(t *testing.T) func() {
+	t.Helper()
 	for i, p := range s.procs {
 		if p.name != "router-worker" {
 			continue
@@ -332,16 +339,21 @@ func (s *stack) restartWorker(t *testing.T) {
 		s.procs = append(s.procs[:i], s.procs[i+1:]...)
 		break
 	}
-	raw, err := os.ReadFile(s.settings)
-	if err != nil {
-		t.Fatal(err)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			raw, err := os.ReadFile(s.settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := map[string]any{}
+			if err := toml.Unmarshal(raw, &m); err != nil {
+				t.Fatal(err)
+			}
+			s.start(t, "router-worker", "-config", s.settings)
+			s.waitReady(t, "http://"+table(m, "worker")["listen_addr"].(string)+"/readyz")
+		})
 	}
-	m := map[string]any{}
-	if err := toml.Unmarshal(raw, &m); err != nil {
-		t.Fatal(err)
-	}
-	s.start(t, "router-worker", "-config", s.settings)
-	s.waitReady(t, "http://"+table(m, "worker")["listen_addr"].(string)+"/readyz")
 }
 
 // runBackground runs a command in the sandbox and answers a channel that closes when it exits

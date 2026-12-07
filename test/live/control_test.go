@@ -137,20 +137,25 @@ func rowN2(t *testing.T, s *stack) {
 	t.Logf("N2: the VM's IPv6 default route is %q, empty when it has none", route)
 }
 
-// liveAdapter builds the real adapter of name from the environment's key and config/dev.toml
+// liveAdapter builds the real adapter of name from the environment's key and config/dev.toml,
+// self's from its dev client key under $CREDENTIALS_DIRECTORY
 func liveAdapter(t *testing.T, name string) provider.Provider {
 	t.Helper()
-	env, ok := config.ProviderKeyEnv(name)
-	if !ok {
-		t.Fatalf("%s has no provider key variable", name)
-	}
-	key := os.Getenv(env)
-	if key == "" {
-		t.Fatalf("%s is not set, so the %s rows cannot run", env, name)
-	}
 	cfg := livetest.Settings(t)
 	cfg.Providers = []string{name}
-	cfg.ProviderKeys = map[string]string{name: key}
+	env, ok := config.ProviderKeyEnv(name)
+	switch {
+	case !ok && name == "self":
+		selfCredential(t, cfg.Self.KeyCredential)
+	case !ok:
+		t.Fatalf("%s has no provider key variable", name)
+	default:
+		key := os.Getenv(env)
+		if key == "" {
+			t.Fatalf("%s is not set, so the %s rows cannot run", env, name)
+		}
+		cfg.ProviderKeys = map[string]string{name: key}
+	}
 	reg, err := providers.Build(cfg, nil, nil)
 	if err != nil {
 		t.Fatal(err)
