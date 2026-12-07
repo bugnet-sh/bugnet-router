@@ -86,8 +86,13 @@ In order, a ship:
    the relay's `gate.pem`, the two heartbeat lines of `host.env`, and that the version is new
    (never `current`, `previous` or a name ending in `.new`). It says so when the Firecracker
    version changes (below). It refuses while the patch window cordons the core or the core's
-   `drain_by` comes within 15 minutes: a ship's own cordon hides the window from the router,
-   and its uncordon would call the window off. Ship once the window's reboot is done.
+   `drain_by` (the window's time or one an operator set with `drain-by`) comes within 1022 s,
+   about 17 minutes, the longest the server half runs from that read to its uncordon: a ship's
+   own cordon hides the window from the router, and its uncordon would call the window off.
+   Ship once the window's reboot is done. While no core answers `status`, the window time the
+   core saved this boot (`/run/bugnet-host/window.json`) counts instead, past or within that
+   time: a ship refuses, and a `--rollback`, the way back from a core that does not answer,
+   goes on with a note.
 2. Builds `bugnet-host` and `bugnet-hostctl` for linux/amd64 with `CGO_ENABLED=0` (their
    seccomp filters assume no cgo), takes Firecracker, the jailer and the guest kernel from the
    cache `host-test.sh` fills, each checked against `pins.conf`, and the committed

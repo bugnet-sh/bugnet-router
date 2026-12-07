@@ -44,8 +44,13 @@ ready_timeout=60
 # How long the restarted core may take to answer, its recovery adopting every VM first
 hold_wait=600
 status_wait=180
+relay_wait=30
+# systemd's default TimeoutStopSec, the core unit setting none, so the old core's longest stop
+stop_wait=90
 # A ship refuses a drain_by this close, its longest run from the server's check to its uncordon
-window_guard=$((ready_timeout + hold_wait + status_wait + 60))
+window_guard=$((ready_timeout + 2 + stop_wait + hold_wait + relay_wait + status_wait + 60))
+# The window time a core saved this boot, read while no core answers status, on tmpfs
+saved_window=/run/bugnet-host/window.json
 # The cordon reasons a ship sets, while it runs and once its status wait failed
 ship_reason=ship-host
 fail_reason="ship-host status not ok"
@@ -645,7 +650,7 @@ merge_env() {
 
 # wait_creates waits while a VM record reads creating, at most the router's ready_timeout
 wait_creates() {
-	local i
+	local end
 	if ((dry)); then
 		printf '+ wait up to %d s while a record in %s/vms reads creating\n' "$ready_timeout" \
 			"$state"
@@ -653,7 +658,8 @@ wait_creates() {
 	fi
 	# a create admitted just before the cordon writes its record a moment later
 	sleep 2
-	for ((i = 0; i < ready_timeout; i++)); do
+	end=$((SECONDS + ready_timeout))
+	while ((SECONDS < end)); do
 		if ! grep -l -s -F '"state":"creating"' "$state"/vms/*.json >/dev/null; then
 			return 0
 		fi
@@ -729,16 +735,47 @@ hold_reason() {
 	printf '%s' "${held:-$ship_reason}"
 }
 
+# far answers whether a time is more than window_guard away
+far() {
+	local now at
+	now=$(date -u +%s)
+	at=$(date -u -d "$1" +%s) || die "the core's time $1 reads as no time"
+	((at - now > window_guard))
+}
+
+# read_saved holds a ship off the window time a core saved, while no core answers status (adv M2)
+read_saved() {
+	local drain
+	if [[ ! -f $root$saved_window ]]; then
+		return 0
+	fi
+	drain=$(head -c 4096 "$root$saved_window" | sed -n 's/.*"drain_by":"\([^"]*\)".*/\1/p')
+	if [[ -z $drain || $drain == 0001-* ]] || far "$drain"; then
+		return 0
+	fi
+	# a rollback is the way back from a core that does not answer, and no window runs without one
+	if [[ $mode == rollback ]]; then
+		say "the window the core saved for $drain is past or within $window_guard s, a rollback" \
+			"goes on and stops cordoned if the window comes due during it"
+		return 0
+	fi
+	die "no core answers status, and the window it saved for $drain is past or within" \
+		"$window_guard s, so nothing ships before the window's reboot, while ship-host.sh" \
+		"--rollback goes on and brings up a core that runs the window"
+}
+
 # read_core reads the running core before any change, its problem lines, cordon and window
 read_core() {
-	local ctl=$current/bugnet-hostctl out drain now at
+	local ctl=$current/bugnet-hostctl out drain
 	if ! active bugnet-host.service; then
-		say "bugnet-host.service is not running, so no window or earlier cordon is read"
+		say "bugnet-host.service is not running, so no earlier cordon is read"
+		read_saved
 		return 0
 	fi
 	out=$("$root$ctl" status 2>/dev/null </dev/null) || true
 	if ! grep -q '^version ' <<<"$out"; then
-		say "the running core does not answer status, so no window or earlier cordon is read"
+		say "the running core does not answer status, so no earlier cordon is read"
+		read_saved
 		return 0
 	fi
 	# a ship's cordon hides the window from the router, and its uncordon calls the window off
@@ -746,11 +783,9 @@ read_core() {
 		die "the patch window cordons the core, so nothing ships before the window's reboot"
 	fi
 	drain=$(sed -n 's/^drain_by //p' <<<"$out")
-	if [[ -n $drain ]]; then
-		now=$(date -u +%s)
-		at=$(date -u -d "$drain" +%s) || die "the core's drain_by $drain reads as no time"
-		((at - now > window_guard)) || die "the core's drain_by $drain comes within" \
-			"$window_guard s, so nothing ships before it passes"
+	if [[ -n $drain ]] && ! far "$drain"; then
+		die "the core's drain_by $drain comes within $window_guard s, so nothing ships before it" \
+			"passes"
 	fi
 	before=$(sed -n 's/^problem: //p' <<<"$out" | grep -v '^cordoned: ') || true
 	held=$(reason_text "$(kept_cordon "$(cordon_of "$out")")" "$held_max")
@@ -807,14 +842,15 @@ window_due() {
 
 # hold_new cordons the restarted core until its status is read, since a core forgets its cordons
 hold_new() {
-	local reason i
+	local reason end
 	reason=$(hold_reason)
 	if ((dry)); then
 		run "$current/bugnet-hostctl" cordon --reason "$reason"
 		return 0
 	fi
 	# the socket answers once recovery adopted every VM and the first sweep ran
-	for ((i = 0; i < hold_wait; i++)); do
+	end=$((SECONDS + hold_wait))
+	while ((SECONDS < end)); do
 		if "$current/bugnet-hostctl" cordon --reason "$reason" </dev/null >/dev/null 2>&1; then
 			return 0
 		fi
@@ -851,7 +887,7 @@ timers_on() {
 
 # put_relay hands the core the relay's first pair through certs put, from root's own copy (S23)
 put_relay() {
-	local tmp i
+	local tmp end
 	if ((dry)); then
 		run "$current/bugnet-hostctl" certs put "<root's copy>/fullchain.pem" \
 			"<root's copy>/key.pem"
@@ -860,7 +896,8 @@ put_relay() {
 	tmp=$(mktemp -d /run/bugnet-ship-host.XXXXXX)
 	install -m 0600 -o root -g root "$stage/relay/fullchain.pem" "$stage/relay/key.pem" "$tmp/"
 	# the core's socket answers a few seconds after its start
-	for ((i = 0; i < 30; i++)); do
+	end=$((SECONDS + relay_wait))
+	while ((SECONDS < end)); do
 		if "$current/bugnet-hostctl" certs put "$tmp/fullchain.pem" "$tmp/key.pem" </dev/null; then
 			rm -rf -- "$tmp"
 			return 0
@@ -868,7 +905,7 @@ put_relay() {
 		sleep 1
 	done
 	rm -rf -- "$tmp"
-	die "bugnet-hostctl certs put failed for 30 s, so the relay has no certificate"
+	die "bugnet-hostctl certs put failed for $relay_wait s, so the relay has no certificate"
 }
 
 # unexpected prints the problem lines of a status answer a ship waits out
@@ -910,12 +947,13 @@ unexpected() {
 
 # wait_status waits for status to read ok with R54's lines gone, else leaves the core cordoned
 wait_status() {
-	local ctl=$current/bugnet-hostctl out='' left='' i reason
+	local ctl=$current/bugnet-hostctl out='' left='' end reason
 	if ((dry)); then
 		printf '+ wait up to %d s for %s status to read ok\n' "$status_wait" "$ctl"
 		return 0
 	fi
-	for ((i = 0; i < status_wait; i += 2)); do
+	end=$((SECONDS + status_wait))
+	while ((SECONDS < end)); do
 		out=$("$ctl" status 2>&1 </dev/null) || true
 		# an answer of the core, not a failed dial
 		if grep -q '^version ' <<<"$out"; then

@@ -2451,4 +2451,47 @@ func TestShipHostWindowGuard(t *testing.T) {
 		strings.Contains(out, "+ ln ") {
 		t.Errorf("a rollback went on while the window cordons the core (%v):\n%s", err, out)
 	}
+
+	// r2 adv M2, the guard counts the old core's stop and the relay's wait too
+	out, err = ship(t, router, shipHost(t, core(`taking creates\ndrain_by 2026-12-07T03:16:00Z\n`)),
+		nil, "--dry-run")
+	if err == nil || !strings.Contains(out, "comes within 1022 s") ||
+		strings.Contains(out, "+ tar ") {
+		t.Errorf("a drain_by 16 minutes away, within the stop and relay waits, ships:\n%s", out)
+	}
+	// r2 adv M2, with no core answering status, the window it saved holds a ship off
+	saved := func(at string) map[string]string {
+		return map[string]string{
+			"opt/bugnet/host/" + oldRelease + "/bugnet-hostctl": "#!/bin/sh\nexit 1\n",
+			"run/bugnet-host/window.json": fmt.Sprintf(`{"boot_id":"b","drain_by":%q}`+"\n",
+				at),
+		}
+	}
+	for _, at := range []string{"2026-12-07T03:10:00Z", "2026-12-07T02:00:00Z"} {
+		out, err := ship(t, router, shipHost(t, saved(at)), nil, "--dry-run")
+		if err == nil || !strings.Contains(out, "the window it saved for "+at+" is past or") ||
+			strings.Contains(out, "+ tar ") {
+			t.Errorf("a ship went on with no core answering and a window saved for %s (%v):\n%s",
+				at, err, out)
+		}
+	}
+	for _, at := range []string{"2026-12-08T04:00:00Z", "0001-01-01T00:00:00Z"} {
+		if out := shipDry(t, router, shipHost(t, saved(at)), nil); !strings.Contains(out,
+			"+ tar ") {
+			t.Errorf("a window saved for %s stops the ship:\n%s", at, out)
+		}
+	}
+	// a rollback is the way back from a core that does not answer, so it goes on with a note
+	root = shipHost(t, with(saved("2026-12-07T03:10:00Z"), map[string]string{
+		prev + "SHA256SUMS": "", prev + "deploy/host/pins.conf": "FC_VERSION=v1.18.0\n"}))
+	if err := os.Symlink(prevRelease, filepath.Join(root, "opt/bugnet/host/previous")); err !=
+		nil {
+		t.Fatal(err)
+	}
+	out = shipDry(t, router, root, nil, "--rollback")
+	if !strings.Contains(out, "a rollback goes on and stops cordoned if the window comes due") ||
+		!strings.Contains(out, "+ ln -sfn "+prevRelease+" /opt/bugnet/host/current.new") {
+		t.Errorf("a rollback stopped on the saved window of a core that does not answer:\n%s",
+			out)
+	}
 }
