@@ -645,3 +645,49 @@ func TestAStartWhoseRecordsDoNotReadRunsTheStepsInASweep(t *testing.T) {
 		t.Errorf("admission stays closed once the steps ran: %v", r.core.Problems())
 	}
 }
+
+// outside leaves a VM's VMM running with its scope empty, where no cgroup.kill reaches it
+func outside(r *rig, rec records.Record) {
+	r.t.Helper()
+	unit := unitOf(rec)
+	r.cgroups.setPopulated(unit, false)
+	r.waiters.mu.Lock()
+	defer r.waiters.mu.Unlock()
+	delete(r.waiters.byName, strings.TrimSuffix(strings.TrimPrefix(unit, "bugnet-vm-"), ".scope"))
+}
+
+// TestAStrayVMMHoldsAdmissionAcrossRestarts holds while a VMM outside its scope runs (R68)
+func TestAStrayVMMHoldsAdmissionAcrossRestarts(t *testing.T) {
+	r := newRig(t)
+	rec := r.vm(spec{key: "k", slot: 0, alive: true})
+	outside(r, rec)
+	// the first core ends the record vmm_crash, the next two start over its tombstone
+	for n := range 3 {
+		if n > 0 {
+			r.core.Close()
+		}
+		r.start()
+		if _, err := Run(context.Background(), r.deps()); err != nil {
+			t.Fatal(err)
+		}
+		r.core.Sweep()
+		if admits(r) || !hasLine(r.core.Problems(), "runs outside its scope") {
+			t.Fatalf("core %d admits %v with a stray VMM, lines %v", n+1, admits(r),
+				r.core.Problems())
+		}
+		if got := r.record(rec.ID); got.State != records.StateGone ||
+			got.EndReason != records.EndVMMCrash {
+			t.Fatalf("core %d: the record reads %s %s", n+1, got.State, got.EndReason)
+		}
+		if !running(r, rec) {
+			t.Fatal("the stray VMM ended, so the rig shows nothing")
+		}
+	}
+	// the operator ends the stray VMM, and the next sweep opens admission
+	r.waiters.end(rec, nil)
+	r.core.Sweep()
+	r.core.Sweep()
+	if !admits(r) || hasLine(r.core.Problems(), "runs outside its scope") {
+		t.Errorf("admission stays closed once the stray VMM ended: %v", r.core.Problems())
+	}
+}

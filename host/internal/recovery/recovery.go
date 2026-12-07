@@ -489,16 +489,7 @@ func (r *recov) fateOf(rec records.Record, now time.Time) fate {
 		return fate{alive: true}
 	case runs:
 		// a VMM no scope holds is one no cgroup.kill ends, so admission waits for its end
-		pid, start := rec.PID, rec.PIDStartTime
-		r.hold("stray "+rec.ID, func() error {
-			switch runs, err := r.vmmRuns(pid, start); {
-			case err != nil:
-				return fmt.Errorf("VMM %d of %s unread: %w", pid, rec.ID, err)
-			case runs:
-				return fmt.Errorf("VMM %d of %s runs outside its scope", pid, rec.ID)
-			}
-			return nil
-		})
+		r.stray(rec)
 		return fate{reason: records.EndVMMCrash, at: now}
 	}
 	var ev cgroup.MemEvents
@@ -543,6 +534,31 @@ func (r *recov) fateOf(rec records.Record, now time.Time) fate {
 	}
 	// process and waiter gone with no status, which no guest can cause
 	return fate{reason: records.EndDaemonLost, at: r.beatFor(rec)}
+}
+
+// stray holds admission while a VMM that no scope holds runs, its pid and start time its own
+func (r *recov) stray(rec records.Record) {
+	id, pid, start := rec.ID, rec.PID, rec.PIDStartTime
+	r.hold("stray "+id, func() error {
+		switch runs, err := r.vmmRuns(pid, start); {
+		case err != nil:
+			return fmt.Errorf("VMM %d of %s unread: %w", pid, id, err)
+		case runs:
+			return fmt.Errorf("VMM %d of %s runs outside its scope", pid, id)
+		}
+		return nil
+	})
+}
+
+// strayAfterEnd holds again for a tombstone of this boot whose VMM an end's kill missed (R68)
+func (r *recov) strayAfterEnd(rec records.Record) {
+	if rec.State != records.StateGone || rec.HostBootID != r.boot || rec.PID <= 0 {
+		return
+	}
+	// a read that fails holds too, so a stray VMM is never let go on a guess
+	if runs, err := r.vmmRuns(rec.PID, rec.PIDStartTime); err != nil || runs {
+		r.stray(rec)
+	}
 }
 
 // end ends a record through the core, counting it once its tombstone is on disk
@@ -663,6 +679,10 @@ func (r *recov) records(ctx context.Context, all []records.Record) {
 		if r.finish(rec, rec.EndReason, rec.EndedAt) != nil {
 			r.again(rec, rec.EndReason, rec.EndedAt)
 		}
+	}
+	// an earlier core's end killed the scope alone, so a VMM outside it may still run
+	for _, rec := range all {
+		r.strayAfterEnd(rec)
 	}
 }
 
