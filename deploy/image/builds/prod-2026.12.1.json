@@ -1,0 +1,18 @@
+{
+  "version": "2026.12.1",
+  "channel": "prod",
+  "inputs_sha256": "e4affddfdd1e29f8a0b3ed8fe2060f33b1e58e2b1ab8a5fe403a216efd9a3f2f",
+  "runner_sha256": {
+    "amd64": "8e97bc83dc0ee0bb31c73262a380e1180975d54a7f00f414e2b1d4c1dcab3ef6"
+  },
+  "oci": {
+    "ref": "ghcr.io/bugnet-sh/bugnet-base@sha256:5601bb58f3078ea2957ebb103a8e98e32f8e86de03f7382828afc08c43acbd59"
+  },
+  "self": {
+    "digest": "sha256:79ef8b3aff0e62b201e57af6210908023e1fff9b01af5e3b7f782aadbe77ae5b",
+    "base_sha256": "460156d64ea8c3c01e1bf69b6f80b28a484fa69c916649798c16c1e9d7aabf7e",
+    "blob_sha256": "79ef8b3aff0e62b201e57af6210908023e1fff9b01af5e3b7f782aadbe77ae5b",
+    "kernel_sha256": "dd1233d780b51cea48746a1b9bfce289801e2b4919010087cdb07a8364e54437",
+    "templates": {}
+  }
+}
