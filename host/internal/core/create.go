@@ -138,6 +138,7 @@ func (c *Core) admit(cl Caller, id string, req *hostv1.CreateVMRequest) (admitte
 			CreatedAt: now.UTC(),
 			ExpiresAt: now.Add(life).UTC(), State: records.StateCreating,
 			HostBootID: c.bootID}}
+	a.vm.charge = charge
 	c.inflight[id] = charge
 	c.vms[id] = a.vm
 	return a, nil

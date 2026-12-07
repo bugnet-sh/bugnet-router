@@ -33,7 +33,7 @@ func (c *Core) refresh(now time.Time) {
 	}
 	var used int64
 	var useErr error
-	measured := map[string]bool{}
+	measured := map[string]int64{}
 	for _, g := range groups {
 		b, err := c.d.Cgroups.Use(g.path)
 		if err != nil {
@@ -42,7 +42,7 @@ func (c *Core) refresh(now time.Time) {
 		}
 		used += b
 		if g.id != "" {
-			measured[g.id] = true
+			measured[g.id] = b
 		}
 	}
 	tpl, terr := admit.TemplatesMiB(c.cfg.Firecracker.TemplatesDir)
@@ -50,11 +50,18 @@ func (c *Core) refresh(now time.Time) {
 	defer c.mu.Unlock()
 	c.usedMiB, c.useErr = (used+mib-1)/mib, useErr
 	c.templatesMiB, c.templatesErr = tpl, terr
-	// a VM's starting charge ends at its first reading
-	for id := range measured {
-		if v := c.vms[id]; v != nil && v.rec.State != records.StateCreating {
-			delete(c.inflight, id)
+	// a VM counts at least its charge until it first pauses or settles, as the pause grows it
+	settle := c.cfg.Admission.IdleAfter + c.cfg.Admission.BalloonWait + SweepEvery
+	for id, b := range measured {
+		v := c.vms[id]
+		if _, held := c.inflight[id]; !held || v == nil || v.rec.State == records.StateCreating {
+			continue
 		}
+		if v.paused || v.flips > 0 || now.Sub(v.rec.CreatedAt) >= settle {
+			delete(c.inflight, id)
+			continue
+		}
+		c.inflight[id] = max(v.charge-b/mib, 0)
 	}
 	_, _ = c.readLocked(now)
 }
