@@ -293,6 +293,8 @@ type target struct {
 	edge   *gatedConn
 	mu     sync.Mutex
 	ended  bool
+	// late is set once the relay ended the request after its handler returned
+	late bool
 	// gate is the request's connection to its gate, closed at end
 	gate *gateConn
 	// scan finds the end of the gate's answer header, whose bytes, lines and commas are counted
@@ -306,6 +308,8 @@ type target struct {
 	failed error
 	// long is set for a request line past longLine, which ends its connection with its answer
 	long bool
+	// closing is set for a request that asked to end its connection, which Go ends after its answer
+	closing bool
 	// upload is what the charge holds for the kernel's buffers of the request's upload
 	upload int64
 	// stream is set once the gate's 101 made the request a stream, whose gate closes gracefully
@@ -372,7 +376,7 @@ func (t *target) abort() {
 	t.mu.Lock()
 	// finish sets ended as the handler returns, after which Go's server alone holds the request
 	returned := t.ended
-	t.ended = true
+	t.ended, t.late = true, returned
 	if t.failed == nil {
 		t.failed = errEnded
 	}
@@ -400,6 +404,13 @@ func (t *target) abort() {
 	case !returned && t.cancel != nil:
 		t.cancel()
 	}
+}
+
+// endedLate answers whether the relay ended the request after its handler returned
+func (t *target) endedLate() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.late
 }
 
 // hint answers whether a 1xx of the gate may go to the edge, never once the request ended
@@ -678,7 +689,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	edge, _ := r.Context().Value(connKey{}).(*gatedConn)
 	// the header is in memory until Go lets go of it, so it is charged before the core is asked
-	t := &target{id: id, held: h.held, long: lineBytes(r) > longLine,
+	t := &target{id: id, held: h.held, long: lineBytes(r) > longLine, closing: r.Close,
 		upload: uploadHeld(r.ContentLength), cancel: cancel, edge: edge}
 	// the kernel's buffers of both connections hold an answer, and an upload, while an end waits
 	if err := t.charge(requestCost + downloadCost + t.upload + requestBytes(r)); err != nil {
@@ -726,7 +737,8 @@ func (f flushed) WriteHeader(code int) {
 		return
 	}
 	// past the bound on idle connections the edge learns the connection ends before it reuses it
-	if code >= http.StatusOK && f.Header().Get("Connection") != "close" && f.t.held.closes(f.t) {
+	if code >= http.StatusOK && !f.t.closing && f.Header().Get("Connection") != "close" &&
+		f.t.held.closes(f.t) {
 		f.Header().Set("Connection", "close")
 	}
 	f.ResponseWriter.WriteHeader(code)
@@ -1483,6 +1495,10 @@ func (c *gatedConn) hold(t *target) {
 	c.mu.Unlock()
 	// Go's server may still wait on the edge to write the answer's end, so room may end it
 	t.held.lingers(t)
+	// an end that came as the handler returned found no connection holding t, so it ends here
+	if t.endedLate() {
+		c.endHeld(t)
+	}
 	if prev != nil {
 		prev.free()
 	}
@@ -1492,6 +1508,10 @@ func (c *gatedConn) hold(t *target) {
 func (c *gatedConn) endHeld(t *target) {
 	c.mu.Lock()
 	holds := c.req == t
+	if holds {
+		// the socket closes before the connection can go idle or take its next request
+		_ = c.Conn.Close()
+	}
 	c.mu.Unlock()
 	if holds {
 		_ = c.Close()

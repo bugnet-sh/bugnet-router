@@ -770,6 +770,75 @@ func TestIdleConnectionsHaveABound(t *testing.T) {
 	}
 }
 
+func TestRelayEndsARequestOnce(t *testing.T) {
+	b := newBudget(12, 12)
+	a1, a2, a3 := charged(t, b, vmA, 4), charged(t, b, vmA, 4), charged(t, b, vmA, 4)
+	b1 := charged(t, b, vmB, 2)
+	if got := endedFor(a1, a2, a3); !slices.Equal(got, []*target{a1}) {
+		t.Fatalf("b's first charge ended %d requests, want a1", len(got))
+	}
+	// each handler of a returns, a1's with the 503 of its end, and Go's server holds them
+	for _, tg := range []*target{a1, a2, a3} {
+		tg.finish()
+		b.lingers(tg)
+	}
+	b2, b3 := charged(t, b, vmB, 2), charged(t, b, vmB, 2)
+	if got := endedFor(a2, a3); !slices.Equal(got, []*target{a2}) {
+		t.Errorf("b's third charge ended %d of a2 and a3, want a2 as a1 ended already", len(got))
+	}
+	b.mu.Lock()
+	ending, shareA := b.ending, b.byVM[vmA]
+	b.mu.Unlock()
+	if ending != 8 || shareA != 4 {
+		t.Errorf("after b's third charge ending holds %d and a's share %d, want 8 and 4", ending,
+			shareA)
+	}
+	for _, tg := range []*target{a1, a2, a3, b1, b2, b3} {
+		tg.free()
+	}
+	if b.used != 0 || b.ending != 0 || len(b.byVM) != 0 || len(b.lingering) != 0 {
+		t.Errorf("once all let go the budget holds %d, ending %d, shares %v, %d held", b.used,
+			b.ending, b.byVM, len(b.lingering))
+	}
+}
+
+func TestRelayEndsARequestEndedAsItsHandlerReturns(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	visitor, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = visitor.Close() })
+	c, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := &gatedConn{Conn: c, closed: make(chan struct{})}
+	t.Cleanup(func() { _ = edge.Close() })
+	b := newBudget(12, 12)
+	a := charged(t, b, vmA, 8)
+	a.edge = edge
+	// room ends a while its handler runs, and the handler returns before the end reaches it
+	b.mu.Lock()
+	b.end([]*target{a})
+	b.mu.Unlock()
+	a.finish()
+	a.abort()
+	edge.hold(a)
+	_ = visitor.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := visitor.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Errorf("the visitor's connection read %v, want the relay's close", err)
+	}
+	if b.used != 0 || b.ending != 0 || len(b.lingering) != 0 {
+		t.Errorf("the late end left %d used, %d ending and %d held", b.used, b.ending,
+			len(b.lingering))
+	}
+}
+
 func TestAnswersHoldTheirIdleSlot(t *testing.T) {
 	b := newBudget(40<<20, 40<<20)
 	slots := b.idleMax / idleCost
@@ -1015,6 +1084,27 @@ func TestIdleConnectionsLeaveRoomForOtherVMs(t *testing.T) {
 		t.Errorf("a bad token at the full bound gave %d, closing %v (%v), want 403 and a close",
 			code, closing, err)
 	}
+	// a request that ends its connection itself is not counted among the bound's closes
+	held.mu.Lock()
+	counted := held.shut.n
+	held.mu.Unlock()
+	q, err := http.NewRequest(http.MethodGet, "https://"+addr+"/x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.Host, q.Close = "h1.hosts.bugnet.sh", true
+	q.Header.Set(HeaderVM, ids[attackers])
+	q.Header.Set(HeaderToken, toks[attackers])
+	if resp, err := edge.Do(q); err != nil || resp.StatusCode != http.StatusOK || !resp.Close {
+		t.Errorf("a request that ends its connection gave %v (%v), want 200 and a close", resp, err)
+	} else {
+		_ = resp.Body.Close()
+	}
+	held.mu.Lock()
+	if held.shut.n != counted {
+		t.Errorf("a request that ends its connection counted %d closes", held.shut.n-counted)
+	}
+	held.mu.Unlock()
 	mu.Lock()
 	var shut []string
 	for _, l := range lines {
@@ -1107,8 +1197,7 @@ func TestIdleConnectionGivesBackItsChargeAsItIsReused(t *testing.T) {
 	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
 }
 
-// stallListener hands out connections whose writes wait once stalled, as toward visitors who
-// read nothing, until release is closed
+// stallListener hands out connections whose writes wait once stalled, until release is closed
 type stallListener struct {
 	net.Listener
 	release chan struct{}
@@ -1233,8 +1322,7 @@ func (g *heldEndGate) dial(context.Context, netip.Addr) (net.Conn, error) {
 	return relaySide, nil
 }
 
-// TestRelayEndsARequestHeldPastItsHandler fills the relay from one tenant's VMs with answers whose
-// handlers returned while Go's server waits on visitors who read nothing to write the answers' end
+// TestRelayEndsARequestHeldPastItsHandler fills the relay with answers held past their handlers
 func TestRelayEndsARequestHeldPastItsHandler(t *testing.T) {
 	const attackers, perVM = 6, 64
 	rc := &fakeRoutes{b: &book{}, routes: map[string]routes.Route{}}
