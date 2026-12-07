@@ -1157,8 +1157,10 @@ Self host, after a `ship-host.sh` run or a router ship that changes `[self]` (se
 - [ ] `sudo /opt/bugnet/host/current/bugnet-hostctl status` on the server prints `ok` first, or
       only the lines 13.2 step 4 allows.
 - [ ] `sudo /opt/bugnet/host/current/deploy/host/check-host.sh` prints no `fail` line.
-- [ ] `/monitor` on the VPS shows no `self` line but those, and a `self` quote reads available,
-      unless the ship kept an earlier cordon.
+- [ ] `/monitor` on the VPS shows no `self` line but those, and a `self` quote reads available.
+      A quote reads unavailable while the ship kept an earlier cordon, after a Firecracker
+      change until 13.4's build, and while 13.9 keeps `self` closed on the router side, which
+      also shows `self is kept out of placements, ...` on `/monitor`.
 
 After:
 
@@ -1311,14 +1313,26 @@ production ships run from `lanes/c1/router` on `deploy/prod`.
 
    `uncordon` lifts more than the ship's cordon, so two cases take another step instead:
 
-   - The core was cordoned before the ship (step 1), for an operator's reason or
-     `escape suspected`. An `uncordon` now would leave it taking creates. Once the lines are
-     dealt with, cordon again with the old reason, which replaces the ship's:
-     `sudo /opt/bugnet/host/current/bugnet-hostctl cordon --reason '<old reason>'`. The core
-     stays cordoned until that cause is dealt with (13.9).
-   - The `cordoned:` line names `window`: the patch window came due during the ship. Leave the
-     cordon. The window's reboot clears it, while `uncordon` calls the window off (13.5). After
-     the reboot, read `status` as in step 4, and cordon again for a reason step 1 noted.
+   - The core was cordoned before the ship (step 1) for a part a restart may forget: an
+     operator's reason, `escape suspected`, `disk failed: ...` or a stray VMM's hold
+     (`VMM <pid> of <id> runs outside its scope`, or `unread: ...`). The ship kept those parts.
+     The script's last line names its reason, `<kept parts>; ship-host status not ok`. An
+     `uncordon` now would leave the core taking creates. Once the lines are dealt with, cordon
+     again with the kept parts alone, the text before `; ship-host status not ok`, which
+     replaces the ship's reason:
+     `sudo /opt/bugnet/host/current/bugnet-hostctl cordon --reason '<kept parts>'`. Never type
+     back a part the core sets itself, such as `recovery has not finished`: the ship keeps
+     none. The core stays cordoned until each cause is dealt with (13.9). A stray VMM's part
+     stays until a person ends that VMM, whose pid
+     `sudo /opt/bugnet/host/current/deploy/host/check-host.sh firecracker-outside-core` names.
+   - The `cordoned:` line names `window`: the patch window came due during the ship, and the
+     script stops at once. Leave the cordon. The window's reboot clears the window's part,
+     while `uncordon` calls the window off (13.5). Whether the ship's own cordon outlives that
+     reboot: `<after Task 22b>`. Read `status` as soon as the core is back. If it reads
+     `taking creates`, the core took creates from its boot unchecked, so cordon it at once:
+     `sudo /opt/bugnet/host/current/bugnet-hostctl cordon --reason ship-host`. Then check the
+     lines as in step 4, and uncordon, cordon again with the kept parts alone (above), or roll
+     back.
 
    A ship given `--keys` or `--relay` installs them before its status wait. Keep the Mac's copies
    until a run has reached that wait, then delete them, also when the wait stopped: the script's
@@ -1333,7 +1347,8 @@ production ships run from `lanes/c1/router` on `deploy/prod`.
    ```
 
    On the VPS, `curl -s http://127.0.0.1:8081/monitor` shows no `self` line but `self <line>`
-   for those same lines.
+   for those same lines, and `self is kept out of placements, ...` while 13.9 keeps `self`
+   closed on the router side.
 
 Roll back to the previous version the same way, with a cordon, a wait, the restart and the
 status check. It builds and copies nothing: it checks the previous release's sums, swaps
@@ -1360,11 +1375,13 @@ keep the others. It takes `BUGNET_HOST_PING_URL`, `BUGNET_HOST_FAIL_URL` and
 `BUGNET_IMAGE_TOKEN` alone. The script never prints a value. Router-side changes ship with
 `ship.sh` (section 5).
 
-An operator's or an escape's cordon lives in the core's memory alone. A ship keeps it: the new
-core is cordoned again with the old reason and stays cordoned after the ship. After a stopped
-status wait, step 3 says how to keep it. A restart of the core by hand, or a reboot, drops it.
-An operator `drain-by` is dropped by a ship and a restart alike, so set it again afterwards if
-it must hold.
+A ship keeps an operator's or an escape's cordon: the new core is cordoned again with the old
+reason and stays cordoned after the ship. After a stopped status wait, step 3 says how to keep
+it. Whether that cordon outlives a restart of the core by hand or a reboot:
+`<after Task 22b>`. After either, read `status`, and if the old reason is gone from its
+`cordoned:` line, cordon again with it at once. An escape also keeps `self` closed on the router
+side (13.9), so no reboot reopens its sales. An operator `drain-by` is dropped by a ship and a
+restart alike, so set it again afterwards if it must hold.
 
 ### 13.3 Router rollbacks while `self` has sandboxes
 
@@ -1491,12 +1508,13 @@ the window with no person needed (spec 8.5, decision 12.6 c):
    One run ends them all, 8 at the same time, within its 150 s; what it cannot end, the next run
    ends. The core waits up to 10 minutes for production VMs to end, then reboots.
 4. After the boot, recovery ends any VM still recorded as `host_reboot`, an outage refund. The
-   templates load and admission opens. The cordon and `drain_by` are gone, since the window's
-   state lives on a tmpfs. A window pages through its own lines in any case: the pending fix's
-   line (`reboot required`, or the security fix line of 13.9) holds the outside heartbeat failed
-   from then on, and the window's cordon is a new problem line at 04:00 UTC. The reboot also
-   stops both heartbeats (13.9) until the core reads well again. Whether those missed pings page
-   on top depends on the outside check's grace: `<after Task 37>`.
+   templates load and admission opens. The window's cordon and `drain_by` are gone, since the
+   window's state lives on a tmpfs. For another cordon that stood at the window, see the first
+   bullet below. A window pages through its own lines in any case: the pending fix's line
+   (`reboot required`, or the security fix line of 13.9) holds the outside heartbeat failed from
+   then on, and the window's cordon is a new problem line at 04:00 UTC. The reboot also stops
+   both heartbeats (13.9) until the core reads well again. Whether those missed pings page on
+   top depends on the outside check's grace: `<after Task 37>`.
 
 Check a window afterwards:
 
@@ -1508,7 +1526,13 @@ sudo /opt/bugnet/host/current/bugnet-hostctl status
 - If another cordon stands at the window (an operator's, an escape, the host table), the reason
   reads `<reason>; window`. The router's job then ends nothing, and the reboot ends those
   sandboxes as `host_reboot`, an outage refund. Lift an operator cordon before Tuesday 04:00 UTC
-  unless that is meant.
+  unless that is meant. Whether an operator's or an escape's cordon stands again after the
+  boot: `<after Task 22b>`. So when an escape is suspected, close `self` on the router side at
+  once, as 13.9 "A suspected escape" says: in `config/router.toml` set
+  `[images] accept = ["2026.11.3"]` and `exempt = ["local", "lium", "boat", "boxd"]`, commit
+  and ship (5.3), and keep it so until the cause is known. No reboot, the Tuesday 04:00 UTC
+  window's or any other, can then reopen `self` sales. For an operator's cordon that must hold,
+  read `status` after the boot and cordon again if its reason is gone.
 - A failed reboot is not tried again on its own. The window's cordon stays and pages. Reboot by
   hand once the cause is fixed: `sudo systemctl reboot`.
 - When the core was down at 04:00 UTC, or the timer did not run, the core's sweep starts the
@@ -1736,10 +1760,11 @@ old pair, so `self` sells nothing between steps 4 and 5. Do them back to back:
    cd ~/bugnet-deploy/<current> && sudo ./deploy.sh <current> ./bin
    ```
 
-6. Check: `/monitor` has no `self host not reached` or `self certificate` line, and `certs` on
-   the server shows the new `api` date. Delete every file a `delete_once_copied=` line named. On
-   the VPS, `rm -r ~/self-mtls-<date>`, whose key `mtls-host` deleted already. The `dev/` folder
-   stays on the Mac for the live tests.
+6. Check, at least a minute after step 5, since `router-worker` names a daemon it cannot reach
+   only 60 s after its start: `/monitor` has no `self host not reached` or `self certificate`
+   line, and `certs` on the server shows the new `api` date. Delete every file a
+   `delete_once_copied=` line named. On the VPS, `rm -r ~/self-mtls-<date>`, whose key
+   `mtls-host` deleted already. The `dev/` folder stays on the Mac for the live tests.
 
 ### 13.8 Dev source entries
 
@@ -1784,7 +1809,7 @@ The core keeps a list of problem lines. Three places show them:
 | Line | Means | Do |
 | --- | --- | --- |
 | `cordoned: <reasons>` | No create is taken. Reasons: an operator's text (`operator` when none was given), `window`, `recovery has not finished`, `host table missing or changed: ...`, `disk failed: ...`, `the thin pool is full`, `escape suspected`, `the Firecracker version is unread, ...`, or a recovery hold's error | Read the reason; the other lines name the cause. `uncordon` lifts only the operator's, the window's, an escape's and a healed disk's |
-| `escape suspected: VM <id>: <cause>` | A VM's socket peer was not its own Firecracker. The core ended that VM as `vmm_crash` and cordoned | Treat as an incident. Tell the founder, keep the cordon, read the VM's record and `logs/<id>`, and uncordon only once the cause is known |
+| `escape suspected: VM <id>: <cause>` | A VM's socket peer was not its own Firecracker. The core ended that VM as `vmm_crash` and cordoned | Treat as an incident. Tell the founder, keep the cordon, close `self` on the router side at once ("A suspected escape" below), read the VM's record and `logs/<id>`, and uncordon and reopen only once the cause is known |
 | `host table missing or changed` (in the cordon) | `inet bugnet_host` does not read back by its hash | `sudo /opt/bugnet/host/current/deploy/host/check-host.sh host-table nftables`. Rules change only through `setup-host.sh` (ruling R4) |
 | `disk error: ...`, `disk failed` (in the cordon) | The thin pool reads failed or read-only, or the kernel logged an I/O error on a pool disk. Every VM ended `disk_failed`, an outage refund | `sudo smartctl -a /dev/sdb`, then a disk swap, which takes a reinstall and a rebuild (13.6) |
 | `thin pool over 80%: data <n>%, metadata <n>%` | The sandboxes' disk fills. At 100% the core cordons | Retire old image versions (13.4). Many large live VMs are the other cause |
@@ -1805,6 +1830,33 @@ The core keeps a list of problem lines. Three places show them:
 | `dev_sources entries live: <n>` | A dev door is open (13.8) | Expected while live tests run |
 | `no reading of the host: ...` | The core cannot read memory or CPU. Admission refuses every create | Read the error; restart the core only cordoned (13.11) |
 | `core <what>: <error>` | A failure in the core's own work, such as `core recovery <id> end`, `core recovery orphan <kind> <name>`, `core window` or `core volume <n>` | Read the error. Each clears itself once the work succeeds; one that stands needs a person |
+
+**A suspected escape.** The core ended that VM and cordoned. Whether that cordon outlives a
+reboot: `<after Task 22b>`. The patch window reboots at Tuesday 04:00 UTC with nobody there
+whenever a fix is pending (13.5). So close `self` on the router side too, at once, and keep it
+closed until the cause is known:
+
+1. In `lanes/c1/router` on `deploy/prod`, set the `[images]` lines of `config/router.toml` to
+   13.3's lever, which accepts no version of `self`'s. At the cut they read
+   `accept = ["<image>"]` and `exempt = ["local", "lium"]`:
+
+   ```toml
+   [images]
+   accept = ["2026.11.3"]
+   exempt = ["local", "lium", "boat", "boxd"]
+   ```
+
+   In stages 1 and 2, boat, e2b and boxd then take the CPU starts. From stage 3 they are not
+   listed, so every CPU start stops while `self` is closed. GPU starts go on.
+2. Commit, push and ship (5.1, 5.3).
+3. Check on the VPS. `curl -s http://127.0.0.1:8081/monitor` shows
+   `self is kept out of placements, its image version "<image>" is not in images.accept`, and
+   a `self` quote reads unavailable.
+
+No reboot of the server, the Tuesday 04:00 UTC window's or any other, can then reopen `self`
+sales, whatever the core's cordon does. The sandboxes still live run out their time, or a reboot
+ends them as `host_reboot`. Once the founder agrees the cause is known and dealt with, put the
+two lines back as they were, ship, and uncordon the core.
 
 ### 13.10 Admission and memory reclaim
 
@@ -1876,8 +1928,9 @@ The server is production and lab both (founder decision 3, 2026-12-01). Since st
   ```
 
   A cordon other than the window stops `router-worker`'s heartbeat, so the outside check pages
-  once its grace passes (`<after Task 37>`): that is expected. A ship keeps the cordon, but a
-  restart of the core by hand drops it, so cordon again after one if the work goes on (13.2).
+  once its grace passes (`<after Task 37>`): that is expected. A ship keeps the cordon. Whether
+  a restart of the core by hand keeps it: `<after Task 22b>`. So after one, read `status` and
+  cordon again if the reason is gone and the work goes on (13.2).
 - `bugnet` stays out of the `kvm` and `lxd` groups, and `/opt/lab/bin` stays removed
   (`setup-host.sh --after-lab` ran on 2026-12-04). `setup-host.sh --lab` is never run again: once
   the daemon is shipped, `check-host.sh` fails while the lab is open.
