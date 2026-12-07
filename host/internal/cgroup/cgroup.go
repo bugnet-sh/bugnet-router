@@ -52,8 +52,8 @@ var (
 		"--no-new-privs", "--", "/usr/bin/sleep", "infinity"}
 	// holderComm is the holder's name once systemd-run and setpriv have run it
 	holderComm = "sleep"
-	// killWait bounds how long Kill waits for a group to empty
-	killWait = 5 * time.Second
+	// killWait bounds Kill's wait, past a VMM's last close of its disk that flushes it to the pool
+	killWait = 60 * time.Second
 	// holdWait bounds how long Hold waits for systemd to start a scope
 	holdWait = 10 * time.Second
 )
