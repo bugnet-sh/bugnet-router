@@ -113,11 +113,16 @@ func (g *Gate) CPUHeld() bool {
 	return g.held
 }
 
-// Admit is true when a new VM of charge MiB fits r and the CPU hold is off
+// Admit is true when a new VM of charge MiB fits r and the CPU hold is off, as quotes read it
+func (g *Gate) Admit(r Reading, charge int64) bool {
+	return !g.CPUHeld() && g.Fits(r, charge)
+}
+
+// Fits is true when a new VM of charge MiB fits r's memory, the CPU hold aside (spec 3.10 step 3)
 // Real use plus the charges in flight plus charge stays under the start line
 // MemAvailable less the charges in flight and charge stays above the host floor
-func (g *Gate) Admit(r Reading, charge int64) bool {
-	if charge < 0 || r.UsedMiB < 0 || r.InFlightMiB < 0 || r.TemplatesMiB < 0 || g.CPUHeld() {
+func (g *Gate) Fits(r Reading, charge int64) bool {
+	if charge < 0 || r.UsedMiB < 0 || r.InFlightMiB < 0 || r.TemplatesMiB < 0 {
 		return false
 	}
 	line := StartLine(Budget(r.TotalMiB, g.cfg.HostFloorMiB, r.TemplatesMiB),
