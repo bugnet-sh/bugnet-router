@@ -517,12 +517,13 @@ func TestBuildRecordsEveryField(t *testing.T) {
 	if !r.d.Store.Ready("2026.12.1", "2x2") || r.d.Store.NonZeroMiB("2026.12.1", "2x2") != 1 {
 		t.Error("the template does not read ready with its 1 MiB")
 	}
-	// the guest grew its disk, read its runner and found /tmp empty, in that order
+	// the guest grew its disk, stopped the inode table zeroing, read its runner, found /tmp empty
 	calls := r.builds.guest.seen()
-	grow, runner, tmp := slices.Index(calls, "exec resize2fs /dev/vda"),
-		slices.Index(calls, "exec sha256sum "+runnerPath),
+	grow, itable := slices.Index(calls, "exec resize2fs /dev/vda"),
+		slices.Index(calls, "exec mount -o remount,noinit_itable /")
+	runner, tmp := slices.Index(calls, "exec sha256sum "+runnerPath),
 		slices.Index(calls, "exec sh -c "+tmpCheck)
-	if grow < 0 || runner < grow || tmp < runner {
+	if grow < 0 || itable < grow || runner < itable || tmp < runner {
 		t.Errorf("guest steps %q", calls)
 	}
 	wantDisks := []string{"attach 2026.12.1", "new 10 GiB over /dev/loop7 = 40",

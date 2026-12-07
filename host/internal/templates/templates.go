@@ -39,6 +39,9 @@ const tmpCheck = "stat -c %a /tmp && ls -A /tmp"
 // growArgv grows the guest's root filesystem to its disk, as spec 4.3 step 3 says
 var growArgv = []string{"resize2fs", "/dev/vda"}
 
+// itableArgv stops ext4 zeroing the grown inode tables, which each clone would redo (LR 3b)
+var itableArgv = []string{"mount", "-o", "remount,noinit_itable", "/"}
+
 // guestWait bounds each guest step of a build, a resize of 100 GiB among them
 var guestWait = 5 * time.Minute
 
@@ -268,6 +271,9 @@ func prepare(ctx context.Context, a Agent) (string, error) {
 	defer cancel()
 	if err := run(ctx, a, growArgv...); err != nil {
 		return "", fmt.Errorf("templates: grow the root filesystem: %w", err)
+	}
+	if err := run(ctx, a, itableArgv...); err != nil {
+		return "", fmt.Errorf("templates: stop the inode table zeroing: %w", err)
 	}
 	out, err := output(ctx, a, "sha256sum", runnerPath)
 	if err != nil {
