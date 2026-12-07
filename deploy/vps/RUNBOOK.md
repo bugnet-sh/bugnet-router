@@ -1322,8 +1322,9 @@ production ships run from `lanes/c1/router` on `deploy/prod`.
      replaces the ship's reason:
      `sudo /opt/bugnet/host/current/bugnet-hostctl cordon --reason '<kept parts>'`. Never type
      back a part the core sets itself, such as `recovery has not finished`: the ship keeps
-     none. The core stays cordoned until each cause is dealt with (13.9). A stray VMM's part
-     stays until a person ends that VMM, whose pid
+     none. The core stays cordoned until each cause is dealt with (13.9), and a part whose
+     cause is gone is left out. A stray VMM's part is dealt with once a person has ended that
+     VMM, whose pid
      `sudo /opt/bugnet/host/current/deploy/host/check-host.sh firecracker-outside-core` names.
    - The `cordoned:` line names `window`: the patch window came due during the ship, and the
      script stops at once. Leave the cordon. The window's reboot clears the window's part,
