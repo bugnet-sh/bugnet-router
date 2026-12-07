@@ -47,8 +47,11 @@ status_wait=180
 relay_wait=30
 # systemd's default TimeoutStopSec twice, as the relay and log drain stop before the core
 stop_wait=180
-# A ship refuses a drain_by this close, its longest run from the server's check to its uncordon
-window_guard=$((ready_timeout + 2 + stop_wait + hold_wait + relay_wait + status_wait + 60))
+# The longest one control call runs, as bugnet-hostctl waits an hour on a core that never answers
+call_wait=30
+# A ship refuses a drain_by this close, its longest run from check to uncordon, six calls late too
+window_guard=$((ready_timeout + 2 + stop_wait + hold_wait + relay_wait + status_wait + 60 +
+	6 * call_wait))
 # The window time a core saved this boot, read while no core answers status, on tmpfs
 saved_window=/run/bugnet-host/window.json
 # The cordon reasons a ship sets, while it runs and once its status wait failed
@@ -83,6 +86,11 @@ run() {
 	else
 		"$@" </dev/null
 	fi
+}
+
+# hostctl runs one control call, ended after call_wait with 124, never on the script's stdin
+hostctl() {
+	timeout "$call_wait" "$@" </dev/null
 }
 
 sha() {
@@ -829,7 +837,7 @@ read_core() {
 		read_saved
 		return 0
 	fi
-	out=$("$root$ctl" status 2>/dev/null </dev/null) || true
+	out=$(hostctl "$root$ctl" status 2>/dev/null) || true
 	if ! grep -q '^version ' <<<"$out"; then
 		# a core still recovering or hung would take no cordon, so a ship stops before its switch
 		if [[ $mode == ship ]]; then
@@ -837,7 +845,9 @@ read_core() {
 				"hangs, wait until $ctl status answers, roll back with ship-host.sh --rollback," \
 				"or stop it with systemctl stop bugnet-host.service, after which a ship starts it"
 		fi
-		say "the running core does not answer status, so no earlier cordon is read"
+		say "the running core does not answer status, so no earlier cordon is read, and the" \
+			"rollback opens sales once the new core reads ok, so read journalctl -u bugnet-host" \
+			"for an escape, a stray VMM or an operator's cordon, and cordon the new core for it"
 		read_saved
 		return 0
 	fi
@@ -889,15 +899,17 @@ way_back() {
 
 # cordon_old cordons the running core, failing for one that answers no call and so takes no create
 cordon_old() {
-	local out
+	local out rc=0
 	if ((dry)); then
 		run "$1" cordon --reason "$(hold_reason)"
 		if ((!answered)); then
-			printf '+ a refused dial restarts the core uncordoned, as it answered no status\n'
+			printf '+ %s %s\n' "if that call is refused or gets no answer in $call_wait s, as" \
+				"status got none, the core restarts uncordoned, with no wait for creates or re-read"
 		fi
 		return 0
 	fi
-	if out=$("$1" cordon --reason "$(hold_reason)" 2>&1 </dev/null); then
+	out=$(hostctl "$1" cordon --reason "$(hold_reason)" 2>&1) || rc=$?
+	if ((rc == 0)); then
 		if [[ -n $out ]]; then
 			printf '%s\n' "$out"
 		fi
@@ -907,6 +919,15 @@ cordon_old() {
 	if ((!answered)) && [[ $out == *'does not answer on '* ]]; then
 		say "the running core answers no call, so it serves no API, and it restarts uncordoned"
 		return 1
+	fi
+	# a core that answered neither status nor the cordon in call_wait hangs, a restart its way out
+	if ((!answered && rc == 124)); then
+		say "the running core answered neither status nor its cordon within $call_wait s, so it" \
+			"hangs, and it restarts uncordoned"
+		return 1
+	fi
+	if ((rc == 124)); then
+		out="no answer within $call_wait s"
 	fi
 	die "the running core took no cordon (${out//$'\n'/ }), and $current names $version now," \
 		"so restart ${restart_units[*]} by hand and cordon the new core until its status reads" \
@@ -920,7 +941,7 @@ recheck_core() {
 		printf '+ %s status, a cordon part raised since the first read carried too\n' "$1"
 		return 0
 	fi
-	out=$("$1" status 2>/dev/null </dev/null) || true
+	out=$(hostctl "$1" status 2>/dev/null) || true
 	if ! grep -q '^version ' <<<"$out"; then
 		return 0
 	fi
@@ -952,7 +973,7 @@ hold_new() {
 	# the socket answers once recovery adopted every VM and the first sweep ran
 	end=$((SECONDS + hold_wait))
 	while ((SECONDS < end)); do
-		if "$current/bugnet-hostctl" cordon --reason "$reason" </dev/null >/dev/null 2>&1; then
+		if hostctl "$current/bugnet-hostctl" cordon --reason "$reason" >/dev/null 2>&1; then
 			return 0
 		fi
 		sleep 1
@@ -999,7 +1020,7 @@ put_relay() {
 	# the core's socket answers a few seconds after its start
 	end=$((SECONDS + relay_wait))
 	while ((SECONDS < end)); do
-		if "$current/bugnet-hostctl" certs put "$tmp/fullchain.pem" "$tmp/key.pem" </dev/null; then
+		if hostctl "$current/bugnet-hostctl" certs put "$tmp/fullchain.pem" "$tmp/key.pem"; then
 			rm -rf -- "$tmp"
 			return 0
 		fi
@@ -1055,7 +1076,7 @@ wait_status() {
 	fi
 	end=$((SECONDS + status_wait))
 	while ((SECONDS < end)); do
-		out=$("$ctl" status 2>&1 </dev/null) || true
+		out=$(hostctl "$ctl" status 2>&1) || true
 		# an answer of the core, not a failed dial
 		if grep -q '^version ' <<<"$out"; then
 			if has_part "$(cordon_of "$out")" window; then
@@ -1073,7 +1094,7 @@ wait_status() {
 	printf '%s\n' "$out" >&2
 	# an earlier cordon's parts stay, so the next ship or rollback carries them again (adv I2)
 	reason=${held:+$held; }$fail_reason
-	"$ctl" cordon --reason "$reason" </dev/null >/dev/null 2>&1 || true
+	hostctl "$ctl" cordon --reason "$reason" >/dev/null 2>&1 || true
 	die "status did not read ok within $status_wait s${left:+, for ${left//$'\n'/, }}, so the" \
 		"core stays cordoned for $reason, fix that, then $ctl uncordon" \
 		"${held:+(which clears $held too) }or $(way_back)"
@@ -1086,7 +1107,7 @@ taking() {
 		printf '+ %s status, which must read taking creates\n' "$current/bugnet-hostctl"
 		return 0
 	fi
-	out=$("$current/bugnet-hostctl" status 2>&1 </dev/null) || true
+	out=$(hostctl "$current/bugnet-hostctl" status 2>&1) || true
 	grep -qx 'taking creates' <<<"$out" || die "the core still reads cordoned after the" \
 		"uncordon, for $(cordon_of "$out")"
 }
@@ -1098,7 +1119,7 @@ still_held() {
 		printf '+ %s status, which must read cordoned for %s\n' "$ctl" "$held"
 		return 0
 	fi
-	out=$("$ctl" status 2>&1 </dev/null) || true
+	out=$(hostctl "$ctl" status 2>&1) || true
 	cordon=$(cordon_of "$out")
 	while IFS= read -r p; do
 		if ! has_part "$cordon" "$p"; then
@@ -1110,7 +1131,7 @@ still_held() {
 		return 0
 	fi
 	# a core restarted after the ship's cordon forgot it, so it is cordoned again before the stop
-	if "$ctl" cordon --reason "$held" </dev/null >/dev/null 2>&1; then
+	if hostctl "$ctl" cordon --reason "$held" >/dev/null 2>&1; then
 		die "the core lost the cordon the ship carried, for $lost, so it restarted during the" \
 			"ship, it is cordoned for $held again, read journalctl -u bugnet-host"
 	fi
@@ -1124,7 +1145,12 @@ open_sales() {
 		still_held
 		return 0
 	fi
-	run "$current/bugnet-hostctl" uncordon
+	if ((dry)); then
+		run "$current/bugnet-hostctl" uncordon
+	elif ! hostctl "$current/bugnet-hostctl" uncordon; then
+		die "the uncordon got no answer, so read $current/bugnet-hostctl status, and uncordon" \
+			"once it reads ok, or $(way_back)"
+	fi
 	taking
 }
 

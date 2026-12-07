@@ -1599,6 +1599,8 @@ const (
 var shipStubs = map[string]string{
 	"ssh":  `log; eval "cmd=\${$#}"; exec sh -c "$cmd"`,
 	"sudo": `[ "$1" = -n ] && shift; exec "$@"`,
+	// a control call runs unbounded here, TestShipHostHungCore covering what a bound ends
+	"timeout": `shift; exec "$@"`,
 	"systemctl": `log; case "$1 $*" in is-enabled*timer*) echo disabled; exit 1;; ` +
 		`is-enabled*) echo enabled; exit 0;; is-active*) exit 0;; esac; exit 0`,
 	// now is 0300 UTC on 2026-12-07, and -d reads a time of December 2026 alone
@@ -2105,7 +2107,8 @@ func TestShipHostFirecrackerChange(t *testing.T) {
 }
 
 // shipFuncs runs a snippet of shell with ship-host.sh's functions loaded, its last line left out
-// Each value of env reaches the snippet as a variable of the environment
+// Each value of env reaches the snippet as a variable of the environment, and timeout runs its
+// command unbounded, a test core ending with 124 as timeout ends a call
 func shipFuncs(t *testing.T, env map[string]string, snippet string) string {
 	t.Helper()
 	src := strings.TrimSuffix(read(t, "ship-host.sh"), "\n")
@@ -2117,7 +2120,8 @@ func shipFuncs(t *testing.T, env map[string]string, snippet string) string {
 	if err := os.WriteFile(lib, []byte(src[:last+1]), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("bash", "-c", ". \"$1\"\n"+snippet, "_", lib)
+	cmd := exec.Command("bash", "-c", ". \"$1\"\ntimeout() { shift; \"$@\"; }\n"+snippet, "_",
+		lib)
 	cmd.Env = os.Environ()
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
@@ -2485,6 +2489,90 @@ fi
 exec "$d/core" "$@"
 `
 
+// hungCore is a bugnet-hostctl whose core never answers until up exists, ending 124 as timeout does
+const hungCore = `#!/bin/sh
+d=$(dirname "$0")
+if [ ! -f "$d/up" ]; then
+	echo "hung $*" >> "$d/calls"
+	exit 124
+fi
+exec "$d/core" "$@"
+`
+
+// r4 review m1 and adv M2, a core that takes the dial and never answers holds no call past 30 s
+func TestShipHostHungCore(t *testing.T) {
+	hung := map[string]string{"bugnet-hostctl": hungCore, "core": fakeCore}
+	out, calls := shipCore(t, hung, `
+mode=rollback
+wait_creates() { echo "waited for creates"; }
+systemctl() { echo restarted; : > "$current/up"; }
+read_core
+restart_core
+echo "after the rollback: $(cordon_of "$("$current/bugnet-hostctl" status)")"
+`)
+	if !strings.Contains(out, "answered neither status nor its cordon within 30 s, so it "+
+		"hangs, and it restarts uncordoned") || !strings.Contains(out, "restarted\n") ||
+		strings.Contains(out, "waited for creates") ||
+		!strings.Contains(out, "after the rollback: ship-host\n") ||
+		!strings.HasPrefix(calls, "hung status\nhung cordon --reason ship-host\n"+
+			"cordon --reason ship-host\n") {
+		t.Errorf("a rollback from a hung core did not restart it:\n%s\n%s", out, calls)
+	}
+	// a ship stops in its checks
+	out, _ = shipCore(t, hung, `
+if ! ( read_core ) 2>&1; then echo "the ship failed"; fi
+`)
+	if !strings.Contains(out, "the running core does not answer status, so nothing ships") ||
+		!strings.Contains(out, "the ship failed\n") {
+		t.Errorf("a ship went on with a hung core:\n%s", out)
+	}
+	// a core that answered status, then hung on the cordon, stops either run before its restart
+	for mode, want := range map[string]string{"ship": "or roll back with ship-host.sh --rollback",
+		"rollback": "or ship a fixed release, since a second --rollback brings back cur"} {
+		out, _ = shipCore(t, hung, `
+mode=`+mode+`
+systemctl() { echo restarted; }
+: > "$current/up"
+read_core
+rm "$current/up"
+if ! ( restart_core ) 2>&1; then echo "the run failed"; fi
+`)
+		if !strings.Contains(out, "the running core took no cordon (no answer within 30 s)") ||
+			!strings.Contains(out, want) || !strings.Contains(out, "the run failed\n") ||
+			strings.Contains(out, "restarted") {
+			t.Errorf("a %s whose core hung on the cordon went on or says %q:\n%s", mode, want,
+				out)
+		}
+	}
+	// an uncordon that gets no answer stops the ship with its way back
+	out, _ = shipCore(t, hung, `
+if ! ( open_sales ) 2>&1; then echo "the ship failed"; fi
+`)
+	if !strings.Contains(out, "the uncordon got no answer, so read") ||
+		!strings.Contains(out, "or roll back with ship-host.sh --rollback") ||
+		!strings.Contains(out, "the ship failed\n") {
+		t.Errorf("an uncordon with no answer passed:\n%s", out)
+	}
+}
+
+// review m1, hostctl ends a call after call_wait with 124 and gives it no stdin
+func TestShipHostCallBound(t *testing.T) {
+	if _, err := exec.LookPath("timeout"); err != nil {
+		t.Skip("timeout is not installed")
+	}
+	out := shipFuncs(t, nil, `
+unset -f timeout
+call_wait=1
+SECONDS=0
+hostctl sleep 10 || echo "rc $? after $SECONDS s"
+hostctl sh -c 'read -r x || true; echo "read [$x]"; exit 3' <<<input || echo "rc $?"
+`)
+	if !regexp.MustCompile(`(?m)^rc 124 after [12] s$`).MatchString(out) ||
+		!strings.Contains(out, "read []\nrc 3\n") {
+		t.Errorf("a control call is not bounded or reads the script's stdin:\n%s", out)
+	}
+}
+
 // r3 review I1, a rollback from a core that answers no call restarts it, a ship stops first
 func TestShipHostSilentCore(t *testing.T) {
 	silent := map[string]string{"bugnet-hostctl": silentCore, "core": fakeCore}
@@ -2550,7 +2638,8 @@ if ! ( restart_core ) 2>&1; then echo "the run failed"; fi
 	out = shipDry(t, router, root, nil, "--rollback")
 	ls := lines(out)
 	if !strings.Contains(out, "the running core does not answer status, so no earlier cordon") ||
-		!has(ls, "+ a refused dial restarts the core uncordoned, as it answered no status") ||
+		!has(ls, "+ if that call is refused or gets no answer in 30 s, as status got none, the "+
+			"core restarts uncordoned, with no wait for creates or re-read") ||
 		!has(ls, "+ systemctl restart bugnet-host.service bugnet-host-relay.service "+
 			"bugnet-host-logs.service") {
 		t.Errorf("a rollback stopped on a core that answers no call:\n%s", out)
@@ -2654,7 +2743,7 @@ func TestShipHostWindowGuard(t *testing.T) {
 	// r2 adv M2, the guard counts the old core's stop and the relay's wait too
 	out, err = ship(t, router, shipHost(t, core(`taking creates\ndrain_by 2026-12-07T03:16:00Z\n`)),
 		nil, "--dry-run")
-	if err == nil || !strings.Contains(out, "comes within 1112 s") ||
+	if err == nil || !strings.Contains(out, "comes within 1292 s") ||
 		strings.Contains(out, "+ tar ") {
 		t.Errorf("a drain_by 16 minutes away, within the stop and relay waits, ships:\n%s", out)
 	}
@@ -2704,7 +2793,7 @@ func TestShipHostWindowGuard(t *testing.T) {
 	}
 	out, err = ship(t, router, shipHost(t, week("03:10")), nil, "--dry-run")
 	if err == nil || !strings.Contains(out, "the weekly patch window, monday 03:10 UTC, comes "+
-		"within 1112 s") || strings.Contains(out, "+ tar ") {
+		"within 1292 s") || strings.Contains(out, "+ tar ") {
 		t.Errorf("a ship went on 10 minutes before the weekly window (%v):\n%s", err, out)
 	}
 	for _, at := range []string{"03:30", "02:50"} {
@@ -2720,7 +2809,7 @@ func TestShipHostWindowGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	out = shipDry(t, router, root, nil, "--rollback")
-	if !strings.Contains(out, "monday 03:10 UTC, comes within 1112 s, a rollback goes on") ||
+	if !strings.Contains(out, "monday 03:10 UTC, comes within 1292 s, a rollback goes on") ||
 		!strings.Contains(out, "+ ln -sfn "+prevRelease+" /opt/bugnet/host/current.new") {
 		t.Errorf("a rollback stopped before the weekly window:\n%s", out)
 	}
