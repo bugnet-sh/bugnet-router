@@ -53,8 +53,12 @@ func TestChargeByWay(t *testing.T) {
 		t.Fatalf("host.toml share_template %v, start_charge_mib %d, want true and 128 (12.2 c)",
 			a.ShareTemplate, a.StartChargeMiB)
 	}
-	if got := Charge(a, 200); got != 128 {
-		t.Fatalf("Charge with share_template true = %d, want 128", got)
+	if got := Charge(a, 100); got != 128 {
+		t.Fatalf("Charge with share_template true and a 100 MiB template = %d, want 128", got)
+	}
+	// a template larger than the start charge is the least a shared VM counts until it settles
+	if got := Charge(a, 200); got != 200 {
+		t.Fatalf("Charge with share_template true and a 200 MiB template = %d, want 200", got)
 	}
 	a.ShareTemplate = false
 	if got := Charge(a, 200); got != 328 {

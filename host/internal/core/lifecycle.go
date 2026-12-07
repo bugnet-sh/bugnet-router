@@ -167,6 +167,8 @@ type vm struct {
 	calls int
 	// torn is true once an ended VM's slot is torn down, its number freed when the disk says so
 	torn bool
+	// charge is the MiB admission counted the VM at, held less its use until it settles
+	charge int64
 }
 
 // Core implements Lifecycle, it keeps the VMs, their slots, admission and the sweeps
