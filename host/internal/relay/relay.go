@@ -881,7 +881,7 @@ type budget struct {
 	seq       uint64
 	// ends is the line due for each VM whose requests the relay ended
 	ends map[string]*endLine
-	// shut is the line due for the connections closed as they went idle past idleMax
+	// shut is the line due for the connections closed after their answers past idleMax
 	shut endLine
 }
 
