@@ -1588,9 +1588,8 @@ gone and refunds it as Bugnet's own outage.
    an LVM or RAID volume, or a mount with files in it. It then starts the units and timers,
    reads Firecracker's newest release once, writes `fc-shipped`, gives the core the relay's pair
    with `certs put`, and waits up to 180 s for `status` to read `ok`. On a first ship every
-   problem line holds it. If one stands,
-   such as `reboot required` or `clock unsynced`, the core stays cordoned
-   `ship-host status not ok`: fix the line, check `status`, then
+   problem line holds it. If one stands, such as `reboot required` or `clock unsynced`, the core
+   stays cordoned `ship-host status not ok`: fix the line, check `status`, then
    `sudo /opt/bugnet/host/current/bugnet-hostctl uncordon`. A `--first` that stopped before the
    core started runs again under a new version name. Once the core has started, `--first`
    refuses, and later ships are plain ones.
@@ -1726,9 +1725,9 @@ The core keeps a list of problem lines. Three places show them:
   stands, else a fail ping that carries the lines (escaped, at most 10 KiB a ping). A new line
   gets an ok ping just before its fail ping, so the change pages. A ping missed for longer than
   the outside check's grace pages too, so a dead server pages (the grace: `<after Task 37>`).
-  `router-worker` sends its own ping to `SELF_HEARTBEAT_URL`
-  after each good reading of the daemon, so a daemon that is down, cordoned for anything but its
-  window, or more than 2 s out of step with the VPS clock stops that ping and pages.
+  `router-worker` sends its own ping to `SELF_HEARTBEAT_URL` after each good reading of the
+  daemon, so a daemon that is down, cordoned for anything but its window, or more than 2 s out of
+  step with the VPS clock stops that ping and pages.
 - `/monitor` on the VPS (`curl -s http://127.0.0.1:8081/monitor`) shows each line as
   `self <line>`, plus the router's own: `self clock skew <d>`, `self clock unsure` and
   `self host not reached for <n> s`. While any of the three shows, `self` quotes read
