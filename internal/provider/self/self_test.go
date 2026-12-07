@@ -633,17 +633,24 @@ func TestExecLongArgvExact(t *testing.T) {
 	}
 	word := b.String()
 	short := []string{"sh", "-c", `printf '%s' "$1"`, "sh", "short"}
+	nul := "a\x00b" + strings.Repeat("x", inlineExecJSON)
 	for _, c := range []struct {
 		argv    []string
 		want    string
 		spilled bool
+		refused bool
 	}{
-		{short, "short", false},
+		{short, "short", false, false},
 		{[]string{"sh", "-c", `printf '%s|%s|%s' "$(pwd -P)" "$GREETING" "$1"`, "sh", word},
-			"|hi|" + word, true},
+			"|hi|" + word, true, false},
 		{[]string{"sh", "-c", "printf '%s' '" + strings.ReplaceAll(word, "'", `'\''`) + "'"},
-			word, true},
+			word, true, false},
+		// A long word holding NUL goes whole, to be refused as a short one is
+		{[]string{"sh", "-c", `printf '%s' "$1"`, "sh", nul}, "", false, true},
 	} {
+		f.mu.Lock()
+		writes := f.calls["WriteFile"]
+		f.mu.Unlock()
 		stream, err := p.Exec(t.Context(), ref, provider.ExecSpec{
 			Argv: c.argv, Cwd: dir, Env: map[string]string{"GREETING": "hi"},
 		})
@@ -658,16 +665,20 @@ func TestExecLongArgvExact(t *testing.T) {
 			resolved, _ := filepath.EvalSymlinks(dir)
 			want = resolved + want
 		}
-		if err != nil || werr != nil || code != 0 || string(got) != want {
+		if c.refused {
+			requireError(t, "a long exec holding NUL", err, provider.CodeInvalid, false, false)
+		} else if err != nil || werr != nil || code != 0 || string(got) != want {
 			t.Fatalf("an exec of %d argv bytes gave %d bytes, exit %d, %v, %v, want %d bytes",
 				len(strings.Join(c.argv, "")), len(got), code, err, werr, len(want))
 		}
 		f.mu.Lock()
 		sent := f.execs[len(f.execs)-1]
+		wrote := f.calls["WriteFile"] - writes
 		f.mu.Unlock()
-		if spilled := !slices.Equal(sent, c.argv); spilled != c.spilled {
-			t.Fatalf("the daemon got %d words, spilled %v, want spilled %v", len(sent), spilled,
-				c.spilled)
+		if spilled := !slices.Equal(sent, c.argv); spilled != c.spilled ||
+			(wrote != 0) != c.spilled {
+			t.Fatalf("the daemon got %d words and %d writes, spilled %v, want spilled %v",
+				len(sent), wrote, spilled, c.spilled)
 		}
 		if c.spilled && (len(sent) != 2 || sent[0] != "/bin/sh" ||
 			!strings.HasPrefix(sent[1], spillDir+"/")) {

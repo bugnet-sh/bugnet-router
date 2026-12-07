@@ -8,6 +8,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 
@@ -61,6 +62,10 @@ func (p *Provider) inlineArgv(
 	// An empty first word or one the shell reads as an option goes whole, for the daemon to answer
 	if err != nil || len(js) <= inlineExecJSON || strings.HasPrefix(spec.Argv[0], "-") ||
 		spec.Argv[0] == "" {
+		return spec.Argv, nil
+	}
+	// A word holding NUL goes whole for the agent to refuse, as a script's shell would drop the NUL
+	if slices.ContainsFunc(spec.Argv, func(w string) bool { return strings.IndexByte(w, 0) >= 0 }) {
 		return spec.Argv, nil
 	}
 	name := make([]byte, 16)
