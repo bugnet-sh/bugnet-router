@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/netip"
 	"os"
@@ -890,19 +891,33 @@ class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
 S(('0.0.0.0', int(sys.argv[1])), H).serve_forever()
 `
 
-// serve starts the app in the VM and opens its gate route, returning the ref with the route's meta
+// gateFiles writes the gate's key and config as the router's setup does, $1 the key, $2 the port
+const gateFiles = `umask 077 && mkdir -p /etc/bugnet && ` +
+	`printf '%s\n' "$1" > /etc/bugnet/gate.key && ` +
+	`printf '{"listen":":%s","key_file":"/etc/bugnet/gate.key","deny":[]}\n' "$2" ` +
+	`> /etc/bugnet/gate.json && chmod 644 /etc/bugnet/gate.json`
+
+// gateBinary is the runner the image bakes, whose gate subcommand serves previews in the guest
+const gateBinary = "/usr/local/lib/bugnet/bugnet-run"
+
+// serve starts the app and the gate in the VM and opens its route, with the edge's gate headers
 func (r *rig) serve(ctx context.Context, t *testing.T, ref provider.Ref) (provider.Ref,
 	provider.GateRoute,
 ) {
 	t.Helper()
+	key := base64.RawURLEncoding.EncodeToString(randomBytes(t, 32))
+	gatePort := strconv.Itoa(provider.DefaultGatePort)
+	r.sh(ctx, t, ref, gateFiles, key, gatePort)
+	r.bg(ctx, t, ref, gateBinary, "gate", "--config", "/etc/bugnet/gate.json")
 	r.bg(ctx, t, ref, "python3", "-c", app, strconv.Itoa(appPort))
-	local := fmt.Sprintf("127.0.0.1:%d", appPort)
 	deadline := time.Now().Add(30 * time.Second)
-	for !r.probeAll(ctx, t, ref, local)[local] {
-		if time.Now().After(deadline) {
-			t.Fatalf("the app in %s never listened on %d", ref.ID, appPort)
+	for _, local := range []string{fmt.Sprintf("127.0.0.1:%d", appPort), "127.0.0.1:" + gatePort} {
+		for !r.probeAll(ctx, t, ref, local)[local] {
+			if time.Now().After(deadline) {
+				t.Fatalf("nothing in %s listens on %s", ref.ID, local)
+			}
+			pause(ctx, t, time.Second)
 		}
-		pause(ctx, t, time.Second)
 	}
 	meta, err := r.p.PrepareGate(ctx, ref, appPort)
 	if err != nil {
@@ -913,6 +928,9 @@ func (r *rig) serve(ctx context.Context, t *testing.T, ref provider.Ref) (provid
 	if err != nil {
 		t.Fatal(err)
 	}
+	// the edge adds the gate's key and the app's port to every preview request
+	route.Header = maps.Clone(route.Header)
+	route.Header["Bugnet-Gate"], route.Header["Bugnet-Port"] = key, strconv.Itoa(appPort)
 	return ref, route
 }
 
