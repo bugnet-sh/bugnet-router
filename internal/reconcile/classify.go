@@ -37,6 +37,10 @@ type Verdict struct {
 	Alert string
 	// CheckAccount asks for the provider's account check at once, the reading being account-wide
 	CheckAccount bool
+	// Outage marks a provider_failed end as Bugnet's own server failing
+	Outage bool
+	// FullRefund asks for every order of the placement back in full, used or not
+	FullRefund bool
 }
 
 // Live is what Classify needs to know about the placement behind an observation
@@ -86,6 +90,8 @@ func Classify(prov string, st provider.Status, p Live, now time.Time, r Rules) V
 		return lium(st, p, now, r)
 	case "hf":
 		return hf(st, p, now, r)
+	case "self":
+		return self(st, p, now, r)
 	}
 	// local and any adapter without rows of its own
 	if st.State == provider.StateGone {
@@ -231,6 +237,61 @@ func hf(st provider.Status, p Live, now time.Time, r Rules) Verdict {
 	}
 	// PID 1 exiting, zero or not, is in root's hands
 	return Verdict{Class: ClassSandboxExited}
+}
+
+// selfOutageEnds are the daemon's end reasons that name Bugnet's own server, no reason among them
+var selfOutageEnds = []string{"host_reboot", "daemon_lost", "create_failed", "disk_failed", ""}
+
+// selfDetectorEnds are the ends of the daemon's detector, fed by counters guest root cannot touch
+var selfDetectorEnds = []string{"abuse_scan", "abuse_flood", "abuse_mining", "abuse_spoof"}
+
+// self classes the daemon's 15 end reasons, which TestSelfEndsAreTheDaemons ties to its records
+func self(st provider.Status, p Live, now time.Time, r Rules) Verdict {
+	switch st.State {
+	case provider.StateDegraded:
+		return degraded(p, now, r, Class(r.SelfDegraded))
+	case provider.StateGone:
+	default:
+		return Verdict{}
+	}
+	outage := Verdict{Class: ClassProviderFailed, Outage: true}
+	switch k := st.KillReason; {
+	case k == "guest_exit":
+		// A guest reboot, panic, power-off, halt or sysrq o exits the VMM with 0, in root's hands
+		return Verdict{Class: ClassSandboxExited}
+	case k == "lifetime" && beforeDeadline(p, endedAt(st, now)):
+		// The lifetime runs past the deadline, so the daemon's clock or record was wrong
+		return outage
+	case k == "lifetime":
+		return Verdict{Class: ClassSandboxExited}
+	case k == "destroyed" && p.State == store.PlacementReady:
+		// No router asked, so an operator destroyed it on the server
+		outage.Alert = store.AlertUnaskedKill
+		return outage
+	case k == "destroyed":
+		return Verdict{Class: ClassSandboxExited}
+	case slices.Contains(selfOutageEnds, k):
+		return outage
+	case k == "vmm_crash" || k == "oom":
+		// A guest can reach a VMM bug or grow memory inside its own limit (spec 3.9)
+		return Verdict{Class: ClassProviderFailed, Outage: r.SelfCrashOutage}
+	case k == "memory_reclaim" || k == "host_oom":
+		// The server ran short of memory it sold on real use, which no guest causes alone
+		outage.FullRefund = true
+		return outage
+	case slices.Contains(selfDetectorEnds, k):
+		return Verdict{Class: Class(r.SelfAbuse)}
+	}
+	// A reason this router does not know comes from a newer daemon, refunded under the cap
+	return Verdict{Class: ClassProviderFailed}
+}
+
+// endedAt is the earlier of now and the end time the reading carries
+func endedAt(st provider.Status, now time.Time) time.Time {
+	if !st.Since.IsZero() && st.Since.Before(now) {
+		return st.Since
+	}
+	return now
 }
 
 // beforeDeadline reports whether the paid time had not ended at now, false with no deadline

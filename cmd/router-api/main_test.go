@@ -22,6 +22,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/api"
 	"github.com/bugnet-sh/bugnet-router/internal/config"
 	"github.com/bugnet-sh/bugnet-router/internal/jobs"
+	"github.com/bugnet-sh/bugnet-router/internal/saga"
 	"github.com/bugnet-sh/bugnet-router/internal/testenv"
 	"github.com/bugnet-sh/bugnet-router/internal/vkinfo"
 )
@@ -272,5 +273,18 @@ func TestShutdownCutsTransferStreamsAtTheDrainsEnd(t *testing.T) {
 	case <-failed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("a transfer stream outlived the drain")
+	}
+}
+
+// TestMainsSetDeadlineCheck gives the API's saga the deadline check that self requires
+func TestMainsSetDeadlineCheck(t *testing.T) {
+	cfg := config.Config{Providers: []string{"boat", "self"}}
+	d, err := withDeadlineCheck(saga.Deps{}, cfg)
+	if err != nil || d.DeadlineCheck == nil {
+		t.Fatalf("deps with self in providers: check set %v, err %v", d.DeadlineCheck != nil, err)
+	}
+	if err := saga.RequireDeadlineCheck(saga.Deps{}, cfg.Providers); !errors.Is(err,
+		saga.ErrNoDeadlineCheck) {
+		t.Fatalf("deps without the check started: %v", err)
 	}
 }

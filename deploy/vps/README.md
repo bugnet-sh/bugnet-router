@@ -6,7 +6,7 @@ Secrets are made and kept on the VPS only; the Mac never makes, reads or prints 
 | File | What it is |
 | --- | --- |
 | `ship.sh` | Mac side: builds linux/amd64 binaries, renders the maps, copies the bundle, runs `deploy.sh` |
-| `deploy.sh` | VPS side, as root: `keys`, `mtls`, a deploy, `x402-index` |
+| `deploy.sh` | VPS side, as root: `keys`, `mtls`, `mtls-host`, a deploy, `x402-index` |
 | `check.sh` | The deploy check, installed as `/opt/bugnet/check.sh` |
 | `bugnet-ops` | `bugnet-dev` as `bugnet-router` with the router's env, `/usr/local/bin/bugnet-ops` |
 | `config/` | The production settings: router, edge, secrets route, sessions, SSH gateway, egress |
@@ -87,6 +87,13 @@ the edge starts, since the edge needs it. The edge, the secrets route, the sessi
 egress take theirs by TLS-ALPN-01 through the split; `deploy.sh` opens each name once after a
 deploy so they are issued before `bugnet-certs` checks them.
 
+`bugnet-certs` also keeps the pair of `h1.hosts.bugnet.sh`, a `remote` name in `names.toml` that
+the self daemon's relay answers on the server, never this VPS. DNS-01 needs no A record for it.
+`deploy.sh` makes its directory `/var/lib/bugnet-certs/self-h1` (`REMOTE_CERT_DIRS`), setgid
+`bugnet-certs`. The pair is for the server (spec 5.2), never served here: `router-worker`, whose
+unit alone adds the `bugnet-certs` group, reads it from `[self] cert_dir` and sends it to the
+daemon at start and daily.
+
 ## 5. Keys made once (DP 15.5)
 
 `ship.sh --keys` runs `deploy.sh keys` on the VPS. It makes, once each:
@@ -114,6 +121,7 @@ Back up `/etc/bugnet/keys/` off the VPS, encrypted. The SSH host key must never 
 | `ssh.env` | `BUGNET_SSH_TOKEN` | `deploy.sh keys` |
 | `egress.env` | `BUGNET_EGRESS_TOKEN`, `BUGNET_EGRESS_FETCH_TOKEN` | `deploy.sh keys` |
 | `certs.env` | `CF_DNS_API_TOKEN` | The founder (DP 15.8 step 3) |
+| `router.env` | `SELF_HEARTBEAT_URL`, while `self` is in `providers` | The founder's outside heartbeat check (decision 12.12 a), by hand |
 | `payments.env` | `BUGNET_X402_TLS_KEY` | `deploy.sh mtls`; the rest is Payments' own |
 | `payments.env` | `BUGNET_PAYMENTS_ROUTER_TOKEN` | The router's value, copied below |
 | `gateway.env` | `BUGNET_INTERNAL_TOKEN` | The router's value, copied below |
@@ -201,6 +209,63 @@ sessions 1 minute, egress 5 minutes, router-api up to 31 minutes, the SSH gatewa
 `router-worker` restarts, and River retries its jobs. A new instance that never gets ready stops
 every new instance, and the old ones keep serving. A failed `check.sh` fails the deploy. To go
 back: `cd ~/bugnet-deploy/<old version> && sudo ./deploy.sh <old version> ./bin`.
+
+Before any change, `deploy.sh` compares the bundle's `providers` with the installed
+`/etc/bugnet/router.toml`'s and the `providers=` line of `/etc/bugnet/deployed`, taken together.
+That line names every provider a router may still serve. A deploy adds its bundle's list to the
+line just before it installs its configs, the first step after which a router can read that list,
+and narrows the line to its bundle's list only once `check.sh` passes. A deploy that fails from
+there on, even after its new router-api served, leaves the line naming every list a router of it
+may have placed on, so the next deploy, a retry or a rollback, still counts each of those it drops.
+One that fails earlier, in Postgres say, leaves the line as it was. A missing file or line means
+the installed list alone. When the bundle drops one, it counts that provider's placements that are
+not `terminated` (those still placing on it included) with `psql` as `postgres` on the local
+socket, and stops naming the provider while any is live: without it in `providers` the router can
+neither reach nor end them (spec 8.2). Drain the provider first or fix forward. After `check.sh`
+passes it counts each dropped provider again, since the old router-api may still place there. On
+its stop signal the old router-api first shuts its stats feed, for up to 10 s
+(`statsWriteTimeout`), and only then closes its API listener, so it may still take a start in
+those seconds. A start it took tries candidates until the saga's 30 s placing budget runs out,
+unless the process exits first: after its HTTP drain it waits at most 20 s (`shutdownTimeout`)
+for its placings, then abandons them, and router-worker fails such a row once its heartbeat is
+60 s old. So the deploy says it is waiting and waits until 40 s have passed since the roll returned
+(read from `/proc/uptime`, which no clock step moves, and all 40 s when a reading fails), or says it
+counts at once when `check.sh` ran past that, then counts the placements still `placing`, then each
+dropped provider. It keeps on the line, with a warning naming the provider and why, one that has a
+live placement or whose own count fails, and every one while any placement is still `placing` or
+when that count fails. The `placing` rule, not the 40 s, covers both the late start and the
+abandoned one: each start the old router-api accepted has its row by the count, and that row is
+`placing` or names its provider. The `placing` count comes first, so a start that leaves `placing`
+between the two counts shows in its provider's count. The next deploy that drops a kept provider
+counts it again. When nothing is dropped it waits for nothing, runs no query and never calls
+router-api, so a rollback works during a router-api outage. When router-worker fails an abandoned
+row, its sweep also reaches the attempt's provider out of `providers` while the installed settings
+can still build its adapter (boat, boxd and e2b need only their key in `router.env`), and otherwise
+logs an error naming the placement, the provider and the sandbox to delete by hand, with the
+attempt's state and error code, for each attempt whose sandbox it has not destroyed, a refused
+create included (router README, "Providers").
+`deploy.sh x402-index --router` runs the same guard from `/` before it changes a file: it compares
+the `router.toml` it would install, the installed one with its new `allowed_shared_hosts`, against
+the installed list and the `providers=` line, refuses while a provider only the line names has live
+placements, and leaves the line as it was. A refusal or count line for a provider that only the
+`providers=` line names says so, and names `/etc/bugnet/router.toml`, the installed file that lacks
+it. A count that fails, a `router.toml` with no `providers` list on one line (the router then serves
+its default list), a bundle entry or a `providers=` entry no provider name could be, also stops the
+deploy before any change. Only bundles from this change on carry the guard, so a rollback to an
+older bundle runs without it and writes no `providers=` line.
+
+While `self` is in `providers`, the deploy also needs `SELF_HEARTBEAT_URL` in `router.env` and
+the router's pair for the self daemon, which `deploy.sh mtls-host` installs from the `vps`
+folder of `bugnet-dev mtls init --host` (router README, "mTLS for the self daemon"):
+
+```sh
+scp -P <port> -r ~/bugnet-host-mtls/vps <admin>@<IPv4>:self-mtls
+ssh -t -p <port> <admin>@<IPv4> sudo ~/bugnet-deploy/<version>/deploy.sh mtls-host self-mtls
+```
+
+It installs `/etc/bugnet/self-ca.pem` and `/etc/bugnet/self-client.pem` root 0644 and
+`/etc/bugnet/keys/self-client-key.pem` root 0600, then deletes that copy of the key. router-api
+and router-worker read them as they start, so a new pair takes a deploy of the current version.
 
 Settings live in `config/`, so a settings change is a commit and a ship, never an edit on the
 VPS. The previous copy of each changed file is kept in `/etc/bugnet/previous/`. Operator commands:

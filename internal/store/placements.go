@@ -98,6 +98,10 @@ type Placement struct {
 	// RentedHourlyMicros is what the node the sandbox runs on costs an hour as rented, 0 when
 	// unknown or the provider prices no node on its own
 	RentedHourlyMicros int64
+	// DiedAt is when an outage end's sandbox died by its provider's reading, nil for any other
+	DiedAt *time.Time
+	// FullRefund says an outage end refunds every order in full, used or not
+	FullRefund bool
 }
 
 // PlacementSource is the resolved source of an estimate, which a placement copies at create
@@ -209,7 +213,7 @@ const placementColumns = `id, handle_sha256, order_id, package_id, state, coales
 	end_evidence, coalesce(end_actor, ''), egress_source, egress_source_bind,
 	egress_source_read_at, degraded_since, cost_micros, edge_bytes, egress_bytes,
 	coalesce(start_path, ''), sandbox_created_at, paid_at, hedged, coalesce(image_version, ''),
-	image_manifest, rented_hourly_micros`
+	image_manifest, rented_hourly_micros, died_at, full_refund`
 
 func (s *Store) scanPlacement(row pgx.Row) (Placement, error) {
 	var p Placement
@@ -228,7 +232,7 @@ func (s *Store) scanPlacement(row pgx.Row) (Placement, error) {
 		&p.PaidMicros, &p.StartSeconds, &p.EndEvidence, &p.EndActor, &src, &bind, &readAt,
 		&p.DegradedSince, &p.CostMicros, &p.EdgeBytes, &p.EgressBytes, &p.StartPath,
 		&p.SandboxCreatedAt, &p.PaidAt, &p.Hedged, &p.ImageVersion, &p.ImageManifest,
-		&p.RentedHourlyMicros)
+		&p.RentedHourlyMicros, &p.DiedAt, &p.FullRefund)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Placement{}, ErrNotFound
 	}
@@ -258,6 +262,7 @@ func (s *Store) scanPlacement(row pgx.Row) (Placement, error) {
 	p.DegradedSince = utcPtr(p.DegradedSince)
 	p.SandboxCreatedAt = utcPtr(p.SandboxCreatedAt)
 	p.PaidAt = utcPtr(p.PaidAt)
+	p.DiedAt = utcPtr(p.DiedAt)
 	return p, nil
 }
 

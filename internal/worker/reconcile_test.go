@@ -675,3 +675,55 @@ func TestListedLifetimeDriftIsCorrectedBySweep(t *testing.T) {
 	eq(t, len(lifetimes), 1)
 	eq(t, e.reload(t, p.ID).State, store.PlacementReady)
 }
+
+// A self VM its host lost ends as an outage dated by the daemon, replacing a deadline end in flight
+func TestSelfOutageReadingEndsAsTheOutage(t *testing.T) {
+	self := newInspecting(t, "self")
+	e := newEnv(t, options{providers: []provider.Provider{self}})
+	ctx, now := t.Context(), time.Now().UTC()
+	rebooted := func(ref provider.Ref, at time.Time) {
+		self.set(ref.ID, provider.Status{
+			State: provider.StateGone, KillReason: "host_reboot", Since: at,
+		})
+	}
+	outage := func(id uuid.UUID, died time.Time) store.Placement {
+		t.Helper()
+		got := e.reload(t, id)
+		eq(t, []any{got.State, got.TerminationReason, got.Refundable},
+			[]any{store.PlacementTerminated, saga.ReasonProviderFailed, true})
+		eq(t, got.DiedAt != nil && got.DiedAt.Equal(died), true)
+		var ev map[string]any
+		if err := json.Unmarshal(got.EndEvidence, &ev); err != nil {
+			t.Fatal(err)
+		}
+		eq(t, []any{ev["kill_reason"], ev["correlated"]}, []any{"host_reboot", true})
+		return got
+	}
+
+	p, ref := e.readyPlacement(t, self, now.Add(-time.Minute), now.Add(time.Hour))
+	died := now.Add(-30 * time.Second).Truncate(time.Microsecond)
+	rebooted(ref, died)
+	if err := e.worker.Reconciler().Reconcile(ctx, p, nil); err != nil {
+		t.Fatal(err)
+	}
+	outage(p.ID, died)
+
+	q, qref := e.readyPlacement(t, self, now.Add(-time.Hour), now.Add(-time.Minute))
+	moved, err := e.store.MarkPlacementDue(ctx, q.ID, saga.ReasonDeadline, now, now)
+	if err != nil || !moved {
+		t.Fatalf("mark due: %v %v", moved, err)
+	}
+	died = q.Deadline.Add(-8 * time.Minute)
+	rebooted(qref, died)
+	if err := e.worker.Reconciler().Reconcile(ctx, e.reload(t, q.ID), nil); err != nil {
+		t.Fatal(err)
+	}
+	outage(q.ID, died)
+	var unused []int64
+	for _, ev := range e.pendingEvents(t, saga.EventTerminated) {
+		if ev.PlacementID == q.ID {
+			unused = append(unused, *ev.UnusedSeconds)
+		}
+	}
+	eq(t, unused, []int64{480})
+}

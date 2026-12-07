@@ -115,6 +115,38 @@ func TestCanaryTickNeverPaysForAStart(t *testing.T) {
 	eq(t, probeJobs(t, e, "boat"), 1)
 }
 
+// gauged is a local provider that admits a start while admits holds, as the self provider does
+type gauged struct {
+	*metered
+	admits bool
+}
+
+func (g gauged) Admits(provider.Size, time.Duration) bool { return g.admits }
+
+func (gauged) DrainIn() (time.Duration, bool) { return 0, false }
+
+func TestAdmitterKeepsCanaryCadence(t *testing.T) {
+	// An Admitter is not costly, so a canary 7 minutes ago is past its 5-minute interval
+	self := gauged{metered: newMetered(t, "self"), admits: true}
+	e := newEnv(t, options{canaries: true, providers: []provider.Provider{self}})
+	addSample(t, e, "self", store.SampleCanary, "ok", 7*time.Minute)
+	e.worker.CanaryTick(t.Context())
+	eq(t, probeJobs(t, e, "self"), 1)
+	eq(t, e.worker.CanaryStartFree("self"), true)
+	// A provider that charges per start waits 30 minutes, whatever its next fee
+	free := priced{metered: newMetered(t, "boat"), fee: 0}
+	e = newEnv(t, options{canaries: true, providers: []provider.Provider{free}})
+	addSample(t, e, "boat", store.SampleCanary, "ok", 7*time.Minute)
+	e.worker.CanaryTick(t.Context())
+	eq(t, probeJobs(t, e, "boat"), 0)
+	// A full server gets no canary until it has room
+	full := gauged{metered: newMetered(t, "self")}
+	e = newEnv(t, options{canaries: true, providers: []provider.Provider{full}})
+	e.worker.CanaryTick(t.Context())
+	eq(t, probeJobs(t, e, "self"), 0)
+	eq(t, e.worker.CanaryStartFree("self"), false)
+}
+
 // gpuFloorsOnly is a local provider that offers no size for a floor without a GPU, as Lium and HF
 type gpuFloorsOnly struct{ *local.Provider }
 

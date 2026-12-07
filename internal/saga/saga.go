@@ -251,6 +251,22 @@ type Deps struct {
 	GPUPlacingBudget time.Duration
 	// Telemetry makes the saga's spans, telemetry.Off when nil
 	Telemetry *telemetry.Telemetry
+	// DeadlineCheck reads a placement its deadline ends once, answering the outage it calls for
+	DeadlineCheck func(ctx context.Context, p store.Placement) (End, bool, error)
+	// Unlisted builds a provider out of the registry from the installed settings, none when nil
+	Unlisted func(name string) (provider.Provider, error)
+}
+
+// ErrNoDeadlineCheck is RequireDeadlineCheck's refusal
+var ErrNoDeadlineCheck = errors.New("saga: self is in providers without a deadline check")
+
+// RequireDeadlineCheck refuses deps without a deadline check while self is in providers
+func RequireDeadlineCheck(d Deps, providers []string) error {
+	// Without it a self VM lost before its deadline ends as the deadline and refunds nothing
+	if d.DeadlineCheck == nil && slices.Contains(providers, "self") {
+		return ErrNoDeadlineCheck
+	}
+	return nil
 }
 
 // Saga runs placements from order to teardown
@@ -1406,6 +1422,7 @@ func (s *Saga) FailStuck(ctx context.Context, id uuid.UUID, reason string) error
 	ctx, span := s.orderSpanByID(ctx, id, "saga.fail_stuck", attr.Reason(reason))
 	defer span.End()
 	var ev Event
+	var attempts []store.Attempt
 	failed := false
 	err := s.d.Store.WithTx(ctx, func(tx pgx.Tx) error {
 		ts := s.d.Store.Tx(tx)
@@ -1416,8 +1433,7 @@ func (s *Saga) FailStuck(ctx context.Context, id uuid.UUID, reason string) error
 		if ev, err = s.recordFailed(ctx, tx, id, reason); err != nil {
 			return err
 		}
-		attempts, err := ts.Attempts(ctx, id)
-		if err != nil {
+		if attempts, err = ts.Attempts(ctx, id); err != nil {
 			return err
 		}
 		for _, a := range attempts {
@@ -1459,8 +1475,54 @@ func (s *Saga) FailStuck(ctx context.Context, id uuid.UUID, reason string) error
 	ctx = context.WithoutCancel(ctx)
 	s.publish(ctx, ev)
 	s.sessionEnded(ctx, id)
-	s.wg.Go(func() { s.sweep(ctx, id, s.d.Registry.Ordered(), nil) })
+	s.wg.Go(func() { s.sweep(ctx, id, s.sweepable(id, attempts), nil) })
 	return nil
+}
+
+// errNoUnlisted is why an attempt's provider out of the registry cannot be built
+var errNoUnlisted = errors.New("the router builds no provider outside its registry")
+
+// sweepable returns the registry's providers and those Unlisted builds for undestroyed attempts
+func (s *Saga) sweepable(id uuid.UUID, attempts []store.Attempt) []provider.Provider {
+	provs := s.d.Registry.Ordered()
+	added := map[string]bool{}
+	for _, a := range attempts {
+		_, listed := s.d.Registry.Get(a.Provider)
+		if listed || a.Provider == "" || a.DestroyedAt != nil {
+			continue
+		}
+		p, err := s.unlisted(a.Provider)
+		if err != nil {
+			// A refused create asks too, since an earlier try of it may have made a sandbox
+			s.askHandDelete(id, a, err)
+			continue
+		}
+		if !added[a.Provider] {
+			added[a.Provider] = true
+			provs = append(provs, p)
+		}
+	}
+	return provs
+}
+
+// askHandDelete logs the sandbox a person deletes by hand, with its state and error code
+func (s *Saga) askHandDelete(id uuid.UUID, a store.Attempt, err error) {
+	// A create that never answered left no id, and the placement label still finds it
+	s.d.Log.Error("cannot sweep a provider out of providers, delete its sandbox by hand",
+		"placement", id, "provider", a.Provider, "sandbox", a.SandboxID, "state", a.State,
+		"error_code", a.ErrorCode, "err", err)
+}
+
+// unlisted builds the provider name through Unlisted, refused when there is none
+func (s *Saga) unlisted(name string) (provider.Provider, error) {
+	if s.d.Unlisted == nil {
+		return nil, errNoUnlisted
+	}
+	p, err := s.d.Unlisted(name)
+	if err == nil && p == nil {
+		err = errNoUnlisted
+	}
+	return p, err
 }
 
 // recordFailed marks a placing placement failed and refundable with its placement.failed event
@@ -1903,11 +1965,42 @@ func (s *Saga) Terminate(ctx context.Context, placementID uuid.UUID, due time.Ti
 	}
 	ctx, span := s.orderSpan(ctx, p, "saga.terminate", attr.Reason(ReasonDeadline))
 	defer span.End()
+	if done, err := s.endAsOutage(ctx, p, due); done || err != nil {
+		return err
+	}
 	reason := func() string { return ReasonDeadline }
 	_, err = s.terminate(ctx, p, reason, func(ctx context.Context) (bool, error) {
 		return s.d.Store.MarkPlacementDue(ctx, p.ID, ReasonDeadline, due, s.now())
 	})
 	return err
+}
+
+// endAsOutage asks the deadline check once and reports whether it ended p as the outage read
+func (s *Saga) endAsOutage(ctx context.Context, p store.Placement, due time.Time) (bool, error) {
+	if s.d.DeadlineCheck == nil || p.Deadline == nil {
+		return false, nil
+	}
+	ready := p.State == store.PlacementReady && !p.Deadline.After(due)
+	ending := p.State == store.PlacementTerminating && p.TerminationReason == ReasonDeadline
+	if !ready && !ending {
+		return false, nil
+	}
+	e, ok, err := s.d.DeadlineCheck(ctx, p)
+	if err != nil {
+		// An unclear reading pays nothing, so the deadline ends the placement
+		s.d.Log.Warn("deadline check failed", "placement", p.ID, "provider", p.Provider,
+			"err", err)
+		return false, nil
+	}
+	if !ok {
+		return false, nil
+	}
+	_, err = s.End(ctx, p.ID, e)
+	if errors.Is(err, ErrAlreadyEnded) {
+		// Another end holds the placement, which the deadline's own path finishes
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // endReasons maps a termination reason to the EndReason the edges get (CP 3.3)

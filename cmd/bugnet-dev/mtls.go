@@ -4,9 +4,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -55,6 +57,40 @@ const (
 	devServerCert = "x402-server.pem"
 )
 
+// The self daemon's channel (spec 7.4), a CA of its own with one folder of files per machine
+const (
+	hostCAName     = "Bugnet host CA"
+	hostCAKeyFile  = "host-ca.key"
+	hostCACertFile = "host-ca.pem"
+	// hostServerSAN is the name the router dials the daemon by
+	hostServerSAN = "h1.hosts.bugnet.sh"
+)
+
+// hostLeaf is one pair mtls init --host issues, the folder it goes into and its name there
+type hostLeaf struct {
+	name, dir, san string
+	use            x509.ExtKeyUsage
+	// leaves is true for a key copied off the Mac, so init asks to delete that copy
+	leaves bool
+}
+
+// hostLeaves are the router's pair for the VPS, the daemon's for the server and the live tests'
+var hostLeaves = []hostLeaf{
+	{"self-client", "vps", "self-client", x509.ExtKeyUsageClientAuth, true},
+	{"host-server", "server", hostServerSAN, x509.ExtKeyUsageServerAuth, true},
+	{"dev-client", "dev", "dev-client", x509.ExtKeyUsageClientAuth, false},
+}
+
+// keptCA names a CA's two files in the state directory and the command that makes it
+type keptCA struct {
+	cert, key, init string
+}
+
+var (
+	internalCA = keptCA{caCertFile, caKeyFile, "mtls init"}
+	hostCA     = keptCA{hostCACertFile, hostCAKeyFile, "mtls init --host"}
+)
+
 // signer is a certificate and its private key
 type signer struct {
 	cert *x509.Certificate
@@ -84,6 +120,7 @@ func (c *cli) mtls(args []string) error {
 	renew := fs.Bool("renew", false, "renew the two certificates for their existing keys")
 	from := fs.String("from", "", "the client and server certificates to renew, comma separated")
 	dev := fs.Bool("dev", false, "a development CA and both pairs, flat in --out, no CA kept")
+	host := fs.Bool("host", false, "the self daemon's CA and pairs, one folder per machine")
 	if err := parse(fs, args[1:], false); err != nil {
 		return err
 	}
@@ -91,6 +128,8 @@ func (c *cli) mtls(args []string) error {
 		return err
 	}
 	switch {
+	case *host && (*dev || isSet(fs, "from")):
+		return fmt.Errorf("%w: --host takes --out, --state and --renew", errUsage)
 	case *dev && (*renew || isSet(fs, "state") || isSet(fs, "from")):
 		return fmt.Errorf("%w: --dev takes only --out", errUsage)
 	case *dev:
@@ -101,6 +140,9 @@ func (c *cli) mtls(args []string) error {
 	stateDir, err := c.mtlsState(*state)
 	if err != nil {
 		return err
+	}
+	if *host {
+		return c.mtlsHost(stateDir, *out, *renew)
 	}
 	if !*renew {
 		return c.mtlsNew(stateDir, *out)
@@ -127,16 +169,25 @@ func (c *cli) mtlsState(flagValue string) (string, error) {
 	return filepath.Join(home, ".local", "state", "bugnet-dev", "mtls"), nil
 }
 
-// mtlsNew makes the internal CA once, keeps its key in state and writes the VPS's files
-func (c *cli) mtlsNew(state, out string) error {
-	for _, name := range []string{caKeyFile, caCertFile} {
+// refuseKept fails while state holds either file of the CA k
+func refuseKept(state string, k keptCA) error {
+	for _, name := range []string{k.key, k.cert} {
 		_, err := os.Lstat(filepath.Join(state, name))
 		if err == nil {
-			return fmt.Errorf("%s already holds a CA, renew its certificates with --renew", state)
+			return fmt.Errorf("%s already holds a CA for %s, renew its certificates with %s "+
+				"--renew", state, k.init, k.init)
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
+	}
+	return nil
+}
+
+// mtlsNew makes the internal CA once, keeps its key in state and writes the VPS's files
+func (c *cli) mtlsNew(state, out string) error {
+	if err := refuseKept(state, internalCA); err != nil {
+		return err
 	}
 	p, err := newPairs(caName, time.Now())
 	if err != nil {
@@ -194,16 +245,104 @@ func (c *cli) mtlsDev(out string) error {
 	return c.print(wrote)
 }
 
-// mtlsRenew issues new certificates for the public keys of the two current ones
-func (c *cli) mtlsRenew(state, clientPath, serverPath, out string) error {
-	ca, err := readCA(state)
+// mtlsHost writes the self daemon's CA and three new pairs, a folder per machine, and prints
+// each certificate's SHA-256 pin. A renewal signs new keys with the kept CA, never old ones
+func (c *cli) mtlsHost(state, out string, renew bool) error {
+	now := time.Now()
+	var ca signer
+	var err error
+	if renew {
+		ca, err = liveCA(state, hostCA, now)
+	} else if err = refuseKept(state, hostCA); err == nil {
+		ca, err = newCA(hostCAName, now)
+	}
 	if err != nil {
 		return err
 	}
-	now := time.Now()
+	pins := [][2]string{{"cert_sha256.host-ca", pin(ca.cert)}}
+	var files []outFile
+	var notAfter time.Time
+	for _, l := range hostLeaves {
+		leaf, err := newLeaf(ca, l.san, l.use, now)
+		if err != nil {
+			return err
+		}
+		key, err := keyPEM(leaf.key)
+		if err != nil {
+			return err
+		}
+		files = append(files, outFile{l.dir + "/" + hostCACertFile, certPEM(ca.cert), 0o644},
+			outFile{l.dir + "/" + l.name + ".pem", certPEM(leaf.cert), 0o644},
+			outFile{l.dir + "/" + l.name + "-key.pem", key, 0o600})
+		pins = append(pins, [2]string{"cert_sha256." + l.name, pin(leaf.cert)})
+		notAfter = leaf.cert.NotAfter
+	}
+	for _, l := range hostLeaves {
+		// Each folder holds a private key, so only its owner may list or enter it
+		dir := filepath.Join(out, l.dir)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	lines, err := writeFiles(out, files)
+	if err != nil {
+		return err
+	}
+	if !renew {
+		if err := os.MkdirAll(state, 0o700); err != nil {
+			return err
+		}
+		caKey, err := keyPEM(ca.key)
+		if err != nil {
+			return err
+		}
+		kept, err := writeFiles(state, []outFile{
+			{hostCACertFile, certPEM(ca.cert), 0o644}, {hostCAKeyFile, caKey, 0o600},
+		})
+		if err != nil {
+			return err
+		}
+		lines = append(lines, kept...)
+	}
+	lines = append(lines, pins...)
+	lines = append(lines, [2]string{"not_after", notAfter.Format(time.RFC3339)})
+	for _, l := range hostLeaves {
+		if l.leaves {
+			lines = append(lines, [2]string{"delete_once_copied",
+				outPath(out, l.dir+"/"+l.name+"-key.pem")})
+		}
+	}
+	return c.print(lines)
+}
+
+// pin is a certificate's SHA-256 over its DER in lowercase hex, as host.toml's cert_sha256
+func pin(cert *x509.Certificate) string {
+	sum := sha256.Sum256(cert.Raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// liveCA reads the CA k kept in state and refuses one that has expired
+func liveCA(state string, k keptCA, now time.Time) (signer, error) {
+	ca, err := readCA(state, k)
+	if err != nil {
+		return signer{}, err
+	}
 	if !now.Before(ca.cert.NotAfter) {
-		return fmt.Errorf("the CA in %s expired at %s", state,
+		return signer{}, fmt.Errorf("the CA in %s expired at %s", state,
 			ca.cert.NotAfter.Format(time.RFC3339))
+	}
+	return ca, nil
+}
+
+// mtlsRenew issues new certificates for the public keys of the two current ones
+func (c *cli) mtlsRenew(state, clientPath, serverPath, out string) error {
+	now := time.Now()
+	ca, err := liveCA(state, internalCA, now)
+	if err != nil {
+		return err
 	}
 	var files []outFile
 	var notAfter time.Time
@@ -372,16 +511,17 @@ func readCertFile(path string) (*x509.Certificate, error) {
 	return x509.ParseCertificate(block.Bytes)
 }
 
-// readCA reads the CA certificate and key kept in state and checks they match
-func readCA(state string) (signer, error) {
-	cert, err := readCertFile(filepath.Join(state, caCertFile))
+// readCA reads the certificate and key of the CA k kept in state and checks they match
+func readCA(state string, k keptCA) (signer, error) {
+	cert, err := readCertFile(filepath.Join(state, k.cert))
 	if errors.Is(err, fs.ErrNotExist) {
-		return signer{}, fmt.Errorf("%s holds no CA, make one with mtls init", state)
+		return signer{}, fmt.Errorf("%s holds no CA for %s, make one with %s", state, k.init,
+			k.init)
 	}
 	if err != nil {
 		return signer{}, err
 	}
-	keyPath := filepath.Join(state, caKeyFile)
+	keyPath := filepath.Join(state, k.key)
 	b, err := os.ReadFile(keyPath)
 	if err != nil {
 		return signer{}, err

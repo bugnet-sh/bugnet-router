@@ -4,9 +4,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"io/fs"
@@ -727,4 +729,291 @@ func TestMTLSFilesReadByOpenssl(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openssl pkey: %v %s", err, got)
 	}
+}
+
+// hostFiles are the files mtls init --host writes under --out, one folder per machine
+var hostFiles = map[string]fs.FileMode{
+	"vps/host-ca.pem":            0o644,
+	"vps/self-client.pem":        0o644,
+	"vps/self-client-key.pem":    0o600,
+	"server/host-ca.pem":         0o644,
+	"server/host-server.pem":     0o644,
+	"server/host-server-key.pem": 0o600,
+	"dev/host-ca.pem":            0o644,
+	"dev/dev-client.pem":         0o644,
+	"dev/dev-client-key.pem":     0o600,
+}
+
+// hostInit runs mtls init --host into out with state and returns stdout
+func hostInit(t *testing.T, out, state string, extra ...string) string {
+	t.Helper()
+	args := append([]string{"mtls", "init", "--host", "--out", out, "--state", state}, extra...)
+	stdout, stderr, code := runCLI(t, env(nil), args...)
+	if code != 0 {
+		t.Fatalf("%v exited %d with %q", args, code, stderr)
+	}
+	return stdout
+}
+
+// printed reads the value of one key=value line of stdout
+func printed(t *testing.T, stdout, key string) string {
+	t.Helper()
+	var got []string
+	for _, line := range strings.Split(stdout, "\n") {
+		if v, ok := strings.CutPrefix(line, key+"="); ok {
+			got = append(got, v)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("stdout has %d %s lines:\n%s", len(got), key, stdout)
+	}
+	return got[0]
+}
+
+// fileText reads a file whole
+func fileText(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// sha256Hex is the pin host.toml holds for a certificate, SHA-256 over its DER
+func sha256Hex(cert *x509.Certificate) string {
+	sum := sha256.Sum256(cert.Raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestMtlsHostPairs(t *testing.T) {
+	out, state := t.TempDir(), filepath.Join(t.TempDir(), "mtls")
+	// the x402 CA and the host CA share the state directory under their own names
+	if _, stderr, code := runCLI(t, env(nil), "mtls", "init", "--out", t.TempDir(), "--state",
+		state); code != 0 {
+		t.Fatalf("mtls init exited %d with %q", code, stderr)
+	}
+	stdout := hostInit(t, out, state)
+	now := time.Now()
+
+	if got := modes(t, out); !sameMap(got, hostFiles) {
+		t.Fatalf("--out holds %v, want %v", got, hostFiles)
+	}
+	for _, dir := range []string{"vps", "server", "dev"} {
+		info, err := os.Stat(filepath.Join(out, dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		eq(t, info.Mode().Perm(), fs.FileMode(0o700))
+	}
+	wantState := map[string]fs.FileMode{"internal-ca.key": 0o600, "internal-ca.pem": 0o644,
+		"host-ca.key": 0o600, "host-ca.pem": 0o644}
+	if got := modes(t, state); !sameMap(got, wantState) {
+		t.Fatalf("--state holds %v, want %v", got, wantState)
+	}
+
+	ca := readCert(t, filepath.Join(state, "host-ca.pem"))
+	checkP256(t, "host CA", ca)
+	if !ca.IsCA || ca.KeyUsage&x509.KeyUsageCertSign == 0 || ca.CheckSignatureFrom(ca) != nil {
+		t.Fatalf("host CA is CA %v with key usage %v", ca.IsCA, ca.KeyUsage)
+	}
+	near(t, "host CA NotAfter", ca.NotAfter, now.AddDate(10, 0, 0))
+	if !readKey(t, filepath.Join(state, "host-ca.key")).PublicKey.Equal(ca.PublicKey) {
+		t.Fatal("the kept host CA key does not match the host CA")
+	}
+	x402CA := readCert(t, filepath.Join(state, "internal-ca.pem"))
+	if ca.PublicKey.(*ecdsa.PublicKey).Equal(x402CA.PublicKey) ||
+		ca.Subject.String() == x402CA.Subject.String() {
+		t.Fatalf("the host CA %s shares the x402 CA's key or name", ca.Subject)
+	}
+	for _, dir := range []string{"vps", "server", "dev"} {
+		eq(t, readCert(t, filepath.Join(out, dir, "host-ca.pem")).Equal(ca), true)
+	}
+
+	x402Roots := x509.NewCertPool()
+	x402Roots.AddCert(x402CA)
+	for _, l := range []struct {
+		path, san string
+		use       x509.ExtKeyUsage
+	}{
+		{"vps/self-client", "self-client", x509.ExtKeyUsageClientAuth},
+		{"server/host-server", "h1.hosts.bugnet.sh", x509.ExtKeyUsageServerAuth},
+		{"dev/dev-client", "dev-client", x509.ExtKeyUsageClientAuth},
+	} {
+		leaf := readCert(t, filepath.Join(out, l.path+".pem"))
+		checkLeaf(t, leaf, ca, l.san, l.use)
+		near(t, l.san+" NotBefore", leaf.NotBefore, now)
+		key := readKey(t, filepath.Join(out, l.path+"-key.pem"))
+		eq(t, key.PublicKey.Equal(leaf.PublicKey), true)
+		_, err := leaf.Verify(x509.VerifyOptions{Roots: x402Roots,
+			KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
+		if err == nil {
+			t.Fatalf("%s chains to the x402 CA", l.san)
+		}
+		name := filepath.Base(l.path)
+		eq(t, printed(t, stdout, "cert_sha256."+name), sha256Hex(leaf))
+		if !strings.Contains(stdout, "wrote="+filepath.Join(out, l.path+".pem")+"\n") {
+			t.Fatalf("stdout does not name %s:\n%s", l.path, stdout)
+		}
+	}
+	eq(t, printed(t, stdout, "cert_sha256.host-ca"), sha256Hex(ca))
+	near(t, "not_after", func() time.Time {
+		at, err := time.Parse(time.RFC3339, printed(t, stdout, "not_after"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}(), now.AddDate(1, 0, 0))
+
+	// keys that leave the Mac get a reminder, the dev key stays for the live tests
+	for _, name := range []string{"vps/self-client-key.pem", "server/host-server-key.pem"} {
+		if !strings.Contains(stdout, "delete_once_copied="+filepath.Join(out, name)+"\n") {
+			t.Fatalf("stdout has no reminder for %s:\n%s", name, stdout)
+		}
+	}
+	eq(t, strings.Count(stdout, "delete_once_copied="), 2)
+	if strings.Contains(stdout, "PRIVATE KEY") {
+		t.Fatalf("stdout holds a key:\n%s", stdout)
+	}
+	for _, f := range []string{"vps/self-client-key.pem", "server/host-server-key.pem",
+		"dev/dev-client-key.pem", filepath.Join(state, "host-ca.key")} {
+		path := f
+		if !filepath.IsAbs(f) {
+			path = filepath.Join(out, f)
+		}
+		block, _ := pem.Decode([]byte(fileText(t, path)))
+		body := base64.StdEncoding.EncodeToString(block.Bytes)
+		if strings.Contains(stdout, body[:24]) || strings.Contains(stdout, body[len(body)-24:]) {
+			t.Fatalf("stdout holds part of %s", f)
+		}
+	}
+
+	// the daemon's pair accepts both client pairs and refuses an x402 client
+	pool := x509.NewCertPool()
+	pool.AddCert(ca)
+	serverCfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		Certificates: []tls.Certificate{loadPair(t, filepath.Join(out, "server/host-server.pem"),
+			[]byte(fileText(t, filepath.Join(out, "server/host-server-key.pem"))))},
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs:  pool,
+	}
+	client := func(certPath, keyPath string) *tls.Config {
+		return &tls.Config{
+			MinVersion: tls.VersionTLS13, ServerName: "h1.hosts.bugnet.sh", RootCAs: pool,
+			Certificates: []tls.Certificate{loadPair(t, certPath, []byte(fileText(t, keyPath)))},
+		}
+	}
+	for _, name := range []string{"vps/self-client", "dev/dev-client"} {
+		err := handshake(t, serverCfg, client(filepath.Join(out, name+".pem"),
+			filepath.Join(out, name+"-key.pem")))
+		if err != nil {
+			t.Fatalf("%s was refused: %v", name, err)
+		}
+	}
+	dev := t.TempDir()
+	if _, stderr, code := runCLI(t, env(nil), "mtls", "init", "--dev", "--out", dev); code != 0 {
+		t.Fatalf("mtls init --dev exited %d with %q", code, stderr)
+	}
+	if err := handshake(t, serverCfg, client(filepath.Join(dev, "egress-x402-client.pem"),
+		filepath.Join(dev, "egress_x402_client_key"))); err == nil {
+		t.Fatal("an x402 client pair was accepted by the daemon's pair")
+	}
+}
+
+func TestMtlsHostRenewNewKey(t *testing.T) {
+	out, state := t.TempDir(), filepath.Join(t.TempDir(), "mtls")
+	first := hostInit(t, out, state)
+	stateBefore := snapshot(t, state)
+
+	// a second init refuses and changes nothing
+	again := t.TempDir()
+	_, stderr, code := runCLI(t, env(nil), "mtls", "init", "--host", "--out", again, "--state",
+		state)
+	if code != 1 || !strings.Contains(stderr, state) || !strings.Contains(stderr, "--renew") {
+		t.Fatalf("a second --host init exited %d with %q, want 1 naming %s", code, stderr, state)
+	}
+	eq(t, len(snapshot(t, again)), 0)
+
+	renewed := t.TempDir()
+	second := hostInit(t, renewed, state, "--renew")
+	eq(t, sameMap(snapshot(t, state), stateBefore), true)
+	if got := modes(t, renewed); !sameMap(got, hostFiles) {
+		t.Fatalf("--renew wrote %v, want %v", got, hostFiles)
+	}
+	ca := readCert(t, filepath.Join(state, "host-ca.pem"))
+	eq(t, printed(t, second, "cert_sha256.host-ca"), printed(t, first, "cert_sha256.host-ca"))
+	for _, l := range []struct {
+		path, san string
+		use       x509.ExtKeyUsage
+	}{
+		{"vps/self-client", "self-client", x509.ExtKeyUsageClientAuth},
+		{"server/host-server", "h1.hosts.bugnet.sh", x509.ExtKeyUsageServerAuth},
+		{"dev/dev-client", "dev-client", x509.ExtKeyUsageClientAuth},
+	} {
+		old := readCert(t, filepath.Join(out, l.path+".pem"))
+		got := readCert(t, filepath.Join(renewed, l.path+".pem"))
+		checkLeaf(t, got, ca, l.san, l.use)
+		if got.PublicKey.(*ecdsa.PublicKey).Equal(old.PublicKey) {
+			t.Fatalf("the renewed %s kept its public key", l.san)
+		}
+		key := readKey(t, filepath.Join(renewed, l.path+"-key.pem"))
+		eq(t, key.PublicKey.Equal(got.PublicKey), true)
+		name := filepath.Base(l.path)
+		if printed(t, second, "cert_sha256."+name) == printed(t, first, "cert_sha256."+name) {
+			t.Fatalf("the renewed %s kept its pin", name)
+		}
+		eq(t, printed(t, second, "cert_sha256."+name), sha256Hex(got))
+	}
+	eq(t, strings.Count(second, "delete_once_copied="), 2)
+
+	// renewing with no host CA kept refuses and writes nothing
+	empty, target := t.TempDir(), t.TempDir()
+	_, stderr, code = runCLI(t, env(nil), "mtls", "init", "--host", "--renew", "--out", target,
+		"--state", empty)
+	if code != 1 || !strings.Contains(stderr, "--host") {
+		t.Fatalf("--renew without a host CA exited %d with %q", code, stderr)
+	}
+	eq(t, len(snapshot(t, target)), 0)
+
+	// an expired host CA refuses
+	expireHostCA(t, state)
+	target = t.TempDir()
+	_, _, code = runCLI(t, env(nil), "mtls", "init", "--host", "--renew", "--out", target,
+		"--state", state)
+	eq(t, code, 1)
+	eq(t, len(snapshot(t, target)), 0)
+}
+
+// expireHostCA re-issues the kept host CA certificate with the same key, ended an hour ago
+func expireHostCA(t *testing.T, state string) {
+	t.Helper()
+	path := filepath.Join(state, "host-ca.pem")
+	old := readCert(t, path)
+	key := readKey(t, filepath.Join(state, "host-ca.key"))
+	tmpl := *old
+	tmpl.NotAfter = time.Now().Add(-time.Hour)
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMtlsHostUsage(t *testing.T) {
+	out := t.TempDir()
+	for name, args := range map[string][]string{
+		"host with dev":  {"mtls", "init", "--host", "--dev", "--out", out},
+		"host with from": {"mtls", "init", "--host", "--renew", "--from", "a,b", "--out", out},
+		"host no out":    {"mtls", "init", "--host", "--state", t.TempDir()},
+	} {
+		_, stderr, code := runCLI(t, env(nil), args...)
+		if code != 2 {
+			t.Fatalf("%s: exited %d with %q, want 2", name, code, stderr)
+		}
+	}
+	eq(t, len(snapshot(t, out)), 0)
 }

@@ -34,7 +34,11 @@
 // their grace, fails the stale ones and the awaited ones whose placement left placing, retires the
 // members they leave held and sets or clears the reservation brake. cost_daily_tick queues the
 // check of the day before, and cost_daily reads one page of a provider's usage into its
-// provider_cost_daily row and queues the next until the last.
+// provider_cost_daily row and queues the next until the last. For a provider named self,
+// self_cert_push sends its daemon's gate relay the pair in Deps.SelfCertDir at start and daily,
+// and self_window reads the daemon's newest report every minute, sends a GET to
+// Deps.SelfHeartbeatURL after a good reading, and while the daemon is cordoned for its patch
+// window ends each ready self placement as an operator end that refunds the unused time.
 package worker
 
 import (
@@ -135,6 +139,10 @@ type Deps struct {
 	Pools config.Pools
 	// Telemetry makes the worker's spans, taken from the saga's deps when nil
 	Telemetry *telemetry.Telemetry
+	// SelfCertDir holds the self relay's pair that self_cert_push sends, fullchain.pem and key.pem
+	SelfCertDir string
+	// SelfHeartbeatURL gets a GET after a good reading of the self daemon, none when empty
+	SelfHeartbeatURL string
 }
 
 // Worker works the deadline, sweep and outbox jobs
@@ -182,6 +190,9 @@ type Worker struct {
 	// engine and placing are the saga's, so the stats feed places starts as the saga does
 	engine  *placement.Engine
 	placing placement.Inputs
+	// beatMu guards lastBeat, when self_window last sent the self heartbeat
+	beatMu   sync.Mutex
+	lastBeat time.Time
 }
 
 // New builds the River client that works the router's jobs and the saga inserting through it
@@ -274,6 +285,8 @@ func New(pool *pgxpool.Pool, sd saga.Deps, d Deps) (*Worker, error) {
 	river.AddWorker(workers, &poolRetireWorker{w: w})
 	river.AddWorker(workers, &poolEnsureWorker{w: w})
 	river.AddWorker(workers, &reserveWatchWorker{w: w})
+	river.AddWorker(workers, &selfCertPushWorker{w: w})
+	river.AddWorker(workers, &selfWindowWorker{w: w})
 	rc, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
 		Queues:               queues(d),
 		Workers:              workers,
@@ -371,8 +384,7 @@ func periodicJobs(d Deps, reg *provider.Registry) []*river.PeriodicJob {
 	return out
 }
 
-// polls lists the foreign count of each provider and the limits poll and account check of each
-// that reads limits or accounts
+// polls lists the foreign count, limits poll, account check, pool ensure and self jobs per provider
 func polls(d Deps, reg *provider.Registry) []periodicJob {
 	var out []periodicJob
 	if reg == nil {
@@ -396,6 +408,7 @@ func polls(d Deps, reg *provider.Registry) []periodicJob {
 		if d.Pools.Enabled && keepsPools(d, p) {
 			out = append(out, periodicJob{poolEnsureEvery, jobargs.PoolEnsure{Provider: name}})
 		}
+		out = append(out, selfJobs(p)...)
 	}
 	return out
 }

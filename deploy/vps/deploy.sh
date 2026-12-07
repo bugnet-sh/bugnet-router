@@ -5,12 +5,16 @@
 #
 #   sudo ./deploy.sh keys <binaries dir>          the keys made once (DP 15.5), then the env files
 #   sudo ./deploy.sh mtls <mtls init dir>         egress's and Payments' x402 mTLS files (XS 6.17)
+#   sudo ./deploy.sh mtls-host <vps dir>          the router's pair for the self daemon (spec 7.4),
+#                                                 from the vps folder of mtls init --host
 #   sudo ./deploy.sh <version> <binaries dir>     a deploy: start new, wait /readyz, stop old, check
 #   sudo ./deploy.sh x402-index <index.json>      the reviewed index to Payments, then SIGHUP
 #   sudo ./deploy.sh x402-index --router <index.json>
 #                                                 allowed_shared_hosts from it, then roll router-api
+#   sudo ./deploy.sh drop-keys                    removes from router.env the keys of providers no
+#                                                 router reads, never part of a deploy (stage 5)
 #
-# Every step is idempotent. It never prints a secret. RUNBOOK.md is the order of operations.
+# Every step is idempotent and never prints a secret, and RUNBOOK.md is the order of operations
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -18,9 +22,10 @@ etc=/etc/bugnet
 keys=$etc/keys
 opt=/opt/bugnet
 certs_root=/var/lib/bugnet-certs
+# The deployed file, whose providers line keeps each provider a router may still reach
 deployed=$etc/deployed
 usage="usage: deploy.sh <version> <binaries dir> | keys <binaries dir> | mtls <dir> |
-       x402-index [--router] <index.json>"
+       mtls-host <vps dir> | x402-index [--router] <index.json> | drop-keys"
 
 # Each templated unit, the /opt/bugnet directory its binary sits in, and its /readyz port
 units=(router-api bugnet-edge bugnet-secrets bugnet-sessions bugnet-ssh bugnet-egress)
@@ -53,10 +58,16 @@ declare -A env_names=(
 	[egress]="BUGNET_EGRESS_TOKEN BUGNET_EGRESS_FETCH_TOKEN"
 )
 declare -A provider_env=([boat]=BOAT_API_KEY [e2b]=E2B_API_KEY [boxd]=BOXD_API_KEY
-	[koyeb]=KOYEB_API_TOKEN [lium]=LIUM_API_KEY)
+	[koyeb]=KOYEB_API_TOKEN [lium]=LIUM_API_KEY [self]=SELF_HEARTBEAT_URL)
 # The 32-byte seed each listed provider derives its sandboxes' keys from
 declare -A provider_seed=([lium]=LIUM_SSH_SEED)
+# The files under /etc/bugnet each listed provider needs, made by deploy.sh mtls-host for self
+declare -A provider_files=([self]="self-ca.pem self-client.pem keys/self-client-key.pem")
 database_url='postgres://bugnet_router@/bugnet?host=/var/run/postgresql&pool_max_conns=48'
+# Seconds from the roll to the count after check.sh, statsWriteTimeout plus placingBudget
+drain_wait=40
+# The clock the wait reads, seconds since boot, which no time step moves
+uptime_file=/proc/uptime
 
 die() {
 	printf 'deploy.sh: %s\n' "$*" >&2
@@ -91,6 +102,19 @@ toml_get() {
 			gsub(/^"|"[[:space:]]*$/, "", v); print v; exit
 		}' "$1"
 }
+
+# providers_of prints the providers a router.toml lists, one a line, split at commas and spaces. It
+# fails on a list that is not on one line, and on a missing one, for which the router serves its
+# default list, so a guard never reads a list it cannot see whole
+providers_of() {
+	local v
+	v=$(toml_get "$1" "" providers | sed 's/[[:space:]]*$//')
+	[[ $v =~ ^\[[^]]*\]$ ]] || return 1
+	tr -d "[]\"'" <<<"$v" | tr -s ',[:space:]' '\n' | sed '/^$/d'
+}
+
+# provider_name matches each spelling a provider name may take, every name the router knows included
+provider_name='^[a-z0-9][a-z0-9_-]*$'
 
 #### Inputs
 
@@ -130,6 +154,164 @@ check_bundle() {
 		die "maps/deploy.env lacks ADMIN_SSH_PORT or SSH_GATEWAY_PORT"
 }
 
+# live_placements prints how many placements on provider $1 are not terminated, those still
+# placing on it included. It asks the local Postgres as postgres, never router-api, so it answers
+# during a router-api outage
+live_placements() {
+	local n
+	n=$(runuser -u postgres -- psql -XAtq -w -h /var/run/postgresql -d bugnet \
+		-v ON_ERROR_STOP=1 -v p="$1" <<'SQL'
+select count(*) from placements
+where state <> 'terminated'
+	and (provider = :'p' or (state = 'placing' and capacity_provider = :'p'))
+SQL
+	) || return 1
+	[[ $n =~ ^[0-9]+$ ]] || return 1
+	printf '%s\n' "$n"
+}
+
+# placing_placements prints how many placements are still placing, on any provider or none yet
+placing_placements() {
+	local n
+	n=$(runuser -u postgres -- psql -XAtq -w -h /var/run/postgresql -d bugnet \
+		-v ON_ERROR_STOP=1 <<'SQL'
+select count(*) from placements where state = 'placing'
+SQL
+	) || return 1
+	[[ $n =~ ^[0-9]+$ ]] || return 1
+	printf '%s\n' "$n"
+}
+
+# uptime_now prints the seconds since boot uptime_file holds
+uptime_now() {
+	local up _
+	{ read -r up _ <"$uptime_file"; } 2>/dev/null || return 1
+	[[ $up =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
+	printf '%s\n' "$up"
+}
+
+# drain_left prints the rest of drain_wait since $1, an uptime_now reading, or all if a read fails
+drain_left() {
+	local now
+	if [[ -n $1 ]] && now=$(uptime_now); then
+		awk -v since="$1" -v now="$now" -v wait="$drain_wait" \
+			'BEGIN { l = since + wait - now; if (l > 0) printf "%.3f\n", l }'
+	elif ((drain_wait > 0)); then
+		printf '%s\n' "$drain_wait"
+	fi
+}
+
+# and_list prints its arguments as one phrase, such as boat, boxd and e2b
+and_list() {
+	local out=$1
+	shift
+	while (($# > 1)); do
+		out+=", $1"
+		shift
+	done
+	(($# == 0)) || out+=" and $1"
+	printf '%s\n' "$out"
+}
+
+# last_providers prints the providers line of $deployed, one a line, nothing when the file or the
+# line is missing, and fails on an entry no provider name could be
+last_providers() {
+	local p names=()
+	[[ -f $deployed ]] || return 0
+	read -ra names <<<"$(env_value "$deployed" providers)"
+	for p in "${names[@]}"; do
+		[[ $p =~ $provider_name ]] || return 1
+		printf '%s\n' "$p"
+	done
+}
+
+# bundle_providers prints the providers config/router.toml lists, one a line, and dies on a list
+# providers_of cannot read or an entry no provider name could be, before any change
+bundle_providers() {
+	local v p
+	v=$(providers_of "$here/config/router.toml") ||
+		die "config/router.toml has no providers list on one line, so nothing was changed"
+	while read -r p; do
+		[[ -z $p || $p =~ $provider_name ]] ||
+			die "config/router.toml lists provider $p, which is no provider name, so nothing" \
+				"was changed"
+	done <<<"$v"
+	[[ -z $v ]] || printf '%s\n' "$v"
+}
+
+# known_providers prints every provider a router may serve before this deploy, one a line, the
+# installed router.toml's and the providers line's together, and dies on either it cannot read
+known_providers() {
+	local old="" last
+	if [[ -f $etc/router.toml ]]; then
+		old=$(providers_of "$etc/router.toml") ||
+			die "$etc/router.toml has no providers list on one line, so nothing was changed"
+	fi
+	last=$(last_providers) ||
+		die "cannot read providers in $deployed, so nothing was changed"
+	printf '%s\n%s\n' "$old" "$last" | sed '/^$/d' | sort -u
+}
+
+# write_deployed replaces $deployed with current $1, previous $2 and the providers of $3 through a
+# new file moved into place, so a deploy stopped midway leaves the old file or the new one whole.
+# It leaves out an entry no provider name could be, which no router loads, so the line stays one
+# its reader takes
+write_deployed() {
+	local tmp p names=() kept=()
+	read -ra names <<<"$3"
+	for p in "${names[@]}"; do
+		if [[ $p =~ $provider_name ]]; then
+			kept+=("$p")
+		else
+			say "warning: the providers line leaves out $p, which is no provider name"
+		fi
+	done
+	tmp=$(mktemp "$deployed.XXXXXX") || die "cannot write $deployed"
+	if ! printf 'current=%s\nprevious=%s\nproviders=%s\n' "$1" "$2" "${kept[*]}" >"$tmp" ||
+		! chmod 0644 "$tmp" || ! mv -f "$tmp" "$deployed"; then
+		rm -f "$tmp"
+		die "cannot write $deployed"
+	fi
+}
+
+# remember_providers sets the providers line of $deployed to $1, keeping current and previous
+remember_providers() {
+	local cur="" prev=""
+	if [[ -f $deployed ]]; then
+		if ! cur=$(env_value "$deployed" current) || ! prev=$(env_value "$deployed" previous); then
+			die "cannot read $deployed to rewrite its providers line"
+		fi
+	fi
+	write_deployed "$cur" "$prev" "$1"
+}
+
+# guard_providers refuses list $1 of $2, config/router.toml when unset, if it drops a live provider
+guard_providers() {
+	local old p n what installed="" dropped=() file=${2:-config/router.toml}
+	# A failed deploy leaves a router on a provider only the providers line may still name
+	old=$(known_providers) || exit 1
+	[[ -n $old ]] || return 0
+	while read -r p; do
+		[[ " $1 " == *" $p "* ]] || dropped+=("$p")
+	done <<<"$old"
+	# Only a dropped provider is counted, so a rollback that drops none needs no database
+	((${#dropped[@]} > 0)) || return 0
+	[[ ! -f $etc/router.toml ]] || installed=$(providers_of "$etc/router.toml" | paste -sd' ' -)
+	# Without a provider the router can neither reach nor end its placements (spec 8.2)
+	for p in "${dropped[@]}"; do
+		what="$file drops provider $p, which"
+		# A provider the installed file lacks is there from the providers line alone
+		[[ " $installed " == *" $p "* ]] ||
+			what="provider $p, on the providers= line of $deployed but not in $etc/router.toml,"
+		n=$(live_placements "$p") ||
+			die "$what has live placements that cannot be counted, so nothing was changed"
+		((n == 0)) ||
+			die "$what still has live placements: $n. Nothing was changed. Drain $p first or" \
+				"fix forward (RUNBOOK 10.1)"
+		say "$what has no live placement"
+	done
+}
+
 # preflight lists everything the services need that a person makes, then stops on any missing
 preflight() {
 	local missing=() f n p providers
@@ -144,12 +326,16 @@ preflight() {
 			has_name "$etc/$f.env" "$n" || missing+=("$n in $etc/$f.env")
 		done
 	done
-	providers=$(toml_get "$here/config/router.toml" "" providers | tr -d '[]",')
+	providers=$(providers_of "$here/config/router.toml") ||
+		die "config/router.toml has no providers list on one line"
 	for p in $providers; do
 		n=${provider_env[$p]:-}
 		[[ -z $n ]] || has_name "$etc/router.env" "$n" || missing+=("$n in $etc/router.env")
 		n=${provider_seed[$p]:-}
 		[[ -z $n ]] || has_name "$etc/router.env" "$n" || missing+=("$n in $etc/router.env")
+		for f in ${provider_files[$p]:-}; do
+			[[ -f $etc/$f ]] || missing+=("$etc/$f (deploy.sh mtls-host)")
+		done
 	done
 	for n in $(toml_get "$here/maps/certs.toml" "" dns_env | tr -d '[]",'); do
 		has_name "$etc/certs.env" "$n" || missing+=("$n in $etc/certs.env (DP 15.8 step 3)")
@@ -379,6 +565,14 @@ shared_hosts_line() {
 	"$1" x402 allowed-hosts --index "$etc/router-x402-index.json" --config "$2"
 }
 
+# with_shared_hosts prints the router.toml $2 with allowed_shared_hosts in [x402] as the line $1
+with_shared_hosts() {
+	awk -v line="$1" '
+		/^[[:space:]]*\[/ { sec = $0 }
+		sec ~ /^\[x402\]/ && /^allowed_shared_hosts[[:space:]]*=/ { print line; next }
+		{ print }' "$2"
+}
+
 install_configs() {
 	local f tmp line
 	for f in router edge secrets-route sessions ssh egress; do
@@ -386,10 +580,7 @@ install_configs() {
 		cp "$here/config/$f.toml" "$tmp"
 		if [[ $f == router && -f $etc/router-x402-index.json ]]; then
 			line=$(shared_hosts_line "$opt/router/$version/bugnet-dev" "$tmp")
-			awk -v line="$line" '
-				/^[[:space:]]*\[/ { sec = $0 }
-				sec ~ /^\[x402\]/ && /^allowed_shared_hosts[[:space:]]*=/ { print line; next }
-				{ print }' "$here/config/$f.toml" >"$tmp"
+			with_shared_hosts "$line" "$here/config/$f.toml" >"$tmp"
 		fi
 		if [[ -f $etc/$f.toml ]] && ! cmp -s "$tmp" "$etc/$f.toml"; then
 			install -d -m 0700 "$etc/previous"
@@ -443,6 +634,12 @@ install_certs() {
 		# setgid, so each new pair takes the edge's group (DP 8.1)
 		install -d -o bugnet-certs -g bugnet-edge -m 2750 "$d"
 		chown bugnet-certs:bugnet-edge "$d"
+		chmod 2750 "$d"
+	done
+	for d in $(env_value "$here/maps/deploy.env" REMOTE_CERT_DIRS); do
+		# A pair another server answers with, setgid for the certs group router-worker's unit adds
+		install -d -o bugnet-certs -g bugnet-certs -m 2750 "$d"
+		chown bugnet-certs:bugnet-certs "$d"
 		chmod 2750 "$d"
 	done
 	for d in $(env_value "$here/maps/deploy.env" DEV_CERT_DIRS); do
@@ -621,7 +818,14 @@ cmd_deploy() {
 	# psql and runuser start in the working directory, which a service user may not enter
 	cd /
 	check_bundle
+	# The bundle's list, read whole and checked as names before any change
+	local listed wide
+	listed=$(bundle_providers | paste -sd' ' -) || exit 1
+	guard_providers "$listed"
 	preflight
+	# Every list a router may serve once this deploy installs its configs
+	wide=$({ known_providers && tr ' ' '\n' <<<"$listed"; } | sed '/^$/d' | sort -u |
+		paste -sd' ' -) || exit 1
 	install_packages
 	install_backup
 	backup_database
@@ -629,6 +833,9 @@ cmd_deploy() {
 	install_postgres
 	install_valkey
 	install_binaries
+	# From install_configs on a router may read the bundle's list, so the line keeps it from here
+	# until a deploy passes check.sh
+	remember_providers "$wide"
 	install_configs
 	install_units
 	install_haproxy
@@ -647,20 +854,67 @@ cmd_deploy() {
 			mv -Tf "$opt/run/current.new" "$opt/run/current"; }
 		exit 1
 	fi
+	# roll leaves each old router-api draining, and the count after check.sh waits from here
+	local rolled
+	rolled=$(uptime_now) || rolled=""
 	flip_current router edge ssh egress
 	restart_worker
-	printf 'current=%s\nprevious=%s\n' "$version" "$previous" >"$deployed"
+	write_deployed "$version" "$previous" "$wide"
 	warm_names
 	say "running check.sh"
 	if ! "$opt/check.sh"; then
 		die "check.sh failed, so the deploy failed. $version serves; to go back, run" \
 			"deploy.sh ${previous:-<old version>} with that version's bundle"
 	fi
+	local still=$listed p n names left placing="" all=() dropped=()
+	read -ra all <<<"$wide"
+	for p in "${all[@]}"; do
+		[[ " $listed " == *" $p "* ]] || dropped+=("$p")
+	done
+	if ((${#dropped[@]} > 0)); then
+		# Each start the old router-api took has its row by the count, which the placing rule keeps
+		names=$(and_list "${dropped[@]}")
+		left=$(drain_left "$rolled")
+		if [[ -n $left ]]; then
+			say "waiting until at least $drain_wait s after the roll, since a start the old" \
+				"router-api took may still land on $names, which $version drops, then counting" \
+				"their placements"
+			sleep "$left"
+		else
+			say "counting the placements on $names, which $version drops, at once, since" \
+				"check.sh ran past $drain_wait s after the roll"
+		fi
+		# Placing is counted first, so a start leaving it before a live count shows in that count
+		placing=$(placing_placements) || placing=unknown
+	fi
+	# A dropped provider stays on the line while it has a live placement or a start may land on it
+	for p in "${dropped[@]}"; do
+		if ! n=$(live_placements "$p"); then
+			say "warning: the live placements of provider $p, which $version dropped, cannot be" \
+				"counted, so the providers line keeps $p"
+		elif ((n > 0)); then
+			say "warning: provider $p, which $version dropped, still has live placements: $n." \
+				"No router reaches them, so the providers line keeps $p. Fix forward (RUNBOOK 10.1)"
+		elif [[ $placing == unknown ]]; then
+			say "warning: the placements still placing cannot be counted and one may yet land on" \
+				"provider $p, which $version dropped, so the providers line keeps $p"
+		elif ((placing == 1)); then
+			say "warning: 1 placement is still placing and may yet land on provider $p, which" \
+				"$version dropped, so the providers line keeps $p"
+		elif ((placing > 1)); then
+			say "warning: $placing placements are still placing and one may yet land on provider" \
+				"$p, which $version dropped, so the providers line keeps $p"
+		else
+			continue
+		fi
+		still+=" $p"
+	done
+	remember_providers "$still"
 	say "deployed $version"
 }
 
 cmd_keys() {
-	local bin_dir f n pub tmp
+	local bin_dir f n p pub tmp listed
 	bin_dir=$(cd "$1" && pwd)
 	check_bin_dir "$bin_dir"
 	install -d -o root -g root -m 0755 "$etc"
@@ -713,9 +967,19 @@ Public values for the hand-offs (DP 15.5, Task 39 step 7):
 
 Still to add by hand, with sudoedit (names only, README.md "Secrets"):
 EOF
-	for n in E2B_API_KEY BOAT_API_KEY BOXD_API_KEY LIUM_API_KEY BUGNET_GITHUB_TOKEN; do
-		has_name "$etc/router.env" "$n" || printf '  %s in %s/router.env\n' "$n" "$etc"
-	done
+	# Only the providers the bundle lists, which preflight asks the keys of
+	if listed=$(providers_of "$here/config/router.toml"); then
+		for p in $listed; do
+			for n in ${provider_env[$p]:-} ${provider_seed[$p]:-}; do
+				has_name "$etc/router.env" "$n" || printf '  %s in %s/router.env\n' "$n" "$etc"
+			done
+		done
+	else
+		printf '  %s %s\n' "config/router.toml has no providers list on one line, so the summary" \
+			"names no provider key"
+	fi
+	has_name "$etc/router.env" BUGNET_GITHUB_TOKEN ||
+		printf '  %s in %s/router.env\n' BUGNET_GITHUB_TOKEN "$etc"
 	has_name "$etc/certs.env" CF_DNS_API_TOKEN ||
 		printf '  CF_DNS_API_TOKEN in %s/certs.env (DP 15.8 step 3)\n' "$etc"
 	echo
@@ -756,6 +1020,24 @@ cmd_mtls() {
 	systemctl kill -s HUP --kill-whom=main 'bugnet-payments@*' 2>/dev/null || true
 }
 
+# cmd_mtls_host installs the router's client pair for the self daemon from the vps folder that
+# `bugnet-dev mtls init --host` wrote, then deletes that copy of the key (spec 7.4)
+cmd_mtls_host() {
+	local src=$1 f
+	for f in host-ca.pem self-client.pem self-client-key.pem; do
+		[[ -f $src/$f ]] || die "$src/$f is missing; copy the whole vps folder of mtls init --host"
+	done
+	install -d -o root -g root -m 0755 "$etc"
+	install -d -o root -g root -m 0700 "$keys"
+	install -o root -g root -m 0644 "$src/host-ca.pem" "$etc/self-ca.pem"
+	install -o root -g root -m 0644 "$src/self-client.pem" "$etc/self-client.pem"
+	install -o root -g root -m 0600 "$src/self-client-key.pem" "$keys/self-client-key.pem"
+	rm -f "$src/self-client-key.pem"
+	say "installed the self daemon's CA and the router's client pair, and deleted this copy of" \
+		"the key. router-api and router-worker read them as they start, so a new pair takes a" \
+		"deploy of the current version"
+}
+
 cmd_x402_index() {
 	local router=0 index bugnet_dev
 	if [[ ${1:-} == --router ]]; then
@@ -763,11 +1045,15 @@ cmd_x402_index() {
 		shift
 	fi
 	[[ $# -eq 1 && -f $1 ]] || die "$usage"
-	index=$1
+	index=$(cd "$(dirname -- "$1")" && pwd) || die "cannot open the folder of $1"
+	index+=/$(basename -- "$1")
+	# psql and runuser start in the working directory, which a service user may not enter
+	cd /
 	bugnet_dev=$opt/router/current/bugnet-dev
 	[[ -x $bugnet_dev ]] || die "no router is deployed yet, run a deploy first"
 	# allowed-hosts parses the index, so a broken file stops here
-	"$bugnet_dev" x402 allowed-hosts --index "$index" --config "$etc/router.toml" >/dev/null
+	local line
+	line=$("$bugnet_dev" x402 allowed-hosts --index "$index" --config "$etc/router.toml")
 	if ((router == 0)); then
 		local owner=root
 		id -u bugnet-payments >/dev/null 2>&1 && owner=bugnet-payments
@@ -778,22 +1064,108 @@ cmd_x402_index() {
 		say "Payments has the index; run x402-index --router next, then deploy the gateway"
 		return
 	fi
-	install -o root -g root -m 0644 "$index" "$etc/router-x402-index.json"
 	version=$(env_value "$deployed" current)
 	[[ -n $version ]] || die "$deployed names no current version"
-	local tmp line
+	# The guard reads the router.toml this roll installs, and the providers line stays as it is
+	local tmp listed
+	listed=$(providers_of <(with_shared_hosts "$line" "$etc/router.toml") | paste -sd' ' -) ||
+		die "$etc/router.toml has no providers list on one line, so nothing was changed"
+	guard_providers "$listed" "$etc/router.toml"
+	install -o root -g root -m 0644 "$index" "$etc/router-x402-index.json"
 	tmp=$(mktemp)
-	line=$(shared_hosts_line "$bugnet_dev" "$etc/router.toml")
-	awk -v line="$line" '
-		/^[[:space:]]*\[/ { sec = $0 }
-		sec ~ /^\[x402\]/ && /^allowed_shared_hosts[[:space:]]*=/ { print line; next }
-		{ print }' "$etc/router.toml" >"$tmp"
+	with_shared_hosts "$line" "$etc/router.toml" >"$tmp"
 	install -o root -g root -m 0644 "$tmp" "$etc/router.toml"
 	rm -f "$tmp"
 	say "router.toml: $line"
 	roll router-api
 	restart_worker
 	"$opt/check.sh" || die "check.sh failed after the router took the index"
+}
+
+# env_line prints the pattern of an env file line that sets one of the names $@, spaces allowed
+env_line() {
+	local IFS='|'
+	printf '^[[:space:]]*(%s)[[:space:]]*=' "$*"
+}
+
+# cmd_drop_keys removes the router.env keys of providers no router reads and prints names only
+cmd_drop_keys() {
+	local env=$etc/router.env installed line p n at copy tmp
+	local present=() names=() dropped=() nums=()
+	# psql and runuser start in the working directory, which a service user may not enter
+	cd /
+	[[ -f $env ]] || die "$env is missing, so nothing was changed"
+	[[ -f $etc/router.toml ]] ||
+		die "$etc/router.toml is missing, so no router's providers are known and nothing was" \
+			"changed"
+	installed=$(providers_of "$etc/router.toml" | paste -sd' ' -) ||
+		die "$etc/router.toml has no providers list on one line, so nothing was changed"
+	line=$(last_providers | paste -sd' ' -) ||
+		die "cannot read providers in $deployed, so nothing was changed"
+	while read -r p; do
+		present=()
+		for n in ${provider_env[$p]:-} ${provider_seed[$p]:-}; do
+			if LC_ALL=C grep -qE "$(env_line "$n")" "$env"; then
+				present+=("$n")
+			fi
+		done
+		if ((${#present[@]} == 0)) || [[ " $installed " == *" $p "* ]]; then
+			continue
+		fi
+		# A deploy keeps a provider on the line while its placements may still be live
+		if [[ " $line " == *" $p "* ]]; then
+			say "keeps $(and_list "${present[@]}"), since provider $p is on the providers= line" \
+				"of $deployed, which a deploy clears once $p has no live placement"
+			continue
+		fi
+		dropped+=("$p")
+		names+=("${present[@]}")
+	done < <(printf '%s\n' "${!provider_env[@]}" "${!provider_seed[@]}" | sort -u)
+	if ((${#names[@]} == 0)); then
+		say "$env holds no key of a provider out of providers, so nothing was changed"
+		return 0
+	fi
+	for p in "${dropped[@]}"; do
+		n=$(live_placements "$p") ||
+			die "provider $p has live placements that cannot be counted, so nothing was changed"
+		((n == 0)) ||
+			die "provider $p still has live placements: $n. Nothing was changed. Drain $p first" \
+				"or fix forward (RUNBOOK 10.1)"
+		say "provider $p has no live placement"
+	done
+
+	install -d -m 0700 "$etc/previous"
+	copy=$etc/previous/router.env.$(date -u +%Y%m%dT%H%M%SZ)
+	[[ ! -e $copy ]] || die "$copy already exists, so nothing was changed; run drop-keys again"
+	if ! (umask 077 && cp "$env" "$copy") || ! chown root:root "$copy" ||
+		! chmod 0600 "$copy"; then
+		rm -f "$copy"
+		die "cannot copy $env to $copy, so nothing was changed"
+	fi
+	# The new file is moved into place whole, so a stop midway leaves the old file
+	tmp=$(mktemp "$env.XXXXXX") || die "cannot write next to $env, so router.env was not changed"
+	if ! LC_ALL=C sed -E "/$(env_line "${names[@]}")/d" "$env" >"$tmp" ||
+		! chown root:root "$tmp" || ! chmod 0600 "$tmp" || ! mv -f "$tmp" "$env"; then
+		rm -f "$tmp"
+		die "cannot write $env, so router.env was not changed; its copy is $copy"
+	fi
+	say "removed $(and_list "${names[@]}") from $env, whose copy is $copy, mode 0600"
+	say "restarted nothing: the installed router.toml lists none of $(and_list "${dropped[@]}")," \
+		"and the running router-api and router-worker keep the old values until they next start"
+	# A comment may hold a value that no unit reads, so its line number is named, never its text
+	for n in "${names[@]}"; do
+		at=$(LC_ALL=C grep -nE "^[[:space:]]*[#;].*$n" "$env" | cut -d: -f1 | paste -sd' ' -) ||
+			at=""
+		[[ -n $at ]] || continue
+		read -ra nums <<<"$at"
+		if ((${#nums[@]} == 1)); then
+			at="a comment at line $at"
+		else
+			at="comments at lines $(and_list "${nums[@]}")"
+		fi
+		say "warning: $env names $n in $at. drop-keys keeps every comment, so look there with" \
+			"sudoedit for a value to remove"
+	done
 }
 
 main() {
@@ -807,9 +1179,17 @@ main() {
 		[[ $# -eq 2 && -d $2 ]] || die "$usage"
 		cmd_mtls "$2"
 		;;
+	mtls-host)
+		[[ $# -eq 2 && -d $2 ]] || die "$usage"
+		cmd_mtls_host "$2"
+		;;
 	x402-index)
 		shift
 		cmd_x402_index "$@"
+		;;
+	drop-keys)
+		[[ $# -eq 1 ]] || die "$usage"
+		cmd_drop_keys
 		;;
 	*)
 		[[ $# -eq 2 ]] || die "$usage"
@@ -818,4 +1198,7 @@ main() {
 	esac
 }
 
-main "$@"
+# A test sources this file for its functions, so main runs only when the file is executed
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+	main "$@"
+fi

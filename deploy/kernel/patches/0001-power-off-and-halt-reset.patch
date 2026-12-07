@@ -1,0 +1,37 @@
+x86/reboot: power-off and halt reset the microVM
+
+Firecracker ends a microVM when the guest resets through the keyboard controller, which a
+reboot does under reboot=k, and exits with code 0. Power-off and halt stop the vCPUs instead
+and leave the VMM running with a silent guest. Both now take the reboot path, so poweroff -f,
+halt -f and sysrq o end the VMM with exit code 0, as reboot -f does.
+
+--- a/arch/x86/kernel/reboot.c
++++ b/arch/x86/kernel/reboot.c
+@@ -725,23 +725,14 @@
+ 
+ static void native_machine_halt(void)
+ {
+-	/* Stop other cpus and apics */
+-	machine_shutdown();
+-
+-	tboot_shutdown(TB_SHUTDOWN_HALT);
+-
+-	stop_this_cpu(NULL);
++	/* A microVM ends only on the reset of reboot=k, so halt takes the reboot path */
++	native_machine_restart(NULL);
+ }
+ 
+ static void native_machine_power_off(void)
+ {
+-	if (kernel_can_power_off()) {
+-		if (!reboot_force)
+-			machine_shutdown();
+-		do_kernel_power_off();
+-	}
+-	/* A fallback in case there is no PM info available */
+-	tboot_shutdown(TB_SHUTDOWN_HALT);
++	/* A microVM ends only on the reset of reboot=k, so power-off takes the reboot path */
++	native_machine_restart(NULL);
+ }
+ 
+ struct machine_ops machine_ops __ro_after_init = {

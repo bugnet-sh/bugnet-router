@@ -452,3 +452,65 @@ func TestEstimateAndProbePassImageAccept(t *testing.T) {
 		t.Fatalf("Run = %v, %v, want a probe of an accepted provider", ran, err)
 	}
 }
+
+// fitted is a spy on a server that admits a start while fits holds, keeping each ask
+type fitted struct {
+	*spy
+	fits bool
+	asks []string
+}
+
+func (f *fitted) Admits(size provider.Size, life time.Duration) bool {
+	f.asks = append(f.asks, fmt.Sprint(size.Name, " ", life))
+	return f.fits
+}
+
+func (f *fitted) DrainIn() (time.Duration, bool) { return 0, false }
+
+func newFitted(t *testing.T) (*rig, *fitted) {
+	t.Helper()
+	var f *fitted
+	r := newRigOf(t, "self", nil, saga.BootSettings{},
+		func(s *spy) provider.Provider { f = &fitted{spy: s}; return f })
+	return r, f
+}
+
+func TestStartFreeSkipsUnfitCanary(t *testing.T) {
+	r, f := newFitted(t)
+	// A full server refuses the canary's size for the probe's 5 minutes
+	eq(t, probe.StartFree(f, small), false)
+	eq(t, f.asks, []string{"small 5m0s"})
+	_, ran, err := r.probe.Run(t.Context(), canary("self"))
+	eq(t, []any{ran, err}, []any{false, nil})
+	eq(t, len(r.prov.creates), 0)
+	eq(t, len(r.samples(t, "self")), 0)
+	rows, inUse := r.slots(t, "self")
+	eq(t, []int{rows, inUse}, []int{0, 0})
+
+	// With room the canary runs
+	f.fits = true
+	eq(t, probe.StartFree(f, small), true)
+	m, ran, err := r.probe.Run(t.Context(), canary("self"))
+	if err != nil || !ran {
+		t.Fatalf("Run = %v, %v", ran, err)
+	}
+	eq(t, m.Outcome, "ok")
+	eq(t, len(r.prov.creates), 1)
+}
+
+func TestBenchProbeOnAFullServerIsACapacitySample(t *testing.T) {
+	r, _ := newFitted(t)
+	// Every run of a benchmark is counted, so a full server writes a capacity sample
+	for run, paid := range []bool{false, true} {
+		m, ran, err := r.probe.Run(t.Context(), probe.Spec{
+			Kind: store.SampleBench, Provider: "self", Size: small, BenchID: "b1", Run: run + 1,
+			AllowPaid: paid,
+		})
+		if err != nil || !ran {
+			t.Fatalf("Run = %v, %v", ran, err)
+		}
+		eq(t, m.Outcome, store.OutcomeCapacity)
+	}
+	eq(t, len(r.prov.creates), 0)
+	eq(t, len(r.samples(t, "self")), 2)
+}

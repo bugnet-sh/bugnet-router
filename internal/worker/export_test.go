@@ -156,3 +156,9 @@ func (w *Worker) HookHintWork(ctx context.Context, args jobargs.HookHint) error 
 
 // Reconciler returns the reconciler the reconcile and hook_hint jobs work through
 func (w *Worker) Reconciler() *reconcile.Reconciler { return w.reconciler }
+
+// PushSelfCert runs one self_cert_push's work
+func (w *Worker) PushSelfCert(ctx context.Context) error { return w.pushSelfCert(ctx) }
+
+// SelfWindow runs one self_window's work
+func (w *Worker) SelfWindow(ctx context.Context) error { return w.selfWindow(ctx) }

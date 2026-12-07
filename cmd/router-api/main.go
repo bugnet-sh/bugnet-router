@@ -47,6 +47,7 @@ import (
 	poolpkg "github.com/bugnet-sh/bugnet-router/internal/pool"
 	"github.com/bugnet-sh/bugnet-router/internal/provider"
 	"github.com/bugnet-sh/bugnet-router/internal/providers"
+	"github.com/bugnet-sh/bugnet-router/internal/reconcile"
 	"github.com/bugnet-sh/bugnet-router/internal/saga"
 	"github.com/bugnet-sh/bugnet-router/internal/secrets"
 	"github.com/bugnet-sh/bugnet-router/internal/sessions"
@@ -157,6 +158,9 @@ func serve(ctx context.Context, log *slog.Logger, cfg config.Config, read vkinfo
 	if err != nil {
 		return err
 	}
+	// Only router-worker's watch runs FailStuck's sweep, so the saga here builds nothing through it
+	unlisted := providers.NewUnlisted(cfg, vk, tel)
+	defer func() { _ = unlisted.Close() }()
 	if err := api.CheckHooks(cfg.Hooks, cfg.HookSecrets, reg); err != nil {
 		return err
 	}
@@ -216,7 +220,7 @@ func serve(ctx context.Context, log *slog.Logger, cfg config.Config, read vkinfo
 	if err != nil {
 		return err
 	}
-	sg := saga.New(saga.Deps{
+	sd, err := withDeadlineCheck(saga.Deps{
 		Telemetry:     tel,
 		Store:         st,
 		Engine:        engine,
@@ -261,7 +265,12 @@ func serve(ctx context.Context, log *slog.Logger, cfg config.Config, read vkinfo
 		}),
 		ReadyTimeouts:    cfg.ReadyTimeouts,
 		GPUPlacingBudget: cfg.GPUPlacingBudget,
-	})
+		Unlisted:         unlisted.Get,
+	}, cfg)
+	if err != nil {
+		return err
+	}
+	sg := saga.New(sd)
 	est, err := buildEstimator(ctx, log, cfg, st, vk, cat)
 	if err != nil {
 		return err
@@ -633,4 +642,10 @@ func shutdown(
 	case <-time.After(shutdownTimeout):
 		log.Warn("placements were still being placed at exit")
 	}
+}
+
+// withDeadlineCheck gives the saga the deadline check, refusing deps that still lack one for self
+func withDeadlineCheck(d saga.Deps, cfg config.Config) (saga.Deps, error) {
+	d.DeadlineCheck = reconcile.DeadlineCheckFor(d.Registry, cfg.Abuse)
+	return d, saga.RequireDeadlineCheck(d, cfg.Providers)
 }

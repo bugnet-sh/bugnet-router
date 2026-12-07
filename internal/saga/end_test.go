@@ -387,8 +387,8 @@ func TestTerminatedCarriesUnusedSeconds(t *testing.T) {
 	eq(t, want > 590 && want <= 600, true)
 	eq(t, ev.Refundable, true)
 	eq(t, ev.Reason, saga.ReasonProviderFailed)
-	// 50000 over 600 s is 83 a second, rounded down
-	eq(t, ev.Refunds, []saga.Refund{{OrderID: "order-1", RefundMicros: 83 * want}})
+	// 50000 for 600 s, rounded down once
+	eq(t, ev.Refunds, []saga.Refund{{OrderID: "order-1", RefundMicros: 50000 * want / 600}})
 	eq(t, fields(t, raw)["unused_seconds"], strconv.FormatInt(want, 10))
 
 	// A stop refunds nothing, and says so
@@ -423,8 +423,10 @@ func TestRefundsExcludeAllowance(t *testing.T) {
 	eq(t, []int64{o.AmountMicros, o.SecondsBought}, []int64{53000, 600})
 	e.end(t, p.ID, saga.End{Reason: saga.ReasonProviderFailed, Actor: wallets.ActorRouter})
 	ev, _ := e.terminated(t, p.ID)
-	// 53000 over 600 s is 88 a second, the allowance subtracted once only
-	eq(t, ev.Refunds, []saga.Refund{{OrderID: "paid", RefundMicros: 88 * *ev.UnusedSeconds}})
+	// 53000 for 600 s, the allowance subtracted once only
+	eq(t, ev.Refunds, []saga.Refund{
+		{OrderID: "paid", RefundMicros: 53000 * *ev.UnusedSeconds / 600},
+	})
 }
 
 func TestRefundsKeepTheFeeShare(t *testing.T) {
@@ -445,8 +447,10 @@ func TestRefundsKeepTheFeeShare(t *testing.T) {
 	eq(t, []int64{o.AmountMicros, o.FeeMicros, o.SecondsBought}, []int64{50000, 3000, 600})
 	e.end(t, p.ID, saga.End{Reason: saga.ReasonProviderFailed, Actor: wallets.ActorRouter})
 	ev, _ := e.terminated(t, p.ID)
-	// Founder decision F9 (b): 50000 plus the 3000 fee over 600 s is 88 a second
-	eq(t, ev.Refunds, []saga.Refund{{OrderID: "paid", RefundMicros: 88 * *ev.UnusedSeconds}})
+	// Founder decision F9 (b) refunds 50000 plus the 3000 fee for 600 s
+	eq(t, ev.Refunds, []saga.Refund{
+		{OrderID: "paid", RefundMicros: 53000 * *ev.UnusedSeconds / 600},
+	})
 }
 
 func TestRefundsTakeTheNewestOrderFirst(t *testing.T) {
@@ -461,8 +465,8 @@ func TestRefundsTakeTheNewestOrderFirst(t *testing.T) {
 	ev, _ := e.terminated(t, p.ID)
 	unused := *ev.UnusedSeconds
 	eq(t, unused > 190 && unused <= 200, true)
-	// 25000 over 300 s is 83 a second, paid back to the second extension's order alone
-	eq(t, ev.Refunds, []saga.Refund{{OrderID: "ext-2", RefundMicros: 83 * unused}})
+	// 25000 for 300 s, paid back to the second extension's order alone
+	eq(t, ev.Refunds, []saga.Refund{{OrderID: "ext-2", RefundMicros: 25000 * unused / 300}})
 }
 
 func rf(order string, micros int64) saga.Refund {
@@ -480,19 +484,19 @@ func TestRefundsPriceEachOrder(t *testing.T) {
 		unused int64
 		want   []saga.Refund
 	}{
-		{"start alone", []store.Order{start}, 300, []saga.Refund{rf("s", 83*300)}},
-		{"inside the second extension", newest, 120, []saga.Refund{rf("e2", 83*120)}},
+		{"start alone", []store.Order{start}, 300, []saga.Refund{rf("s", 25000)}},
+		{"inside the second extension", newest, 120, []saga.Refund{rf("e2", 10000)}},
 		{"through both extensions into the start", newest, 1000, []saga.Refund{
-			rf("e2", 83*300), rf("e1", 75*600), rf("s", 83*100),
+			rf("e2", 25000), rf("e1", 45000), rf("s", 8333),
 		}},
-		{"more than was bought", []store.Order{start}, 700, []saga.Refund{rf("s", 83*600)}},
+		{"more than was bought", []store.Order{start}, 700, []saga.Refund{rf("s", 50000)}},
 		{"a start with the x402 fee", []store.Order{
 			{ID: "f", AmountMicros: 50000, FeeMicros: 3000, SecondsBought: 600},
-		}, 300, []saga.Refund{rf("f", 88*300)}},
+		}, 300, []saga.Refund{rf("f", 26500)}},
 		{"nothing unused", newest, 0, []saga.Refund{}},
 		{"an order from before seconds were kept", []store.Order{
 			ext2, {ID: "old", AmountMicros: 50000},
-		}, 400, []saga.Refund{rf("e2", 83*300)}},
+		}, 400, []saga.Refund{rf("e2", 25000)}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -890,7 +894,7 @@ func TestWindowRefundsAtTheWindowRate(t *testing.T) {
 	clk := &clock{}
 	e := endEnv(t, nil, clk, nil)
 	failed := saga.End{Reason: saga.ReasonProviderFailed, Actor: wallets.ActorRouter}
-	// 300,000 plus the 3,000 fee over 3,600 s is 84 a second
+	// 300,000 plus the 3,000 fee for 3,600 s
 	p, _ := e.startReady(t, windowPaid("order-1"))
 	o, err := e.store.OrderByID(t.Context(), "order-1")
 	eq(t, []any{o.AmountMicros, o.FeeMicros, o.SecondsBought, err},
@@ -900,9 +904,9 @@ func TestWindowRefundsAtTheWindowRate(t *testing.T) {
 	ev, _ := e.terminated(t, p.ID)
 	unused := *ev.UnusedSeconds
 	eq(t, unused > 1790 && unused <= 1800, true)
-	eq(t, ev.Refunds, []saga.Refund{rf("order-1", 84*unused)})
+	eq(t, ev.Refunds, []saga.Refund{rf("order-1", 303000*unused/3600)})
 
-	// An extension bought first goes back first, its 600 s at 75 a second
+	// An extension bought first goes back first, all of its 600 s
 	p, h := e.startReady(t, windowPaid("order-2"))
 	if _, err := e.saga.Extend(t.Context(), h,
 		e.extendToken(t, "ext-2", morePkg, morePrice, h)); err != nil {
@@ -913,7 +917,9 @@ func TestWindowRefundsAtTheWindowRate(t *testing.T) {
 	ev, _ = e.terminated(t, p.ID)
 	unused = *ev.UnusedSeconds
 	eq(t, unused > 2390 && unused <= 2400, true)
-	eq(t, ev.Refunds, []saga.Refund{rf("ext-2", 75*600), rf("order-2", 84*(unused-600))})
+	eq(t, ev.Refunds, []saga.Refund{
+		rf("ext-2", 45000), rf("order-2", 303000*(unused-600)/3600),
+	})
 }
 
 func TestStopOfAWindowRefundsNothing(t *testing.T) {

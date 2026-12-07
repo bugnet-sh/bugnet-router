@@ -141,3 +141,45 @@ os = "ubuntu-24.04"
 	eq(t, empty.Images.Lium, ProviderImage{})
 	eq(t, empty.Images.HF, ProviderImage{})
 }
+
+func TestImagesSelfVersionAlone(t *testing.T) {
+	tools := map[string]string{"git": "2.43", "python3": "3.12", "docker": "none"}
+	f := defaultImages()
+	f.Self = imageFile{Version: "2026.12.1", OS: "ubuntu-24.04", Tools: tools}
+	got, est, err := f.read([]string{"self"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, got.Self.Version, "2026.12.1")
+	eq(t, est["self"], ImageTools{Git: "2.43", Python3: "3.12", Docker: "none"})
+	// The tools reach the estimator only while self is listed
+	_, est, err = f.read([]string{"e2b"}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := est["self"]; ok {
+		t.Error("self's tools reached the estimator while self is not listed")
+	}
+	// Every other provider but e2b refuses a version with no artifact to start from
+	for _, name := range []string{"boat", "boxd", "koyeb", "lium", "hf"} {
+		_, err := imageFile{Version: "2026.12.1"}.read("images."+name, name, 0)
+		if err == nil || !strings.Contains(err.Error(), "no artifact") {
+			t.Errorf("%s with a version alone gave %v", name, err)
+		}
+	}
+	if _, err := (imageFile{Version: "2026.12.1"}).read("images.e2b", "e2b", 1); err != nil {
+		t.Errorf("e2b with a version and its templates gave %v", err)
+	}
+	// The daemon keeps its templates by version, so self takes neither ref nor refs
+	for name, bad := range map[string]imageFile{
+		"ref":  {Version: "2026.12.1", Ref: "ghcr.io/x@sha256:" + strings.Repeat("a", 64)},
+		"refs": {Version: "2026.12.1", Refs: map[string]string{"2x2": "x"}},
+	} {
+		f := defaultImages()
+		f.Self = bad
+		if _, _, err := f.read([]string{"self"}, 0); err == nil ||
+			!strings.Contains(err.Error(), "images.self names no ref") {
+			t.Errorf("self with %s gave %v", name, err)
+		}
+	}
+}

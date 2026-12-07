@@ -332,10 +332,10 @@ func (s *Store) CostAlerts(
 // MarginCounts counts the placements that ended since a time whose cost under the rule is more
 // than what their start and extension orders paid, and those whose cost is more than they paid
 func (s *Store) MarginCounts(
-	ctx context.Context, since time.Time, r pricing.Rule,
+	ctx context.Context, since time.Time, r pricing.Rule, notional func(provider string) bool,
 ) (under, loss int, err error) {
 	rows, err := s.q.Query(ctx, `
-		select p.cost_micros,
+		select p.cost_micros, coalesce(p.provider, ''),
 			coalesce((select sum(o.amount_micros) from orders o
 				where o.placement_id = p.id), 0)::bigint
 		from placements p
@@ -347,10 +347,12 @@ func (s *Store) MarginCounts(
 	defer rows.Close()
 	for rows.Next() {
 		var cost, paid int64
-		if err := rows.Scan(&cost, &paid); err != nil {
+		var prov string
+		if err := rows.Scan(&cost, &prov, &paid); err != nil {
 			return 0, 0, fmt.Errorf("count margins: %w", err)
 		}
-		if r.Price(cost) > paid {
+		// A provider notional names has no bill behind its cost, so only its loss counts
+		if r.Price(cost) > paid && (!notional(prov) || cost > paid) {
 			under++
 		}
 		if cost > paid {

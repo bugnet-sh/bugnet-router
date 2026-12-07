@@ -58,6 +58,8 @@ func All() []river.JobArgs {
 		PoolRetire{},
 		PoolEnsure{},
 		ReserveWatch{},
+		SelfCertPush{},
+		SelfWindow{},
 	}
 }
 
@@ -490,4 +492,39 @@ func (ReserveWatch) Kind() string { return "reserve_watch" }
 // InsertOpts runs it once, one at a time, since the next run comes seconds later
 func (ReserveWatch) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: river.QueueDefault, MaxAttempts: 1}
+}
+
+// SelfCertPush asks the worker to send the self daemon's gate relay its certificate pair
+type SelfCertPush struct {
+	Trace Trace `json:"trace,omitzero"`
+}
+
+// Kind returns the River job kind
+func (SelfCertPush) Kind() string { return "self_cert_push" }
+
+// selfCertPushAttempts bounds the tries of a refused push, its retries spanning about 80 minutes
+const selfCertPushAttempts = 8
+
+// InsertOpts runs it once at a time, a push the daemon did not take tried again
+func (SelfCertPush) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{
+		Queue: river.QueueDefault, MaxAttempts: selfCertPushAttempts,
+		UniqueOpts: river.UniqueOpts{ByState: pendingStates},
+	}
+}
+
+// SelfWindow asks the worker to send the self heartbeat and end what is live in a patch window
+type SelfWindow struct {
+	Trace Trace `json:"trace,omitzero"`
+}
+
+// Kind returns the River job kind
+func (SelfWindow) Kind() string { return "self_window" }
+
+// InsertOpts runs it once at a time, since the next run comes a minute later
+func (SelfWindow) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{
+		Queue: river.QueueDefault, MaxAttempts: 1,
+		UniqueOpts: river.UniqueOpts{ByState: pendingStates},
+	}
 }

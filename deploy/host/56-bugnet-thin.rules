@@ -1,0 +1,14 @@
+# Installed by setup-host.sh, udev never reads a device of the thin pools (spec 3.6)
+# A VM writes its own disk, and blkid would parse those bytes as root after each close
+# It runs after 55-dm.rules names the device and before 60-persistent-storage-dm.rules probes it
+SUBSYSTEM=="block", KERNEL=="dm-[0-9]*", ENV{DM_NAME}=="bugnet-thin*", \
+  ENV{DM_UDEV_DISABLE_DISK_RULES_FLAG}="1", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1", \
+  OPTIONS:="nowatch"
+# The pool's two partitions, by the GPT names setup-host.sh --pool gives them (Task 11)
+# No blkid, LVM, md or bcache probe reads the data partition's guest bytes at boot
+# The flags skip the probe that makes the by-id links, so the rule makes one for each partition
+SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", \
+  ENV{PARTNAME}=="bugnet-thin-meta|bugnet-thin-data", \
+  ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1", \
+  ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1", OPTIONS:="nowatch", \
+  SYMLINK+="disk/by-id/$env{PARTNAME}"

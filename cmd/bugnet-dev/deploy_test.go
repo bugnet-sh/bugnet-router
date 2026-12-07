@@ -171,6 +171,7 @@ dir = "/var/lib/bugnet-certs/preview-dev"
 	eq(t, f["deploy.env"], `# What front.sh and deploy.sh read, from names.toml and site.toml
 ADMIN_SSH_PORT=2222
 PRODUCTION_CERT_DIRS=
+REMOTE_CERT_DIRS=
 DEV_CERT_DIRS=/var/lib/bugnet-certs/preview-dev
 STAGING_CERT_DIRS=/var/lib/bugnet-certs/staging/preview-dev
 SSH_GATEWAY_PORT=22
@@ -200,6 +201,10 @@ names = ["*.preview.bugnet.sh"]
 dir = "/var/lib/bugnet-certs/preview"
 
 [[certificates]]
+names = ["h1.hosts.bugnet.sh"]
+dir = "/var/lib/bugnet-certs/self-h1"
+
+[[certificates]]
 names = ["*.preview.dev.bugnet.sh"]
 dir = "/var/lib/bugnet-certs/preview-dev"
 `)
@@ -214,14 +219,20 @@ names = ["*.preview.bugnet.sh"]
 dir = "/var/lib/bugnet-certs/staging/preview"
 
 [[certificates]]
+names = ["h1.hosts.bugnet.sh"]
+dir = "/var/lib/bugnet-certs/staging/self-h1"
+
+[[certificates]]
 names = ["*.preview.dev.bugnet.sh"]
 dir = "/var/lib/bugnet-certs/staging/preview-dev"
 `)
 	eq(t, f["deploy.env"], `# What front.sh and deploy.sh read, from names.toml and site.toml
 ADMIN_SSH_PORT=22
 PRODUCTION_CERT_DIRS=/var/lib/bugnet-certs/preview
+REMOTE_CERT_DIRS=/var/lib/bugnet-certs/self-h1
 DEV_CERT_DIRS=/var/lib/bugnet-certs/preview-dev
-STAGING_CERT_DIRS=/var/lib/bugnet-certs/staging/preview /var/lib/bugnet-certs/staging/preview-dev
+STAGING_CERT_DIRS=/var/lib/bugnet-certs/staging/preview `+
+		`/var/lib/bugnet-certs/staging/self-h1 /var/lib/bugnet-certs/staging/preview-dev
 SSH_GATEWAY_PORT=22
 GATEWAY_USERS=
 `)
@@ -287,6 +298,19 @@ func TestNamesRefusals(t *testing.T) {
 		{line(`{ name = "x.test", kind = "suffix", backend = "edge", cert = "a" }, ` +
 			`{ name = "y.test", kind = "suffix", backend = "edge", cert = "a" }`), "cert"},
 		{"production = [" + ok + "]\ndev = [" + ok + "]\n", "twice"},
+		{line(`{ name = "r.test", kind = "remote", backend = "edge", cert = "r" }`), "backend"},
+		{line(`{ name = "r.test", kind = "remote" }`), "cert"},
+		{line(`{ name = "r.test", kind = "remote", cert = "staging" }`), "cert"},
+		{line(`{ name = "x.test", kind = "suffix", backend = "edge", cert = "a" }, ` +
+			`{ name = "r.test", kind = "remote", cert = "a" }`), "cert"},
+		{line(`{ name = "r.test", kind = "remote", cert = "r" }, ` +
+			`{ name = "r.test", kind = "remote", cert = "s" }`), "twice"},
+		{line(`{ name = "r.test", kind = "exact", backend = "edge" }, ` +
+			`{ name = "r.test", kind = "remote", cert = "r" }`), "r.test"},
+		{line(`{ name = "r.test", kind = "remote", cert = "r" }, ` +
+			`{ name = "r.test", kind = "suffix", backend = "edge", cert = "s" }`), "r.test"},
+		{"production = [" + ok + "]\ndev = [" +
+			`{ name = "r.test", kind = "remote", cert = "r" }]` + "\n", "production"},
 		{"production = []\n", "no name"},
 	} {
 		_, err := loadNames(writeTOML(t, "names.toml", tc.doc))
@@ -383,5 +407,66 @@ func TestDeployMapsCommand(t *testing.T) {
 		"--site", empty, "--out", t.TempDir())
 	if code != 1 || !strings.Contains(stderr, "ipv4") {
 		t.Errorf("an empty ipv4 exited %d with %q, want 1 naming ipv4", code, stderr)
+	}
+}
+
+func TestMapsRemoteName(t *testing.T) {
+	n, err := loadNames(repoNames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := publicName{Name: "h1.hosts.bugnet.sh", Kind: "remote", Cert: "self-h1"}
+	if !slices.Contains(n.Production, want) {
+		t.Fatalf("names.toml production lacks %+v", want)
+	}
+
+	path := writeTOML(t, "names.toml", `production = [
+  { name = "a.example.test", kind = "exact",  backend = "edge" },
+  { name = "a.example.test", kind = "suffix", backend = "edge", cert = "a" },
+  { name = "h1.hosts.example.test", kind = "remote", cert = "self-h1" },
+]
+dev = [
+  { name = "d.example.test", kind = "suffix", backend = "edge_dev", cert = "d" },
+]
+`)
+	f := rendered(t, path, "testdata/site-a.toml", false)
+	for _, name := range []string{"sni.map", "end.map", "haproxy.cfg"} {
+		if strings.Contains(f[name], "h1.hosts") {
+			t.Errorf("%s holds the remote name:\n%s", name, f[name])
+		}
+	}
+	eq(t, f["sni.map"], "# /etc/haproxy/sni.map, exact names\n"+
+		"a.example.test              edge\n")
+	eq(t, f["end.map"], "# /etc/haproxy/end.map, suffixes\n"+
+		".a.example.test             edge\n"+
+		".d.example.test             edge_dev\n")
+	certs := "\n[[certificates]]\nnames = [\"h1.hosts.example.test\"]\n" +
+		"dir = \"/var/lib/bugnet-certs/self-h1\"\n"
+	if !strings.Contains(f["certs.toml"], certs) {
+		t.Errorf("certs.toml lacks the remote name's pair:\n%s", f["certs.toml"])
+	}
+	staging := strings.Replace(certs, "bugnet-certs/", "bugnet-certs/staging/", 1)
+	if !strings.Contains(f["certs-staging.toml"], staging) {
+		t.Errorf("certs-staging.toml lacks the remote name's pair:\n%s", f["certs-staging.toml"])
+	}
+	env := f["deploy.env"]
+	for _, line := range []string{
+		"PRODUCTION_CERT_DIRS=/var/lib/bugnet-certs/a\n",
+		"REMOTE_CERT_DIRS=/var/lib/bugnet-certs/self-h1\n",
+		"DEV_CERT_DIRS=/var/lib/bugnet-certs/d\n",
+		"STAGING_CERT_DIRS=/var/lib/bugnet-certs/staging/a /var/lib/bugnet-certs/staging/self-h1 " +
+			"/var/lib/bugnet-certs/staging/d\n",
+	} {
+		if !strings.Contains(env, line) {
+			t.Errorf("deploy.env lacks %q:\n%s", line, env)
+		}
+	}
+
+	// the dev front serves no production name, so it keeps no remote pair
+	front := rendered(t, path, "testdata/site-a.toml", true)
+	if strings.Contains(front["certs.toml"], "h1.hosts") ||
+		!strings.Contains(front["deploy.env"], "REMOTE_CERT_DIRS=\n") {
+		t.Errorf("the front keeps the remote pair:\n%s\n%s", front["certs.toml"],
+			front["deploy.env"])
 	}
 }

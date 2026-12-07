@@ -224,3 +224,32 @@ func TestServersEmptyWhenNothingLands(t *testing.T) {
 func TestLongestRunUsesTheExtensionSlack(t *testing.T) {
 	eq(t, placement.LifetimeSlack, saga.LifetimeSlack)
 }
+
+// refusing is a provider whose server is full, so it admits no start
+type refusing struct{ shaped }
+
+func (refusing) Admits(provider.Size, time.Duration) bool { return false }
+
+func (refusing) DrainIn() (time.Duration, bool) { return 0, false }
+
+func TestAdmitterClosesLanding(t *testing.T) {
+	full := refusing{newShaped(t, "full", 1000, provider.Capabilities{}, size("2x2", 2, 2, 10))}
+	open := newShaped(t, "open", 1000, provider.Capabilities{}, size("2x2", 2, 2, 10))
+	reg, err := provider.NewRegistry([]provider.Provider{full, open}, provider.Features{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkgs := loadPackages(t, `{"packages": [
+		{"id": "small-10m", "resources": {"vcpu": 2, "memory_mib": 2048, "disk_gib": 10},
+			"minutes": 10}
+	]}`)
+	e := placement.New(reg, downHealth{}, nil)
+	// 10 minutes at 1,000 an hour cost 167, doubled to 334, and a full server keeps its price
+	small := []ServerPackage{{ID: "small-10m", Minutes: 10, PriceMicros: 334}}
+	eq(t, Servers(e, reg, pkgs, doubled), []Server{
+		{Provider: "full", Size: "2x2", VCPU: 2, MemoryMiB: 2048, DiskGiB: 10, User: "root",
+			Packages: small},
+		{Provider: "open", Size: "2x2", VCPU: 2, MemoryMiB: 2048, DiskGiB: 10, User: "root",
+			Available: true, Packages: small},
+	})
+}

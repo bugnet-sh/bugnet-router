@@ -45,6 +45,12 @@ func Judge(cost, paid int64, r pricing.Rule) Verdict {
 	}
 }
 
+// notional names the providers whose cost is a rate Bugnet sets itself, with no bill behind it
+var notional = map[string]bool{"self": true}
+
+// NotionalCost reports whether a provider's cost is a rate with no bill behind it (spec 6.6)
+func NotionalCost(provider string) bool { return notional[provider] }
+
 // SpansCost prices attempts that made a sandbox, a sandbox still alive running to end, and
 // incrOf giving the billing increment of a provider by name
 func SpansCost(spans []store.AttemptSpan, end time.Time, incrOf func(string) time.Duration) int64 {

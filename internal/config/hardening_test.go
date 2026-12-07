@@ -28,6 +28,7 @@ func TestHardeningDefaults(t *testing.T) {
 				"boat":  {Required: true, Allow: []string{}},
 				"lium":  {Required: true, Allow: []string{}, NoGateway: true},
 				"hf":    {Allow: []string{}},
+				"self":  {Required: true, Allow: []string{}, NoGateway: true},
 			})
 		})
 	}

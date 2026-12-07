@@ -1,0 +1,51 @@
+# The gate relay (spec 3.1, 5.2), with no rights, it reads routes from the core's socket
+# Of /var/lib/bugnet-host it sees its certificate folder alone, 0750 in group bnrelay (R37)
+[Unit]
+Description=Bugnet self host gate relay
+Requires=bugnet-host-relay.socket
+After=bugnet-host-relay.socket bugnet-host.service
+
+[Service]
+ExecStart=/opt/bugnet/host/current/bugnet-host relay -cert-dir /var/lib/bugnet-host/relay
+User=bnrelay
+Group=bnrelay
+TemporaryFileSystem=/var/lib/bugnet-host:ro
+BindReadOnlyPaths=/var/lib/bugnet-host/relay
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+PrivateUsers=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+UMask=0077
+RestrictAddressFamilies=AF_INET AF_UNIX
+MemoryMax=256M
+OOMScoreAdjust=-900
+LimitNOFILE=65536
+LimitCORE=0
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
