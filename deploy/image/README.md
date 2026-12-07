@@ -107,7 +107,8 @@ image, so nothing from the image runs on the server outside a jailed VM:
    `127.0.1.1 bugnet`, links `/sbin/bugnet-init` to `bugnet-run`, deletes the SSH host keys and
    `random-seed`, empties `/etc/machine-id`, leaves `/tmp` empty and 1777, and rewrites the
    manifest with target `self`.
-2. It scans the result as `build.sh` scans every image, exports the tree and extracts it as root.
+2. It scans the result as `build.sh` scans every image, exports the tree and extracts it as root
+   with every owner, mode and file capability.
    A container mounts its own resolver, name and hosts, so `setup-image.sh self-etc` writes the
    three files into the tree again, and the tree is checked for every item of step 1.
 3. `mke2fs -t ext4 -d <tree>` makes the base, gzip compresses it, and `oras` (pinned by
@@ -117,14 +118,21 @@ image, so nothing from the image runs on the server outside a jailed VM:
    `self.kernel_sha256`, the guest kernel of `deploy/host/pins.conf` the templates must boot.
 
 On the server, `scripts/image.sh build self --channel C` runs over admin SSH: `bugnet-hostctl
-image pull` fetches the blob by its digest as `bnimage`, checks both SHA-256 and stores the base
-read-only, then `bugnet-hostctl template build` boots each size from it with no network and
-snapshots it. The record's `self.templates` gains each size's memory and non-zero bytes.
+image pull` fetches the blob by its digest as `bnimage` and checks both SHA-256, the core copies
+the base into a read-only file of root's while it hashes it again, then `bugnet-hostctl template
+build` boots each size from it with no network and snapshots it. One pull runs at a time. The
+record's `self.templates` gains each size's memory and non-zero bytes.
 `scripts/image.sh check self` clones each template twice and fails when two clones read the same
 random bytes, machine id, boot id or host key, or when a clone's `/tmp`, hostname or hosts line is
 wrong. `scripts/image.sh retire self --version V` removes a version's templates once no create
 uses them, and its base once no VM of the version is left. `BUGNET_SELF_SSH` holds the ssh
-arguments, `-i ~/.ssh/bugnet_sandbox -o BatchMode=yes bugnet@62.210.129.131` by default.
+arguments, `-i ~/.ssh/bugnet_sandbox -o BatchMode=yes bugnet@62.210.129.131` by default, and
+`--dry-run` prints each command for the server instead of running it.
+
+A snapshot loads only on the Firecracker that took it, so each template records its Firecracker
+version and the server takes only templates of the Firecracker it runs. After a Firecracker
+upgrade the version's templates read not ready until they are built again, which needs the
+version retired first or a new image version.
 
 ### The build record
 

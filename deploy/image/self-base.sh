@@ -86,12 +86,13 @@ run docker rm "$NAME"
 # 2. the image scan, as build.sh scans every other target
 (cd "$ROOT" && run go run ./cmd/bugnet-dev image scan --oci "$TAG")
 
-# 3. the tree, extracted as root with every owner and mode the image holds
+# 3. the tree, extracted as root with every owner, mode and file capability the image holds
 run docker create --platform linux/amd64 --network none --name "$NAME" "$TAG" /bin/true
+XATTRS=(--xattrs --xattrs-include=security.capability)
 if [ "$DRY" = 1 ]; then
-    echo "+ docker export $NAME | tar -x --numeric-owner -p -C $TREE"
+    echo "+ docker export $NAME | tar -x --numeric-owner -p ${XATTRS[*]} -C $TREE"
 else
-    docker export "$NAME" | tar -x --numeric-owner -p -C "$TREE"
+    docker export "$NAME" | tar -x --numeric-owner -p "${XATTRS[@]}" -C "$TREE"
 fi
 run docker rm "$NAME"
 # a container mounts its resolver, name and hosts, so the export holds none of finish's three
@@ -124,7 +125,10 @@ if [ "$DRY" = 1 ]; then echo "+ check_tree $TREE"; else check_tree "$TREE"; fi
 if [ "$DRY" = 1 ]; then
     echo "+ mke2fs -q -F -t ext4 -L bugnet-root -d $TREE $BASE <size>M"
 else
+    # the larger of the bytes and the blocks, so many small files' slack is counted too
     used="$(du -s -B1M --apparent-size "$TREE" | cut -f1)"
+    blocks="$(du -s -B1M "$TREE" | cut -f1)"
+    if ((blocks > used)); then used=$blocks; fi
     run mke2fs -q -F -t ext4 -L bugnet-root -d "$TREE" "$BASE" "$((used + used / 4 + 256))M"
 fi
 run rm -rf "$TREE"
