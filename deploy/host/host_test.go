@@ -1524,14 +1524,24 @@ func TestCheckHostDaemonItems(t *testing.T) {
 			t.Errorf("daemon-dirs passed with %s missing (%v):\n%s", gone, err, out)
 		}
 	}
-	// R54 and R37, check-host knows every unit ship-host installs and the relay's folder
-	src := read(t, "check-host.sh")
-	for _, u := range []string{"bugnet-host-window.service", "bugnet-host-window.timer",
-		"bugnet-host-ping.service", "bugnet-host-ping.timer", "bugnet-host-fcwatch.service",
-		"bugnet-host-fcwatch.timer", `"$state/relay 750 root:bnrelay"`,
-		`"$root$state/images"`, `!= '711 root:root'`} {
-		if !strings.Contains(src, u) {
-			t.Errorf("check-host.sh does not check %s", u)
+	// R54, the images folder must be 0711 root's, read by its mode, not by the script's text
+	for mode, want := range map[string]string{"711 root:root": "ok daemon-dirs",
+		"755 root:root": "/var/lib/bugnet-host/images is 755 root:root, want 711 root:root"} {
+		out, _ = checkHost(t, fixture(t, shipped), map[string]string{"stat": `echo "` + mode +
+			`"`}, "daemon-dirs")
+		if !strings.Contains(out, want) {
+			t.Errorf("daemon-dirs with images at %s lacks %q:\n%s", mode, want, out)
+		}
+	}
+	// R37, the relay's folder must be 0750 root:bnrelay
+	for relay, want := range map[string]string{"750 root:bnrelay": "ok state-dirs",
+		"750 root:bugnet-host": "/var/lib/bugnet-host/relay is 750 root:bugnet-host, want " +
+			"750 root:bnrelay"} {
+		st := `case "$3" in */relay) echo "` + relay + `";; */keys) echo "700 root:root";; ` +
+			`*/logs) echo "750 bnlogs:bnlogs";; *) echo "750 root:bugnet-host";; esac`
+		out, _ = checkHost(t, fixture(t, nil), map[string]string{"stat": st}, "state-dirs")
+		if !strings.Contains(out, want) {
+			t.Errorf("state-dirs with the relay at %s lacks %q:\n%s", relay, want, out)
 		}
 	}
 }
