@@ -512,8 +512,11 @@ func rowSESS3(t *testing.T, s *stack) {
 	if code, _ := s.page(t, "DELETE", link); code != http.StatusNoContent {
 		t.Fatalf("live: delete answered %d", code)
 	}
-	if code, _ := s.page(t, "POST", link); code != http.StatusNotFound {
-		t.Fatalf("live: the deleted link answered %d", code)
+	// a closed record reads expired until the hourly session_expiry job removes it (SP 6.4)
+	code, body := s.page(t, "POST", link)
+	var v pageView
+	if code != http.StatusOK || json.Unmarshal(body, &v) != nil || v.State != "expired" {
+		t.Fatalf("live: the deleted link answered %d %s, want 200 and expired", code, body)
 	}
 	eq(t, s.jobStreams(t, jobID), 0)
 }
