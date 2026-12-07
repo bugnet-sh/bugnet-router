@@ -52,9 +52,8 @@ const (
 	rateSlack = 1.05
 	// logCap is what a VM's two log files hold together at most (spec 3.9)
 	logCap = 256 << 10
-	// reclaimBelowKiB is the MemAvailable reclaim starts under, reclaimWithin how soon it ends one
-	reclaimBelowKiB = 1024 << 10
-	reclaimWithin   = 2 * time.Second
+	// reclaimWithin is how soon reclaim ends a VM once the host's free memory is under its line
+	reclaimWithin = 2 * time.Second
 	// wakeMost bounds how much longer a call to a paused VM takes than one to a running VM
 	wakeMost = 50 * time.Millisecond
 	// timerLate bounds how late a guest timer that fell due in a pause runs
@@ -1869,8 +1868,9 @@ func TestSELF21(t *testing.T) {
 		t.Cleanup(func() {
 			cctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
+			// the row stops the guard timer itself once it passed, so a gone timer is fine here
 			if _, err := r.h.run(cctx, "sudo -n systemctl start bugnet-host && "+
-				"sudo -n systemctl stop bugnet-self21-start.timer"); err != nil {
+				"{ sudo -n systemctl stop bugnet-self21-start.timer 2>/dev/null || true; }"); err != nil {
 				t.Errorf("start the core again: %v", err)
 			}
 		})
@@ -1937,8 +1937,15 @@ func (h host) oomKills(ctx context.Context, t *testing.T) int64 {
 func TestSELF22(t *testing.T) {
 	r := newRig(t)
 	ctx := rowCtx(t, time.Hour)
-	needVMs(ctx, t, r.h, 3)
+	cfg := needVMs(ctx, t, r.h, 3)
 	quiet(ctx, t, r.h)
+	// reclaim reads MemAvailable less the templates' kept page cache (R26), the budget less too
+	a := cfg.Admission
+	total := atoi64(t, r.h.must(ctx, t, `awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo`))
+	tpl := min(max(total-a.HostFloorMiB-r.fresh(ctx, t).GetBudgetMib(), 0), a.TemplateBudgetMiB)
+	lineKiB := (a.ReclaimBelowMiB + tpl) << 10
+	t.Logf("reclaim starts once MemAvailable is under %d MiB, %d of it the templates", lineKiB>>10,
+		tpl)
 	units, ooms := r.h.units(ctx, t), r.h.oomKills(ctx, t)
 	w := r.h.start(ctx, t, memWatch)
 	const size = "4x8"
@@ -1982,9 +1989,9 @@ func TestSELF22(t *testing.T) {
 	// reclaim goes on every 2 s until MemAvailable is back at the floor, so it settles first
 	pause(ctx, t, 15*time.Second)
 	samples := w.stop()
-	under, ok := firstUnder(t, samples, reclaimBelowKiB)
+	under, ok := firstUnder(t, samples, lineKiB)
 	if !ok {
-		t.Fatal("MemAvailable never read under 1,024 MiB while a VM was reclaimed")
+		t.Fatalf("MemAvailable never read under %d MiB while a VM was reclaimed", lineKiB>>10)
 	}
 	var gone []int
 	for i, ref := range refs {
@@ -2004,8 +2011,8 @@ func TestSELF22(t *testing.T) {
 		t.Errorf("the newest VM %s was not the one reclaimed, %v were", refs[newest].ID, gone)
 	} else if took := r.record(ctx, t, refs[newest]).EndedAt.Sub(under); took > reclaimWithin+
 		200*time.Millisecond {
-		t.Errorf("the newest VM ended %v after MemAvailable fell under 1,024 MiB, want "+
-			"within %v", took, reclaimWithin)
+		t.Errorf("the newest VM ended %v after MemAvailable fell under %d MiB, want "+
+			"within %v", took, lineKiB>>10, reclaimWithin)
 	}
 	if slices.Contains(gone, 0) {
 		t.Errorf("the oldest VM %s was reclaimed", refs[0].ID)

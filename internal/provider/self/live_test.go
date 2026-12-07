@@ -387,10 +387,13 @@ type hostConfig struct {
 		MaxVMs     int    `toml:"max_vms"`
 	} `toml:"identities"`
 	Admission struct {
-		ShareTemplate    bool   `toml:"share_template"`
-		StartLinePercent int    `toml:"start_line_percent"`
-		IdleAfter        string `toml:"idle_after"`
-		MaxVMs           int    `toml:"max_vms"`
+		ShareTemplate     bool   `toml:"share_template"`
+		StartLinePercent  int    `toml:"start_line_percent"`
+		IdleAfter         string `toml:"idle_after"`
+		MaxVMs            int    `toml:"max_vms"`
+		HostFloorMiB      int64  `toml:"host_floor_mib"`
+		ReclaimBelowMiB   int64  `toml:"reclaim_below_mib"`
+		TemplateBudgetMiB int64  `toml:"template_budget_mib"`
 	} `toml:"admission"`
 	Network struct {
 		Interface   string `toml:"interface"`
