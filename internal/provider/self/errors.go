@@ -83,7 +83,7 @@ func refusal(code hostv1.RefusalCode, eff effect, err error) *provider.Error {
 	switch code {
 	case hostv1.RefusalCode_REFUSAL_CODE_NO_ROOM, hostv1.RefusalCode_REFUSAL_CODE_CORDONED,
 		hostv1.RefusalCode_REFUSAL_CODE_TEMPLATE_MISSING:
-		e.Code, e.CanFailOver, e.Unmade = provider.CodeCapacity, true, true
+		e.Code, e.CanFailOver, e.Unmade, e.Admission = provider.CodeCapacity, true, true, true
 	case hostv1.RefusalCode_REFUSAL_CODE_NOT_FOUND:
 		e.Code = provider.CodeNotFound
 	case hostv1.RefusalCode_REFUSAL_CODE_INVALID:

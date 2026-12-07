@@ -443,7 +443,8 @@ func TestNoHeartbeatOnSkew(t *testing.T) {
 	// Admission adds half the round trip to the skew, so a slow read in step sends no GET either
 	for _, s := range [][2]time.Duration{
 		{3 * time.Second, 0}, {2*time.Second + time.Millisecond, 0},
-		{100 * time.Millisecond, 2100 * time.Millisecond}, {time.Second, time.Second + 1},
+		{0, 2100 * time.Millisecond}, {100 * time.Millisecond, 2100 * time.Millisecond},
+		{time.Second, time.Second + 1},
 	} {
 		r := good(c.Now())
 		r.Skew, r.Slack = s[0], s[1]

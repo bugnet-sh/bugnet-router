@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"regexp"
 	"slices"
 	"time"
@@ -92,9 +94,20 @@ func (f selfFile) read(d selfFile) (Self, error) {
 		VCPUHourPriceMicros: f.VCPUHourPriceMicros, GiBHourPriceMicros: f.GiBHourPriceMicros,
 		MinOrderMicros: f.MinOrderMicros, CertDir: cmp.Or(f.CertDir, d.CertDir),
 	}
+	if !f.HardenRequired {
+		return Self{}, errors.New("self.harden_required must stay true, so a VM whose harden " +
+			"fails never serves and the order goes to the next provider")
+	}
+	if !f.HardenNoGateway {
+		return Self{}, errors.New("self.harden_no_gateway must stay true, a VM's gateway is the " +
+			"host, whose services a renter must not reach")
+	}
 	if s.Addr != "" && !isHostPort(s.Addr) {
 		return Self{}, errors.New("self.addr must be host:port with a port from 1 to 65535, " +
 			"such as 62.210.129.131:7443")
+	}
+	if err := checkSelfAllow(f.HardenAllow, s.Addr); err != nil {
+		return Self{}, err
 	}
 	for _, h := range []struct{ key, name string }{
 		{"self.server_name", s.ServerName}, {"self.gate_host", s.GateHost},
@@ -134,6 +147,37 @@ func (f selfFile) read(d selfFile) (Self, error) {
 		s.Sizes = append(s.Sizes, z)
 	}
 	return s, nil
+}
+
+// selfGatewayRange holds a VM's gateway, the host end of its tap at 169.254.0.22 (spec 3.7)
+var selfGatewayRange = netip.MustParsePrefix("169.254.0.0/16")
+
+// selfSlotRange holds every slot's veth pair, whose even end is an address of the host (spec 3.7)
+var selfSlotRange = netip.MustParsePrefix("10.12.0.0/16")
+
+// checkSelfAllow refuses an entry reaching the host, as harden accepts every allow before any block
+func checkSelfAllow(allow []string, addr string) error {
+	closed := []netip.Prefix{selfGatewayRange, selfSlotRange}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		if a, err := netip.ParseAddr(host); err == nil {
+			a = a.WithZone("").Unmap()
+			closed = append(closed, netip.PrefixFrom(a, a.BitLen()))
+		}
+	}
+	for i, e := range allow {
+		// prefixes names an entry that is not an address or a CIDR
+		p, ok := parsePrefix(e)
+		if !ok {
+			continue
+		}
+		for _, c := range closed {
+			if p.Overlaps(c) {
+				return fmt.Errorf("self.harden_allow entry %d overlaps %s, where a VM reaches "+
+					"the host, whose services a renter must not reach", i+1, c)
+			}
+		}
+	}
+	return nil
 }
 
 // checkSelfSize checks self.sizes entry i against the entries before it

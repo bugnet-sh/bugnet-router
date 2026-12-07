@@ -123,6 +123,10 @@ func TestRefusalsAreNotFailures(t *testing.T) {
 		{"rate limit", &provider.Error{
 			Code: provider.CodeRateLimited, CanFailOver: true, Err: errors.New("slow"),
 		}},
+		{"admission", &provider.Error{
+			Code: provider.CodeCapacity, CanFailOver: true, Unmade: true, Admission: true,
+			Err: errors.New("no room"),
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var aCalls atomic.Int64
@@ -144,6 +148,35 @@ func TestRefusalsAreNotFailures(t *testing.T) {
 				t.Fatalf("a was asked %d times, want every order to try it", aCalls.Load())
 			}
 		})
+	}
+}
+
+func TestAdmissionRefusalsLeaveTheOnlyProviderOpen(t *testing.T) {
+	var aCalls atomic.Int64
+	a := newLocal(t, local.Options{Name: "a", CreateHook: func(int, provider.CreateRequest) error {
+		// The first three starts meet a full server, then a sandbox ends and room frees
+		if aCalls.Add(1) <= 3 {
+			return &provider.Error{
+				Code: provider.CodeCapacity, CanFailOver: true, Unmade: true, Admission: true,
+				Err: errors.New("no room"),
+			}
+		}
+		return nil
+	}})
+	var tracker *placement.Tracker
+	e := newEnvWith(t, func(d *saga.Deps) { tracker = d.Tracker }, a)
+	for i := range 3 {
+		p, _ := e.place(t, "order-"+string(rune('a'+i)))
+		if p.State != "failed" || !p.Refundable {
+			t.Fatalf("order %d %+v, want a refundable failure", i, p)
+		}
+	}
+	if !tracker.Healthy("a") {
+		t.Fatal("three admission refusals closed the only provider's breaker")
+	}
+	if p, _ := e.placeReady(t, "order-d"); p.Provider != "a" || aCalls.Load() != 4 {
+		t.Fatalf("the next order placed on %q after %d creates, want a after 4", p.Provider,
+			aCalls.Load())
 	}
 }
 

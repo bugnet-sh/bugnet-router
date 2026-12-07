@@ -2129,6 +2129,20 @@ create of the attempt had an unknown outcome. Every other refused create, a Boat
 included, costs as above. A Lium refusal caused only by the order's cap
 (`provider.Error.PriceCapped`) does not count against Lium's health.
 
+A placement left `placing` by a router that went away (a router-api that exited before its
+placings ended) is failed by router-worker's watch, which then sweeps its sandboxes from every
+provider in `providers` and from the provider of each of its attempts that `providers` no longer
+lists, when the installed settings can still build that adapter (boat, boxd and e2b need only
+their key in the environment, and an e2b built so asks for no templates). router-worker builds
+such an adapter once, on first need, and keeps it until it exits. When it cannot build one, it
+logs `cannot sweep a provider out of providers` for each attempt there whose sandbox it has not
+destroyed, a refused create included: no attempt row records `provider.Error.Unmade`, and a
+refusal may follow an earlier try of the same create that made a sandbox and lost its answer. The
+line names the placement, the provider, the attempt's sandbox id (empty when the create never
+answered, the `placement` label still finds it), its state and its error code, so a person can
+judge, and that person deletes the sandbox by hand. So a dropped provider's key stays in the
+environment until its placements have ended.
+
 - `local` runs sandboxes as host directories and processes, for tests and development only.
 - `boxd` runs isolated boxd machines, with `BOXD_API_KEY`, `boxd.region` and `boxd.endpoint`.
   Every machine's public default proxy is pinned to the gate port 29417 before the router uses
@@ -2238,7 +2252,7 @@ One connection carries every call, with a ping after 30 s idle.
 | `max_lifetime` | `24h7m` | The longest a placement may run with its extensions, 24 hours of paid time, the 5-minute slack and 2 minutes of boot |
 | `max_concurrent`, `creates_per_second`, `ops_per_second` | 512, 2, 20 | The count cap, the create bucket and the user operation bucket; the daemon's memory admission is the real gate |
 | `ready_timeout` | `60s` | As every provider's |
-| `harden_required`, `harden_no_gateway`, `harden_allow` | true, true, none | The VM's gateway is the host, so harden blocks it too |
+| `harden_required`, `harden_no_gateway`, `harden_allow` | true, true, none | The VM's gateway is the host, so harden blocks it too, and `harden_allow` takes nothing in `169.254.0.0/16`, in the slots' `10.12.0.0/16` or at `addr`'s address |
 | `cert_dir` | `/var/lib/bugnet-certs/self-h1` | The gate relay's pair `bugnet-certs` keeps, `fullchain.pem` and `key.pem`, which `router-worker` sends the daemon |
 
 `[images.self] version` is the image whose templates the daemon restores. It takes no `ref` or
@@ -2264,15 +2278,24 @@ destroy, and a quote on it reads unavailable while the newest reading is over 30
 clocks differ by over 2 s with half the round trip added, the daemon is cordoned, the size's
 template is not ready or the size does not fit under the daemon's start line, or a `drain_by` ahead
 falls before the package's minutes, the hold and the lifetime slack have run from now. A `drain_by`
-ahead also caps every extension (`MaxUntiler`); one in the past is ignored. `ReadLimits` answers the
-daemon's `max_vms` and every VM on the server, dev VMs included.
+ahead also caps every extension (`MaxUntiler`); one in the past is ignored. The advertised
+`max_window_minutes` ends by a `drain_by` ahead less the lifetime slack (`Admitter.DrainIn`), so
+every window advertised quotes available and none past the drain is offered. Admission and the
+`self_window` heartbeat read the clocks through one helper, `self.ClockOf`. `ReadLimits` answers
+the daemon's `max_vms` and every VM on the server, dev VMs included.
 
 `self` uploads bugnet-run (a baked runner that matches costs one ping), runs one sandbox per key,
 runs commands as root, has no GPU, and takes its lifetime from `self.max_lifetime`. `PrepareGate`
 asks the daemon for a route token, stored sealed as `_token`, and the gate route is
 `https://<gate_host>` with the headers `Bugnet-Vm` and `Bugnet-Route-Token`, so `previews.providers`
 may list `self`. Every sandbox gets the Bugnet CA, and harden blocks every deny range inside the VM
-too, behind the host's own rules.
+too, behind the host's own rules. The settings refuse `self` where it cannot serve: in
+`ssh.providers` (no SSH until its live SSH rows pass), in `hooks.providers` (the daemon sends no
+webhooks), in a `[[pools.pool]]` or `reserve.speculative_providers` (a VM made before payment holds
+memory the server sells to paid starts), with `self.harden_required` or `self.harden_no_gateway`
+false, and with a `self.harden_allow` entry that overlaps `169.254.0.0/16`, where a VM's gateway
+sits, `10.12.0.0/16`, where each slot's veth pair ends on the host, or the address `self.addr`
+names, since harden accepts every allowed range before any block.
 
 The daemon's refusals map to these codes:
 
@@ -2304,18 +2327,19 @@ On the VPS only the worker's unit reads that directory, through the `bugnet-cert
 
 `self_window` runs every minute on the adapter's newest `Host` reading. A reading is good when it
 reached the daemon in the last 30 s, the two clocks differ by at most 2 s with half the round trip
-added (the bound admission uses, so a slow read that stops every start stops the beat too), and the
-daemon is not cordoned or is cordoned only for its patch window. After a good reading the worker
-sends a GET to `SELF_HEARTBEAT_URL`, at most once in 50 s, so the outside check pages once the
-daemon is down, cordoned for a problem or out of step with the router's clock. While the daemon is
-cordoned with reason `window` (spec 8.5), the job ends each ready `self` placement as an `operator`
-end that refunds its unused time, actor `router`, evidence source `self_window`, 8 at a time; what
-one run cannot end, the next ends.
+added (admission's own rule, `self.ClockOf`, so a slow read that stops every start stops the beat
+too), and the daemon is not cordoned or is cordoned only for its patch window. After a good
+reading the worker sends a GET to `SELF_HEARTBEAT_URL`, at most once in 50 s, so the outside check
+pages once the daemon is down, cordoned for a problem or out of step with the router's clock.
+While the daemon is cordoned with reason `window` (spec 8.5), the job ends each ready `self`
+placement as an `operator` end that refunds its unused time, actor `router`, evidence source
+`self_window`, 8 at a time; what one run cannot end, the next ends.
 
 `/monitor` on `router-worker` shows each of the daemon's problem lines as `self <line>`, `self
-clock skew <d>` while the skew with half the round trip added passes 2 s, followed by `, round trip
-<d>` when the read took time, which is the router's line since the server's clock may be the right
-one, and `self host not reached for <n> s` once a minute passes with no new reading.
+clock skew <d>` while the skew alone passes 2 s, which is the router's line since the server's
+clock may be the right one, `self clock unsure` while the skew is within 2 s and only half the
+round trip carries it past (starts stop all the same), and `self host not reached for <n> s` once
+a minute passes with no new reading.
 
 ### Limits and account standing
 
@@ -2609,20 +2633,20 @@ signal out, since it ended nothing.
   `ready` placement (with the alert), and an `ERROR` whose message holds a word of
   `abuse.hf_platform_words` (empty by default) are `provider_failed`. Any other `ERROR` or end,
   `completed` among them, is `sandbox_exited`, since PID 1 exits at root's hand.
-- `self` reads the daemon's end reason. `guest_exit` (a guest reboot or panic) is
-  `sandbox_exited`, and so is `lifetime` unless the VM ended before the deadline, by the router's
-  clock or by the reading's `Since`. Then it is `provider_failed` with `Outage`, as are
-  `host_reboot`, `daemon_lost`, `create_failed`, `disk_failed`, a gone VM with no reason and a
-  `destroyed` VM of a `ready` placement (with the alert). `memory_reclaim` and `host_oom` add
-  `FullRefund`. `vmm_crash` and `oom` are `provider_failed`, with `Outage` only under
-  `abuse.self_crash_outage` (default false), since a guest can cause both. The detector's
-  `abuse_scan`, `abuse_flood`, `abuse_mining` and `abuse_spoof` take `abuse.self_abuse` (default
-  `control_lost`), and a VM degraded past `degraded_grace` takes `abuse.self_degraded` (default
-  `provider_failed`). A reason the router does not know is `provider_failed`. `Outage` marks
-  Bugnet's own server as the cause and `FullRefund` asks for every order back. Only `self` rows set
-  them, and `Reconcile` passes both, with the reading's `Since` as `DiedAt`, into `saga.End` (see
-  Ending a placement for a reason). An outage verdict also acts on a placement ending for its
-  deadline when the VM died before it.
+- `self` reads the daemon's end reason. `guest_exit` (a guest reboot, panic, power-off, halt or
+  sysrq `o`, each of which ends the VMM with exit 0) is `sandbox_exited`, and so is `lifetime`
+  unless the VM ended before the deadline, by the router's clock or by the reading's `Since`. Then
+  it is `provider_failed` with `Outage`, as are `host_reboot`, `daemon_lost`, `create_failed`,
+  `disk_failed`, a gone VM with no reason and a `destroyed` VM of a `ready` placement (with the
+  alert). `memory_reclaim` and `host_oom` add `FullRefund`. `vmm_crash` and `oom` are
+  `provider_failed`, with `Outage` only under `abuse.self_crash_outage` (default false), since a
+  guest can cause both. The detector's `abuse_scan`, `abuse_flood`, `abuse_mining` and `abuse_spoof`
+  take `abuse.self_abuse` (default `control_lost`), and a VM degraded past `degraded_grace` takes
+  `abuse.self_degraded` (default `provider_failed`). A reason the router does not know is
+  `provider_failed`. `Outage` marks Bugnet's own server as the cause and `FullRefund` asks for every
+  order back. Only `self` rows set them, and `Reconcile` passes both, with the reading's `Since` as
+  `DiedAt`, into `saga.End` (see Ending a placement for a reason). An outage verdict also acts on a
+  placement ending for its deadline when the VM died before it.
 - A verdict with `CheckAccount` (a Lium stop, `insufficient_balance` or `dispute_block`, HF's four
   account cancel reasons), like any `abuse` verdict, inserts `account_check{provider}` at once,
   also when the placement is already terminating. The account checker then records the block.

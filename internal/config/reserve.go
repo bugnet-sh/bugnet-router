@@ -177,6 +177,9 @@ func (f reserveFile) read(d reserveFile) (Reserve, error) {
 		case gpuProviders[name]:
 			return Reserve{}, fmt.Errorf("reserve.speculative_providers cannot list %s, no GPU "+
 				"sandbox starts before payment", name)
+		case name == "self":
+			return Reserve{}, fmt.Errorf("reserve.speculative_providers cannot list self, a VM " +
+				"made before payment would hold memory the server sells to paid starts")
 		case !knownProviders[name]:
 			return Reserve{}, fmt.Errorf(
 				"reserve.speculative_providers lists %q, which is not a provider, use one of %s",

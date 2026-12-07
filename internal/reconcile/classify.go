@@ -245,6 +245,7 @@ var selfOutageEnds = []string{"host_reboot", "daemon_lost", "create_failed", "di
 // selfDetectorEnds are the ends of the daemon's detector, fed by counters guest root cannot touch
 var selfDetectorEnds = []string{"abuse_scan", "abuse_flood", "abuse_mining", "abuse_spoof"}
 
+// self classes the daemon's 15 end reasons, which TestSelfEndsAreTheDaemons ties to its records
 func self(st provider.Status, p Live, now time.Time, r Rules) Verdict {
 	switch st.State {
 	case provider.StateDegraded:
@@ -256,7 +257,7 @@ func self(st provider.Status, p Live, now time.Time, r Rules) Verdict {
 	outage := Verdict{Class: ClassProviderFailed, Outage: true}
 	switch k := st.KillReason; {
 	case k == "guest_exit":
-		// A guest reboot or panic ends the VMM with exit 0, and users are root
+		// A guest reboot, panic, power-off, halt or sysrq o exits the VMM with 0, in root's hands
 		return Verdict{Class: ClassSandboxExited}
 	case k == "lifetime" && beforeDeadline(p, endedAt(st, now)):
 		// The lifetime runs past the deadline, so the daemon's clock or record was wrong

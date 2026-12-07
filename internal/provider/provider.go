@@ -251,6 +251,8 @@ type StartCoster interface {
 // Admitter is a provider that knows whether a start of size fits now and may live for life
 type Admitter interface {
 	Admits(size Size, life time.Duration) bool
+	// DrainIn is how long until the provider drains, above 0, the most life Admits grants
+	DrainIn() (time.Duration, bool)
 }
 
 // MinPricer is a provider whose every start, window and extension costs at least a floor
@@ -272,7 +274,7 @@ type HostReport struct {
 	Skew time.Duration
 	// Slack is how far off Skew may be, half the round trip of the reading
 	Slack time.Duration
-	// MaxSkew is the most Skew plus Slack the provider starts sandboxes under
+	// MaxSkew is the most Skew plus Slack the provider starts sandboxes under, a Slack below 0 as 0
 	MaxSkew time.Duration
 }
 

@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +36,9 @@ import (
 	hostv1 "github.com/bugnet-sh/bugnet-proto/gen/go/bugnet/host/v1"
 	"github.com/bugnet-sh/bugnet-proto/gen/go/bugnet/host/v1/hostv1connect"
 
+	"github.com/bugnet-sh/bugnet-router/internal/catalog"
+	"github.com/bugnet-sh/bugnet-router/internal/placement"
+	"github.com/bugnet-sh/bugnet-router/internal/pricing"
 	"github.com/bugnet-sh/bugnet-router/internal/provider"
 	"github.com/bugnet-sh/bugnet-router/internal/provider/contract"
 	"github.com/bugnet-sh/bugnet-router/internal/store"
@@ -301,6 +305,11 @@ func TestErrorMap(t *testing.T) {
 			Labels: ownedLabels, Lifetime: 15 * time.Minute,
 		})
 		requireError(t, c.name+" on CreateVM", err, c.code, c.failOver, c.unmade)
+		// Only the daemon's admission refusals stay out of the router's breaker
+		admission := c.code == provider.CodeCapacity
+		if e, _ := provider.AsError(err); e.Admission != admission {
+			t.Fatalf("%s: Admission %v, want %v", c.name, e.Admission, admission)
+		}
 		if n := f.count("CreateVM"); n != i+1 {
 			t.Fatalf("%s: the fake saw %d creates, want %d", c.name, n, i+1)
 		}
@@ -610,6 +619,75 @@ func TestExecSendsCwdAndEnv(t *testing.T) {
 	}
 	if code, err := stream.Wait(); code != 0 || err != nil {
 		t.Errorf("Wait gave %d, %v", code, err)
+	}
+}
+
+func TestExecLongArgvExact(t *testing.T) {
+	f := newFakeHost(t)
+	p := f.provider(t, pollOff())
+	ref := mustCreate(t, p, "key-long")
+	dir := t.TempDir()
+	var b strings.Builder
+	for b.Len() < 100_000 {
+		b.WriteString("it's \"quoted\" \\ $HOME `id` && <in >out é ✓ '' \n\t")
+	}
+	word := b.String()
+	short := []string{"sh", "-c", `printf '%s' "$1"`, "sh", "short"}
+	nul := "a\x00b" + strings.Repeat("x", inlineExecJSON)
+	for _, c := range []struct {
+		argv    []string
+		want    string
+		spilled bool
+		refused bool
+	}{
+		{short, "short", false, false},
+		{[]string{"sh", "-c", `printf '%s|%s|%s' "$(pwd -P)" "$GREETING" "$1"`, "sh", word},
+			"|hi|" + word, true, false},
+		{[]string{"sh", "-c", "printf '%s' '" + strings.ReplaceAll(word, "'", `'\''`) + "'"},
+			word, true, false},
+		// A long word holding NUL goes whole, to be refused as a short one is
+		{[]string{"sh", "-c", `printf '%s' "$1"`, "sh", nul}, "", false, true},
+	} {
+		f.mu.Lock()
+		writes := f.calls["WriteFile"]
+		f.mu.Unlock()
+		stream, err := p.Exec(t.Context(), ref, provider.ExecSpec{
+			Argv: c.argv, Cwd: dir, Env: map[string]string{"GREETING": "hi"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(stream)
+		code, werr := stream.Wait()
+		_ = stream.Close()
+		want := c.want
+		if strings.HasPrefix(want, "|") {
+			resolved, _ := filepath.EvalSymlinks(dir)
+			want = resolved + want
+		}
+		if c.refused {
+			requireError(t, "a long exec holding NUL", err, provider.CodeInvalid, false, false)
+		} else if err != nil || werr != nil || code != 0 || string(got) != want {
+			t.Fatalf("an exec of %d argv bytes gave %d bytes, exit %d, %v, %v, want %d bytes",
+				len(strings.Join(c.argv, "")), len(got), code, err, werr, len(want))
+		}
+		f.mu.Lock()
+		sent := f.execs[len(f.execs)-1]
+		wrote := f.calls["WriteFile"] - writes
+		f.mu.Unlock()
+		if spilled := !slices.Equal(sent, c.argv); spilled != c.spilled ||
+			(wrote != 0) != c.spilled {
+			t.Fatalf("the daemon got %d words and %d writes, spilled %v, want spilled %v",
+				len(sent), wrote, spilled, c.spilled)
+		}
+		if c.spilled && (len(sent) != 2 || sent[0] != "/bin/sh" ||
+			!strings.HasPrefix(sent[1], spillDir+"/")) {
+			t.Fatalf("a spilled exec ran %q", sent)
+		}
+	}
+	if left, err := os.ReadDir(f.spills); err != nil || len(left) != 0 {
+		t.Fatalf("the spill folder holds %d files, %v, want none once each script ran", len(left),
+			err)
 	}
 }
 
@@ -940,10 +1018,35 @@ func TestAdmitsFalseOnClockSkew(t *testing.T) {
 			t.Errorf("skew %s over a %s call: HostReport gave skew %s slack %s, %v",
 				s.skew, s.trip, r.Skew, r.Slack, ok)
 		}
-		// The report's bound is the one admission uses, so the worker's heartbeat agrees with it
-		if within := r.Skew+r.Slack <= r.MaxSkew; within != s.admits {
-			t.Errorf("skew %s over a %s call: the report's bound reads %v, Admits %v",
+		// The report read through ClockOf is the rule admission uses, as the worker reads it
+		if within := ClockOf(r.Skew, r.Slack, r.MaxSkew) == ClockInStep; within != s.admits {
+			t.Errorf("skew %s over a %s call: the report's clock reads %v, Admits %v",
 				s.skew, s.trip, within, s.admits)
+		}
+	}
+}
+
+func TestClockOf(t *testing.T) {
+	const most = 2 * time.Second
+	for _, c := range []struct {
+		skew, slack time.Duration
+		want        Clock
+	}{
+		{0, 0, ClockInStep},
+		{2 * time.Second, 0, ClockInStep},
+		{time.Second, time.Second, ClockInStep},
+		{time.Second, time.Second + 1, ClockUnsure},
+		// Clocks in step over a 4.2 s round trip cannot be told from a skew past the bound
+		{0, 2100 * time.Millisecond, ClockUnsure},
+		{100 * time.Millisecond, 2100 * time.Millisecond, ClockUnsure},
+		{2*time.Second + 1, 0, ClockSkewed},
+		{3 * time.Second, time.Millisecond, ClockSkewed},
+		// A round trip the router's clock stepped back through adds nothing and takes nothing
+		{2 * time.Second, -time.Second, ClockInStep},
+		{2*time.Second + 1, -time.Second, ClockSkewed},
+	} {
+		if got := ClockOf(c.skew, c.slack, most); got != c.want {
+			t.Errorf("skew %s slack %s gave %d, want %d", c.skew, c.slack, got, c.want)
 		}
 	}
 }
@@ -967,6 +1070,72 @@ func TestMaxUntil(t *testing.T) {
 	c.add(3*time.Hour + time.Second)
 	if at, ok := p.MaxUntil(ref); ok {
 		t.Errorf("MaxUntil past drain_by gave %s", at)
+	}
+}
+
+// healthy reads every provider healthy and fast
+type healthy struct{}
+
+func (healthy) Healthy(string) bool           { return true }
+func (healthy) ReadyP95(string) time.Duration { return 0 }
+
+func TestMaxWindowEndsByDrainBy(t *testing.T) {
+	f := newFakeHost(t)
+	c := newClock()
+	f.hostNow = c.now
+	p := f.provider(t, WithClock(c.now), pollOff())
+	reg, err := provider.NewRegistry([]provider.Provider{p}, provider.Features{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := placement.New(reg, healthy{}, nil)
+	small := catalog.Package{
+		ID: "small-10m", Resources: provider.Resources{VCPU: 2, MemoryMiB: 2048, DiskGiB: 10},
+		Minutes: 10,
+	}
+	rule := pricing.Rule{MarkupBP: 1000}
+	quotes := func(pkg catalog.Package) bool {
+		_, ok := e.Quote(placement.Inputs{Package: pkg, Rule: rule})
+		return ok
+	}
+	// longest reads the daemon and gives the longest window of small the engine advertises
+	longest := func() int {
+		t.Helper()
+		read(t, p)
+		cs, err := e.Candidates(placement.Inputs{Package: small, Rule: rule})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.MaxWindow(cs, small.Minutes, 24*60)
+	}
+	// 24h7m less the 5-minute slack holds the whole 24-hour ceiling
+	if got := longest(); got != 24*60 {
+		t.Fatalf("with no drain_by the longest window is %d, want 1440", got)
+	}
+	f.setHost(func(h *hostv1.HostResponse) {
+		h.DrainBy = timestamppb.New(c.now().Add(50 * time.Minute))
+	})
+	most := longest()
+	if most != 40 {
+		t.Fatalf("drain_by 50 minutes away advertised %d minutes, want 40", most)
+	}
+	if left, ok := p.DrainIn(); !ok || left != 50*time.Minute {
+		t.Errorf("DrainIn gave %s %v, want 50m", left, ok)
+	}
+	// Every window advertised quotes available, and the next step crosses the drain
+	for w := small.Minutes; w <= most+small.Minutes; w += small.Minutes {
+		win, _ := small.Window(w)
+		if got := quotes(win); got != (w <= most) {
+			t.Errorf("%d minutes before a drain_by 50 minutes away quote available %v", w, got)
+		}
+	}
+	// A drain_by behind the router's clock is ignored, as Admits and MaxUntil ignore it
+	c.add(50*time.Minute + time.Second)
+	if got := longest(); got != 24*60 {
+		t.Errorf("past drain_by the longest window is %d, want 1440", got)
+	}
+	if left, ok := p.DrainIn(); ok {
+		t.Errorf("DrainIn past drain_by gave %s", left)
 	}
 }
 

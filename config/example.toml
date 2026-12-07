@@ -614,9 +614,9 @@ max_concurrent = 512          # count cap, the daemon's memory admission is the 
 creates_per_second = 2
 ops_per_second = 20
 ready_timeout = "60s"
-harden_required = true
-harden_no_gateway = true      # the VM's gateway is the host
-harden_allow = []
+harden_required = true        # must stay true, a VM whose harden fails never serves
+harden_no_gateway = true      # must stay true, the VM's gateway is the host
+harden_allow = []             # nothing in 169.254.0.0/16, 10.12.0.0/16 or at addr, all the host
 cert_dir = "/var/lib/bugnet-certs/self-h1"   # the relay's pair bugnet-certs keeps, fullchain.pem
                                              # and key.pem, which router-worker sends daily
 # SELF_HEARTBEAT_URL in the environment gets a GET a minute from router-worker while the daemon

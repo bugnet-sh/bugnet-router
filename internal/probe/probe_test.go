@@ -465,6 +465,8 @@ func (f *fitted) Admits(size provider.Size, life time.Duration) bool {
 	return f.fits
 }
 
+func (f *fitted) DrainIn() (time.Duration, bool) { return 0, false }
+
 func newFitted(t *testing.T) (*rig, *fitted) {
 	t.Helper()
 	var f *fitted

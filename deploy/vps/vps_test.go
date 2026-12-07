@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -404,16 +405,16 @@ echo "${STUB_LIVE:-0}"
 	"curl":       logCall + "exit 7\n",
 }
 
-// guardRun runs cmd_deploy with the installed and the new router.toml providers given, the
-// installed file left out when installed is empty, and stops it where preflight would start
+// guardRun runs cmd_deploy on installed, next and DEPLOYED as its files and stops at preflight
 func guardRun(t *testing.T, installed, next string, vars map[string]string) (string, string,
 	error) {
 	t.Helper()
 	body := `
-etc=$T/etc keys=$T/etc/keys here=$T/bundle opt=$T/opt
+etc=$T/etc keys=$T/etc/keys here=$T/bundle opt=$T/opt deployed=$T/etc/deployed
 mkdir -p "$etc" "$here/config" "$T/bin" "$opt/router/current"
 printf '%s\n' "$NEXT" >"$here/config/router.toml"
 [[ -z $INSTALLED ]] || printf '%s\n' "$INSTALLED" >"$etc/router.toml"
+[[ -z ${DEPLOYED:-} ]] || printf '%s' "$DEPLOYED" >"$deployed"
 cp "$(command -v bugnet-dev)" "$T/bin/bugnet-dev"
 cp "$(command -v bugnet-dev)" "$opt/router/current/bugnet-dev"
 check_bin_dir() { :; }
@@ -503,6 +504,906 @@ func TestDeployGuardSkipsQueryWhenNothingDrops(t *testing.T) {
 		if log != "" {
 			t.Errorf("%s: the guard ran\n%s", name, log)
 		}
+	}
+}
+
+// fullDeploy stubs each step past the guard but install_configs, ROLL_FAILS=1 fails roll
+const fullDeploy = `
+etc=$T/etc keys=$T/etc/keys here=$T/bundle opt=$T/opt deployed=$T/etc/deployed
+drain_wait=0 uptime_file=$T/uptime
+echo '1000.00 3000.00' >"$T/uptime"
+# tick moves the clock deploy.sh reads on by $1 seconds, in check.sh too
+tick() {
+	local up idle
+	read -r up idle <"$T/uptime"
+	awk -v u="$up" -v s="$1" -v i="$idle" 'BEGIN { printf "%.2f %s\n", u + s, i }' >"$T/uptime"
+}
+export -f tick
+mkdir -p "$etc" "$here/config" "$T/bin" "$opt"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$opt/check.sh"
+chmod +x "$opt/check.sh"
+check_bin_dir() { :; }
+check_bundle() { :; }
+for f in preflight install_packages install_backup backup_database install_users \
+	install_postgres install_valkey install_binaries install_units install_haproxy \
+	install_firewall install_loopback_rule install_certs migrate flip_current restart_worker \
+	warm_names; do
+	eval "$f() { :; }"
+done
+install_configs() { cp "$here/config/router.toml" "$etc/router.toml"; }
+roll() { [[ ${ROLL_FAILS:-0} == 0 ]] || die "router-api@$version never became ready"; }
+deploy() {
+	local rc
+	printf '== %s\n' "$1" >>"$STUB_LOG"
+	set +e
+	(set -e; cmd_deploy "$1" "$T/bin")
+	rc=$?
+	set -e
+	printf '== %s ended %s: %s\n' "$1" "$rc" "$(tr '\n' ' ' <"$deployed")"
+}
+`
+
+func TestDeployGuardRemembersTheLastGoodProviders(t *testing.T) {
+	// A deploy dropping self fails after install_configs while the old router still places there
+	body := fullDeploy + `
+printf 'providers = ["boat", "self"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat self\n' >"$deployed"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+export STUB_LIVE=0 ROLL_FAILS=1
+deploy v2
+export STUB_LIVE=1 ROLL_FAILS=0
+deploy v2
+export STUB_LIVE=0
+deploy v2
+export STUB_PSQL_EXIT=2
+deploy v3
+`
+	out, log, err := deployScript(t, guardStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	var ends []string
+	for l := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(l, "== ") {
+			ends = append(ends, l)
+		}
+	}
+	want := []string{
+		// self is dropped with none live, then the roll fails, so the file keeps self
+		"== v2 ended 1: current=v1 previous=v0 providers=boat self ",
+		// the installed file lacks self now, the deployed file still names it
+		"== v2 ended 1: current=v1 previous=v0 providers=boat self ",
+		"== v2 ended 0: current=v2 previous=v1 providers=boat ",
+		// nothing is dropped from boat, so a failing psql changes nothing
+		"== v3 ended 0: current=v3 previous=v2 providers=boat ",
+	}
+	if !slices.Equal(ends, want) {
+		t.Fatalf("the four deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(ends, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	if !fromLine("self", "still has live placements: 1.").MatchString(out) {
+		t.Errorf("the retry did not name self's live placement and the line it is on:\n%s", out)
+	}
+	runs := strings.Split(log, "== ")
+	if len(runs) != 5 {
+		t.Fatalf("the log holds %d runs, want 4:\n%s", len(runs)-1, log)
+	}
+	for i, counted := range []bool{true, true, true, false} {
+		if got := strings.Contains(runs[i+1], " p=self\n"); got != counted {
+			t.Errorf("run %d counted self %v, want %v:\n%s", i+1, got, counted, runs[i+1])
+		}
+		if strings.Contains(runs[i+1], " p=boat\n") {
+			t.Errorf("run %d counted boat, which no run drops:\n%s", i+1, runs[i+1])
+		}
+	}
+
+	// A deployed file with no providers line, as an older deploy.sh writes it, reads as none
+	boat := "providers = [\"boat\"]\n"
+	out, log, err = guardRun(t, boat, boat, map[string]string{
+		"DEPLOYED": "current=v1\nprevious=v0\n", "STUB_PSQL_EXIT": "2"})
+	if err != nil || !strings.Contains(out, "preflight reached") || log != "" {
+		t.Errorf("no providers line: err %v, want the deploy to go on uncounted:\n%s\n%s", err,
+			out, log)
+	}
+	// A line the guard cannot trust refuses before any change
+	out, _, err = guardRun(t, boat, boat, map[string]string{
+		"DEPLOYED": "current=v1\nproviders=boat *\n"})
+	if err == nil || !strings.Contains(out, "cannot read providers in") ||
+		strings.Contains(out, "preflight reached") {
+		t.Errorf("an untrusted line: err %v, want a refusal:\n%s", err, out)
+	}
+}
+
+// liveStubs read T/live_<p>, STUB_LIVE_<p> and STUB_PLACING, PG_DOWN and PLACING_DOWN fail them
+var liveStubs = func() map[string]string {
+	stubs := maps.Clone(guardStubs)
+	stubs["psql"] = logCall + `sed 's/^/sql /' >>"$STUB_LOG"
+if [[ ${PG_DOWN:-0} != 0 ]]; then
+	echo "psql: could not connect to server" >&2
+	exit 2
+fi
+p=""
+for a in "$@"; do case $a in p=*) p=${a#p=} ;; esac; done
+if [[ -z $p ]]; then
+	if [[ ${PLACING_DOWN:-0} != 0 ]]; then
+		echo "psql: could not connect to server" >&2
+		exit 2
+	fi
+	echo "${STUB_PLACING:-0}"
+	exit 0
+fi
+if [[ -f $T/live_$p ]]; then
+	cat "$T/live_$p"
+	exit 0
+fi
+v="STUB_LIVE_$p"
+echo "${!v:-0}"
+`
+	return stubs
+}()
+
+// fromLine matches the guard's words on p, which the providers line names and router.toml lacks
+func fromLine(p, rest string) *regexp.Regexp {
+	return regexp.MustCompile(`deploy\.sh: provider ` + p + `, on the providers= line of ` +
+		`/\S+/etc/deployed but not in /\S+/etc/router\.toml, ` + regexp.QuoteMeta(rest))
+}
+
+// deployEnds are the lines of out that deploy prints as each run ends
+func deployEnds(out string) []string {
+	var ends []string
+	for l := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(l, "== ") {
+			ends = append(ends, l)
+		}
+	}
+	return ends
+}
+
+// TestDeployGuardKeepsWhatAFailedDeployMayServe checks the line holds what failed deploys may serve
+func TestDeployGuardKeepsWhatAFailedDeployMayServe(t *testing.T) {
+	body := fullDeploy + `
+restart_worker() { [[ ${WORKER_FAILS:-0} == 0 ]] || die "router-worker never became ready"; }
+migrate() { [[ ${MIGRATE_FAILS:-0} == 0 ]] || die "router-api migrate failed"; }
+printf '#!/usr/bin/env bash\nexit "${CHECK_FAILS:-0}"\n' >"$opt/check.sh"
+printf 'providers = ["boat", "self"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat self\n' >"$deployed"
+printf 'providers = ["boat", "boxd"]\n' >"$here/config/router.toml"
+export WORKER_FAILS=1
+deploy v2
+export WORKER_FAILS=0
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+export MIGRATE_FAILS=1
+deploy v3
+export MIGRATE_FAILS=0 STUB_LIVE_boxd=1
+deploy v3
+export STUB_LIVE_boxd=0 CHECK_FAILS=1
+deploy v3
+export CHECK_FAILS=0
+deploy v3
+printf 'providers = ["boat", "self"]\n' >"$here/config/router.toml"
+export ROLL_FAILS=1
+deploy v4
+export ROLL_FAILS=0 STUB_LIVE_self=1
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v3
+`
+	out, log, err := deployScript(t, liveStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	ends := deployEnds(out)
+	want := []string{
+		// router-api v2 serves boat and boxd, then router-worker fails
+		"== v2 ended 1: current=v1 previous=v0 providers=boat boxd self ",
+		// v3 fails at migrate after installing boat alone, router-api v2 still serving boxd
+		"== v3 ended 1: current=v1 previous=v0 providers=boat boxd self ",
+		// router-api v2 placed on boxd, so the retry refuses
+		"== v3 ended 1: current=v1 previous=v0 providers=boat boxd self ",
+		// v3 serves, but its check fails, so the line keeps every list
+		"== v3 ended 1: current=v3 previous=v1 providers=boat boxd self ",
+		"== v3 ended 0: current=v3 previous=v3 providers=boat ",
+		// v4 adds self and fails its roll, in which a new router-api may have served self
+		"== v4 ended 1: current=v3 previous=v3 providers=boat self ",
+		// going back to v3 counts self, which a router of v4 may have placed on
+		"== v3 ended 1: current=v3 previous=v3 providers=boat self ",
+	}
+	if !slices.Equal(ends, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(ends, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	// only the line names boxd at the retry, while the installed file still lists self at the end
+	for _, refusal := range []*regexp.Regexp{
+		fromLine("boxd", "still has live placements: 1."),
+		regexp.MustCompile(`config/router\.toml drops provider self, which still has live ` +
+			`placements: 1\.`),
+	} {
+		if !refusal.MatchString(out) {
+			t.Errorf("no run said %q:\n%s", refusal, out)
+		}
+	}
+	runs := strings.Split(log, "== ")[1:]
+	if len(runs) != len(want) {
+		t.Fatalf("the log holds %d runs, want %d:\n%s", len(runs), len(want), log)
+	}
+	for i, counted := range [][]string{
+		{"self"}, {"boxd", "self"}, {"boxd"}, {"boxd", "self"}, {"boxd", "self"}, {}, {"self"},
+	} {
+		for _, p := range []string{"boat", "boxd", "self"} {
+			want := slices.Contains(counted, p)
+			if got := strings.Contains(runs[i], " p="+p+"\n"); got != want {
+				t.Errorf("run %d counted %s %v, want %v:\n%s", i+1, p, got, want, runs[i])
+			}
+		}
+	}
+}
+
+// TestDeployGuardRollsBackPastABrokenDatabase rolls back past a deploy that broke Postgres
+func TestDeployGuardRollsBackPastABrokenDatabase(t *testing.T) {
+	body := fullDeploy + `
+install_postgres() {
+	say "install_postgres reached"
+	[[ ${PG_BREAKS:-0} == 0 ]] || { export PG_DOWN=1; die "postgres does not answer"; }
+	export PG_DOWN=0
+}
+printf 'providers = ["boat"]\n' >"$etc/router.toml"
+printf 'current=v3\nprevious=v2\nproviders=boat\n' >"$deployed"
+printf 'providers = ["boat", "self"]\n' >"$here/config/router.toml"
+export PG_BREAKS=1
+deploy v4
+export PG_BREAKS=0 PG_DOWN=1
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v3
+`
+	out, log, err := deployScript(t, liveStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		// no router read v4's list, so the line never took self
+		"== v4 ended 1: current=v3 previous=v2 providers=boat ",
+		// the rollback drops nothing, so it needs no database and puts Postgres back
+		"== v3 ended 0: current=v3 previous=v3 providers=boat ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	if n := strings.Count(out, "install_postgres reached"); n != 2 {
+		t.Errorf("install_postgres ran %d times, want 2:\n%s", n, out)
+	}
+	if strings.Contains(log, "psql") {
+		t.Errorf("a deploy that drops nothing counted:\n%s", log)
+	}
+}
+
+// TestDeployGuardRefusesANameBeforeAnyChange keeps a misspelt provider off the line and the server
+func TestDeployGuardRefusesANameBeforeAnyChange(t *testing.T) {
+	body := fullDeploy + `
+install_packages() { say "install_packages reached"; }
+printf 'providers = ["boat"]\n' >"$etc/router.toml"
+printf 'current=v3\nprevious=v2\nproviders=boat\n' >"$deployed"
+printf 'providers = ["boat", "Boxd"]\n' >"$here/config/router.toml"
+deploy v4
+printf '== installed %s\n' "$(tr '\n' ' ' <"$etc/router.toml")"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v3
+printf 'providers = ["boat", "boxd"]\n' >"$here/config/router.toml"
+deploy v5
+printf 'providers = ["boat", "Boxd"]\n' >"$etc/router.toml"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v6
+deploy v6
+`
+	out, log, err := deployScript(t, liveStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		"== v4 ended 1: current=v3 previous=v2 providers=boat ",
+		"== installed providers = [\"boat\"] ",
+		"== v3 ended 0: current=v3 previous=v3 providers=boat ",
+		"== v5 ended 0: current=v5 previous=v3 providers=boat boxd ",
+		// a hand-edited installed name is counted, then left off the line no router could load
+		"== v6 ended 0: current=v6 previous=v5 providers=boat ",
+		"== v6 ended 0: current=v6 previous=v6 providers=boat ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	for _, line := range []string{
+		"config/router.toml lists provider Boxd, which is no provider name, so nothing was changed",
+		"warning: the providers line leaves out Boxd, which is no provider name",
+	} {
+		if !strings.Contains(out, line) {
+			t.Errorf("no run said %q:\n%s", line, out)
+		}
+	}
+	runs := strings.Split(log, "== ")[1:]
+	if len(runs) != 5 || strings.Count(out, "install_packages reached") != 4 {
+		t.Fatalf("want 5 runs, the refused one stopped before install_packages:\n%s\n%s", out, log)
+	}
+	if !strings.Contains(runs[3], " p=Boxd\n") || strings.Contains(runs[4], " p=Boxd\n") {
+		t.Errorf("want the hand-edited name counted once, then gone:\n%s", log)
+	}
+
+	// a pattern is no name, though the files it matches in / are spelled like names
+	out, log, err = guardRun(t, "providers = [\"boat\"]\n", "providers = [\"boat\", \"*\"]\n", nil)
+	if err == nil || !strings.Contains(out, "lists provider *, which is no provider name") ||
+		strings.Contains(out, "preflight reached") || log != "" {
+		t.Errorf("a pattern: err %v, want a refusal before any change:\n%s\n%s", err, out, log)
+	}
+}
+
+// TestDeployNarrowingKeepsADroppedProviderStillLive keeps a provider the old router placed on
+func TestDeployNarrowingKeepsADroppedProviderStillLive(t *testing.T) {
+	body := fullDeploy + `
+migrate() { [[ -z ${DURING:-} ]] || export "$DURING"; }
+printf 'providers = ["boat", "boxd"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat boxd\n' >"$deployed"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+export DURING=STUB_LIVE_boxd=1
+deploy v2
+export DURING="" STUB_LIVE_boxd=1
+deploy v3
+export STUB_LIVE_boxd=0 DURING=PG_DOWN=1
+deploy v3
+export DURING=""
+deploy v3
+`
+	out, log, err := deployScript(t, liveStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		// boxd had none live at the guard, then the old router-api placed there
+		"== v2 ended 0: current=v2 previous=v1 providers=boat boxd ",
+		"== v3 ended 1: current=v2 previous=v1 providers=boat boxd ",
+		// the count after check.sh fails, so the line keeps boxd
+		"== v3 ended 0: current=v3 previous=v2 providers=boat boxd ",
+		"== v3 ended 0: current=v3 previous=v3 providers=boat ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	for _, line := range []string{
+		"warning: provider boxd, which v2 dropped, still has live placements: 1.",
+		"warning: the live placements of provider boxd, which v3 dropped, cannot be counted",
+		"deployed v2",
+	} {
+		if !strings.Contains(out, line) {
+			t.Errorf("no run said %q:\n%s", line, out)
+		}
+	}
+	if !fromLine("boxd", "still has live placements: 1.").MatchString(out) {
+		t.Errorf("the refusal did not name boxd and the line it is on:\n%s", out)
+	}
+	runs := strings.Split(log, "== ")[1:]
+	if len(runs) != len(want) {
+		t.Fatalf("the log holds %d runs, want %d:\n%s", len(runs), len(want), log)
+	}
+	// the guard and the count after check.sh each ask for boxd, the refusal only the guard
+	for i, n := range []int{2, 1, 2, 2} {
+		got := 0
+		for l := range strings.SplitSeq(runs[i], "\n") {
+			if strings.HasPrefix(l, "psql ") && strings.HasSuffix(l, " p=boxd") {
+				got++
+			}
+		}
+		if got != n {
+			t.Errorf("run %d counted boxd %d times, want %d:\n%s", i+1, got, n, runs[i])
+		}
+	}
+}
+
+// TestDeployRecountWaitsOutTheOldRouter keeps a provider the draining router-api places on late
+func TestDeployRecountWaitsOutTheOldRouter(t *testing.T) {
+	body := fullDeploy + `
+drain_wait=3
+roll() { ( sleep 1; echo 1 >"$T/live_boxd" ) & }
+printf 'providers = ["boat", "boxd"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat boxd\n' >"$deployed"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v2
+roll() { :; }
+deploy v3
+rm -f "$T/live_boxd"
+drain_wait=0
+deploy v3
+`
+	out, log, err := deployScript(t, liveStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		// a start the old router-api took before the roll lands on boxd a second after it
+		"== v2 ended 0: current=v2 previous=v1 providers=boat boxd ",
+		// the next deploy still counts boxd and refuses while it is live
+		"== v3 ended 1: current=v2 previous=v1 providers=boat boxd ",
+		"== v3 ended 0: current=v3 previous=v2 providers=boat ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	if !strings.Contains(out,
+		"warning: provider boxd, which v2 dropped, still has live placements: 1.") ||
+		!fromLine("boxd", "still has live placements: 1.").MatchString(out) {
+		t.Errorf("want v2 to keep boxd and v3 to refuse it:\n%s", out)
+	}
+	runs := strings.Split(log, "== ")[1:]
+	if len(runs) != len(want) {
+		t.Fatalf("the log holds %d runs, want %d:\n%s", len(runs), len(want), log)
+	}
+	for i, run := range runs {
+		if !strings.Contains(run, " p=boxd\n") {
+			t.Errorf("run %d never counted boxd:\n%s", i+1, run)
+		}
+	}
+}
+
+// placingSQL is the count of placements still placing on any provider
+const placingSQL = "sql select count(*) from placements where state = 'placing'\n"
+
+// TestDeployRecountKeepsEveryDropWhilePlacing keeps each dropped provider while a start may land
+func TestDeployRecountKeepsEveryDropWhilePlacing(t *testing.T) {
+	body := fullDeploy + `
+printf 'providers = ["boat", "boxd", "self"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat boxd self\n' >"$deployed"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+export PLACING_DOWN=1
+deploy v2
+export PLACING_DOWN=0 STUB_PLACING=2
+deploy v3
+export STUB_PLACING=1
+deploy v4
+export STUB_PLACING=0
+deploy v5
+`
+	out, log, err := deployScript(t, liveStubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		// the placing count fails, so every dropped provider stays
+		"== v2 ended 0: current=v2 previous=v1 providers=boat boxd self ",
+		// two starts are still placing and either may land on a dropped provider
+		"== v3 ended 0: current=v3 previous=v2 providers=boat boxd self ",
+		"== v4 ended 0: current=v4 previous=v3 providers=boat boxd self ",
+		"== v5 ended 0: current=v5 previous=v4 providers=boat ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	for _, p := range []string{"boxd", "self"} {
+		for _, line := range []string{
+			"warning: the placements still placing cannot be counted and one may yet land on " +
+				"provider " + p + ", which v2 dropped, so the providers line keeps " + p + "\n",
+			"warning: 2 placements are still placing and one may yet land on provider " + p +
+				", which v3 dropped, so the providers line keeps " + p + "\n",
+			"warning: 1 placement is still placing and may yet land on provider " + p +
+				", which v4 dropped, so the providers line keeps " + p + "\n",
+		} {
+			if !strings.Contains(out, line) {
+				t.Errorf("no run said %q:\n%s", line, out)
+			}
+		}
+	}
+	runs := strings.Split(log, "== ")[1:]
+	if len(runs) != len(want) {
+		t.Fatalf("the log holds %d runs, want %d:\n%s", len(runs), len(want), log)
+	}
+	for i, run := range runs {
+		if n := strings.Count(run, placingSQL); n != 1 {
+			t.Errorf("run %d counted the placing placements %d times, want 1:\n%s", i+1, n, run)
+		}
+	}
+}
+
+// TestDeployRecountWaitsFortySecondsFromTheRoll pins the wait, which only a dropping deploy takes
+func TestDeployRecountWaitsFortySecondsFromTheRoll(t *testing.T) {
+	stubs := maps.Clone(liveStubs)
+	stubs["sleep"] = logCall
+	// The wait never reads the wall clock, which a time step moves
+	stubs["date"] = logCall + "exit 1\n"
+	body := `printf 'drain_wait %s uptime_file %s\n' "$drain_wait" "$uptime_file"
+default=$drain_wait
+` + fullDeploy + `
+drain_wait=$default
+printf '#!/usr/bin/env bash\necho check.sh >>"$STUB_LOG"\ntick "${CHECK_TICK:-0}"\n' \
+	>"$opt/check.sh"
+# 2 s before the roll leave the wait as it is, 3 s after it shorten the wait by as much
+install_packages() { tick 2; }
+restart_worker() { tick 3; }
+printf 'providers = ["boat", "boxd", "self"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat boxd self\n' >"$deployed"
+printf 'providers = ["boat", "boxd", "self"]\n' >"$here/config/router.toml"
+deploy v2
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v3
+printf 'providers = ["boat", "boxd"]\n' >"$etc/router.toml"
+printf 'current=v3\nprevious=v2\nproviders=boat boxd\n' >"$deployed"
+export CHECK_TICK=41
+deploy v4
+`
+	out, log, err := deployScript(t, stubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "drain_wait 40 uptime_file /proc/uptime\n") {
+		t.Errorf("want 40 s on /proc/uptime, the stats feed's 10 s and the 30 s placingBudget:\n%s",
+			out)
+	}
+	want := []string{
+		"== v2 ended 0: current=v2 previous=v1 providers=boat boxd self ",
+		"== v3 ended 0: current=v3 previous=v2 providers=boat ",
+		"== v4 ended 0: current=v4 previous=v3 providers=boat ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploys ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	if strings.Contains(log, "date ") {
+		t.Errorf("a deploy read the wall clock:\n%s", log)
+	}
+	said := "deploy.sh: waiting until at least 40 s after the roll, since a start the old " +
+		"router-api took may still land on boxd and self, which v3 drops, then counting their " +
+		"placements\n"
+	if !strings.Contains(out, said) || strings.Count(out, "waiting") != 1 {
+		t.Errorf("want one line on the wait, %q from v3 alone:\n%s", said, out)
+	}
+	// v4's check.sh outlasted the wait, so it says it counts at once
+	now := "deploy.sh: counting the placements on boxd, which v4 drops, at once, since check.sh " +
+		"ran past 40 s after the roll\n"
+	if !strings.Contains(out, now) || strings.Count(out, "at once, since check.sh") != 1 {
+		t.Errorf("want %q from v4 alone:\n%s", now, out)
+	}
+	runs := strings.Split(log, "== ")[1:]
+	if len(runs) != 3 {
+		t.Fatalf("the log holds %d runs, want 3:\n%s", len(runs), log)
+	}
+	if strings.Contains(runs[0], "sleep ") || strings.Contains(runs[0], "psql") {
+		t.Errorf("a deploy that drops nothing waited or counted:\n%s", runs[0])
+	}
+	// v3 waits after check.sh for the rest of 40 s from its roll, then counts placing and boxd
+	lines := strings.Split(runs[1], "\n")
+	check := slices.Index(lines, "check.sh")
+	wait := slices.IndexFunc(lines, func(l string) bool { return strings.HasPrefix(l, "sleep ") })
+	if check < 0 || wait < check || strings.Count(runs[1], "sleep ") != 1 {
+		t.Fatalf("want one sleep after check.sh:\n%s", runs[1])
+	}
+	if lines[wait] != "sleep 37.000" {
+		t.Errorf("slept %q, want 37.000, the rest of 40 s from the roll 3 s before:\n%s",
+			lines[wait], runs[1])
+	}
+	after := strings.Join(lines[wait:], "\n") + "\n"
+	if !strings.Contains(after, placingSQL) || !strings.Contains(after, " p=boxd\n") {
+		t.Errorf("want both counts after the wait:\n%s", runs[1])
+	}
+	// v4's check.sh outlasts the wait, so it counts at once
+	lines = strings.Split(runs[2], "\n")
+	check = slices.Index(lines, "check.sh")
+	after = strings.Join(lines[max(check, 0):], "\n") + "\n"
+	if check < 0 || strings.Contains(runs[2], "sleep ") || !strings.Contains(after, placingSQL) ||
+		!strings.Contains(after, " p=boxd\n") {
+		t.Errorf("a check.sh slower than the wait: want no sleep and both counts after it:\n%s",
+			runs[2])
+	}
+}
+
+// TestDeployRecountCountsPlacingFirst keeps a start that leaves placing between the two counts
+func TestDeployRecountCountsPlacingFirst(t *testing.T) {
+	stubs := maps.Clone(liveStubs)
+	// After the roll the first count sees a start placing, every later one sees it live on boxd
+	stubs["psql"] = logCall + `sed 's/^/sql /' >>"$STUB_LOG"
+p=""
+for a in "$@"; do case $a in p=*) p=${a#p=} ;; esac; done
+if [[ ! -f $T/rolled ]]; then
+	echo 0
+elif [[ ! -f $T/seen ]]; then
+	touch "$T/seen"
+	if [[ -z $p ]]; then echo 1; else echo 0; fi
+elif [[ $p == boxd ]]; then
+	echo 1
+else
+	echo 0
+fi
+`
+	body := fullDeploy + `
+roll() { touch "$T/rolled"; }
+printf 'providers = ["boat", "boxd"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat boxd\n' >"$deployed"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v2
+`
+	out, log, err := deployScript(t, stubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{"== v2 ended 0: current=v2 previous=v1 providers=boat boxd "}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploy ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	// the guard counts boxd before any change, then placing comes before boxd's count
+	placing := regexp.QuoteMeta(strings.TrimSuffix(placingSQL, "\n"))
+	counts := regexp.MustCompile(`(?m)^(`+placing+`|psql .* p=boxd)$`).FindAllString(log, -1)
+	if len(counts) != 3 || !strings.HasSuffix(counts[0], " p=boxd") ||
+		!strings.HasPrefix(counts[1], "sql ") || !strings.HasSuffix(counts[2], " p=boxd") {
+		t.Errorf("want boxd, placing, boxd, got %q:\n%s", counts, log)
+	}
+}
+
+// TestDeployWaitReadsUptime waits on seconds since boot, and all of drain_wait when a read fails
+func TestDeployWaitReadsUptime(t *testing.T) {
+	body := `
+printf 'proc %s\n' "$(uptime_now || echo failed)"
+drain_wait=40 uptime_file=$T/uptime
+echo '1000.50 2000.00' >"$uptime_file"
+printf 'file %s\n' "$(uptime_now)"
+for since in 990.5 961 900 ""; do
+	printf 'left %s\n' "$(drain_left "$since")"
+done
+echo 'not a number' >"$uptime_file"
+printf 'garbage %s\n' "$(uptime_now || echo failed)"
+printf 'left %s\n' "$(drain_left 1000)"
+rm "$uptime_file"
+printf 'left %s\n' "$(drain_left 1000)"
+`
+	out, log, err := deployScript(t, map[string]string{"sleep": logCall}, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	proc := `proc failed\n`
+	if _, err := os.Stat("/proc/uptime"); err == nil {
+		proc = `proc [0-9]+\.[0-9]+\n`
+	}
+	// the rest of the wait, a bit of it, none, then all of it without a reading at either end
+	want := `^` + proc + `file 1000\.50\nleft 30\.000\nleft 0\.500\nleft \nleft 40\n` +
+		`garbage failed\nleft 40\nleft 40\n$`
+	if !regexp.MustCompile(want).MatchString(out) {
+		t.Errorf("uptime_now and drain_left printed\n%s", out)
+	}
+	if log != "" {
+		t.Errorf("drain_left slept:\n%s", log)
+	}
+}
+
+// TestDeployWaitsAllOfDrainWaitWithoutAReadingAtTheRoll fails closed on a clock lost at the roll
+func TestDeployWaitsAllOfDrainWaitWithoutAReadingAtTheRoll(t *testing.T) {
+	stubs := maps.Clone(liveStubs)
+	stubs["sleep"] = logCall
+	body := fullDeploy + `
+drain_wait=40
+# the clock cannot be read right after the roll, then reads again 3 s on
+roll() { mv "$T/uptime" "$T/uptime.away"; }
+restart_worker() { mv "$T/uptime.away" "$T/uptime"; tick 3; }
+printf 'providers = ["boat", "boxd"]\n' >"$etc/router.toml"
+printf 'current=v1\nprevious=v0\nproviders=boat boxd\n' >"$deployed"
+printf 'providers = ["boat"]\n' >"$here/config/router.toml"
+deploy v2
+`
+	out, log, err := deployScript(t, stubs, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{"== v2 ended 0: current=v2 previous=v1 providers=boat "}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the deploy ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	if strings.Count(log, "sleep ") != 1 || !strings.Contains(log, "\nsleep 40\n") ||
+		!strings.Contains(out, "deploy.sh: waiting until at least 40 s after the roll") {
+		t.Errorf("want the whole 40 s waited and said, since the roll had no reading:\n%s\n%s",
+			out, log)
+	}
+}
+
+// TestDeployNamesProvidersAsAPhrase joins the dropped providers with commas and a last and
+func TestDeployNamesProvidersAsAPhrase(t *testing.T) {
+	out, _, err := deployScript(t, nil, nil, "and_list boxd\nand_list boxd self\n"+
+		"and_list boat boxd e2b\n")
+	if want := "boxd\nboxd and self\nboat, boxd and e2b\n"; err != nil || out != want {
+		t.Errorf("and_list printed %q, %v, want %q", out, err, want)
+	}
+}
+
+// TestX402IndexRouterGuardsTheRoll refuses a roll that strands a provider the line still names
+func TestX402IndexRouterGuardsTheRoll(t *testing.T) {
+	stubs := maps.Clone(liveStubs)
+	maps.Copy(stubs, installStubs)
+	stubs["bugnet-dev"] = logCall + `echo 'allowed_shared_hosts = ["x.example"]'` + "\n"
+	// runuser logs the directory psql starts in, which a service user may not enter
+	stubs["runuser"] = logCall + `echo "cwd $PWD" >>"$STUB_LOG"
+while [[ $# -gt 0 && $1 != -- ]]; do shift; done
+shift
+exec "$@"
+`
+	body := `
+etc=$T/etc keys=$T/etc/keys opt=$T/opt deployed=$T/etc/deployed
+need_root() { :; }
+roll() { echo "roll $*" >>"$STUB_LOG"; }
+restart_worker() { echo restart_worker >>"$STUB_LOG"; }
+mkdir -p "$etc" "$opt/router/current" "$T/home"
+cp "$(command -v bugnet-dev)" "$opt/router/current/bugnet-dev"
+printf '#!/usr/bin/env bash\necho check.sh >>"$STUB_LOG"\n' >"$opt/check.sh"
+chmod +x "$opt/check.sh"
+echo '{}' >"$T/home/index.json"
+fresh() {
+	printf 'providers = ["boat"]\n\n[x402]\nallowed_shared_hosts = []\n' >"$etc/router.toml"
+}
+fresh
+# a deploy that dropped boxd failed in its roll, so the old router-api still serves boxd
+printf 'current=v3\nprevious=v2\nproviders=boat boxd\n' >"$deployed"
+# each run starts in the admin's home and names the index from there, as RUNBOOK 7.1 does
+run() {
+	local rc
+	echo "== run" >>"$STUB_LOG"
+	set +e
+	(set -e; cd "$T/home"; main x402-index --router index.json)
+	rc=$?
+	set -e
+	printf '== ended %s: %s| %s| %s\n' "$rc" "$(tr '\n' ' ' <"$etc/router.toml")" \
+		"$(tr '\n' ' ' <"$deployed")" "$(ls "$etc" | tr '\n' ' ')"
+}
+export STUB_LIVE_boxd=1
+run
+export STUB_LIVE_boxd=0
+run
+printf 'current=v3\nprevious=v2\nproviders=boat\n' >"$deployed"
+export PG_DOWN=1
+run
+# with Postgres down while the line still names boxd, nothing changes
+fresh
+rm -f "$etc/router-x402-index.json"
+printf 'current=v3\nprevious=v2\nproviders=boat boxd\n' >"$deployed"
+run
+`
+	vars := map[string]string{"REAL_INSTALL": realInstall(t)}
+	out, log, err := deployScript(t, stubs, vars, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	refused := `== ended 1: providers = ["boat"]  [x402] allowed_shared_hosts = [] | ` +
+		`current=v3 previous=v2 providers=boat boxd | deployed router.toml `
+	want := []string{
+		// boxd is live and the roll would stop the only router that reaches it
+		refused,
+		// none live, so the index goes in and the line still names boxd for the next deploy
+		`== ended 0: providers = ["boat"]  [x402] allowed_shared_hosts = ["x.example"] | ` +
+			`current=v3 previous=v2 providers=boat boxd | deployed router-x402-index.json ` +
+			`router.toml `,
+		`== ended 0: providers = ["boat"]  [x402] allowed_shared_hosts = ["x.example"] | ` +
+			`current=v3 previous=v2 providers=boat | deployed router-x402-index.json router.toml `,
+		// boxd's placements cannot be counted
+		refused,
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the runs ended\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	// each message names the providers line, the source of boxd, and the file that lacks it
+	for _, rest := range []string{
+		"still has live placements: 1. Nothing was changed. Drain boxd first",
+		"has no live placement\n",
+		"has live placements that cannot be counted, so nothing was changed\n",
+	} {
+		if !fromLine("boxd", rest).MatchString(out) {
+			t.Errorf("no run named the line and said %q:\n%s", rest, out)
+		}
+	}
+	if strings.Contains(out, "drops provider") {
+		t.Errorf("a run said the installed router.toml drops a provider it never listed:\n%s", out)
+	}
+	runs := strings.Split(log, "== run\n")[1:]
+	if len(runs) != 4 {
+		t.Fatalf("the log holds %d runs, want 4:\n%s", len(runs), log)
+	}
+	for _, i := range []int{0, 1, 3} {
+		if !strings.Contains(runs[i], " p=boxd\n") || !strings.Contains(runs[i], "cwd /\n") {
+			t.Errorf("run %d did not count boxd from /:\n%s", i+1, runs[i])
+		}
+	}
+	for _, i := range []int{0, 3} {
+		for _, never := range []string{"install ", "roll ", "restart_worker", "check.sh"} {
+			if strings.Contains(runs[i], never) {
+				t.Errorf("the refused run %d ran %q:\n%s", i+1, never, runs[i])
+			}
+		}
+	}
+	for _, step := range []string{"router-x402-index.json\n", "roll router-api\n", "check.sh\n"} {
+		if !strings.Contains(runs[1], step) {
+			t.Errorf("the guarded run lacks %q:\n%s", step, runs[1])
+		}
+	}
+	if strings.Contains(runs[2], "psql") || !strings.Contains(runs[2], "roll router-api\n") {
+		t.Errorf("a roll that drops nothing counted or did not roll:\n%s", runs[2])
+	}
+}
+
+// TestDeployDocsNameTheProvidersLine keeps the line in the deployed file and calls no count final
+func TestDeployDocsNameTheProvidersLine(t *testing.T) {
+	for _, f := range []string{"deploy.sh", "README.md", "RUNBOOK.md"} {
+		src := read(t, f)
+		if !strings.Contains(src, "providers=") {
+			t.Errorf("%s never names the providers= line", f)
+		}
+		// the old router-api takes starts until its stats feed shuts, and only a drop waits
+		for _, never := range []string{"deployed/providers", "placed until", "takes no new start",
+			"passes waits until"} {
+			if strings.Contains(src, never) {
+				t.Errorf("%s says %q", f, never)
+			}
+		}
+	}
+	for f, want := range map[string]string{
+		"deploy.sh": "statsWriteTimeout", "README.md": "stats feed",
+		"RUNBOOK.md": "deploy.sh: provider <p>, on the providers= line of /etc/bugnet/deployed " +
+			"but not in /etc/bugnet/router.toml, has no live placement\n",
+	} {
+		if !strings.Contains(read(t, f), want) {
+			t.Errorf("%s never says %q", f, want)
+		}
+	}
+}
+
+// TestDeployGuardReadsEveryListSpelling reads a list without spaces and refuses a missing one
+func TestDeployGuardReadsEveryListSpelling(t *testing.T) {
+	out, log, err := guardRun(t, "providers = [\"boat\",\"boxd\",\"self\"]\n",
+		"providers = [\"boat\",\"self\"]\n", map[string]string{"STUB_LIVE": "3"})
+	if err == nil || !strings.Contains(out, "provider boxd, which still has live placements: 3.") ||
+		strings.Contains(log, " p=boat") || strings.Contains(log, " p=self") {
+		t.Errorf("commas alone: err %v, want boxd counted and refused:\n%s\n%s", err, out, log)
+	}
+	// with no providers list the router serves its default list, which the guard cannot see
+	for name, tc := range map[string]struct{ installed, next, want string }{
+		"installed": {"[previews]\nproviders = [\"boat\"]\n", "providers = [\"boat\"]\n",
+			"router.toml has no providers list on one line, so nothing was changed"},
+		"bundle": {"providers = [\"boat\"]\n", "[previews]\nproviders = [\"boat\"]\n",
+			"config/router.toml has no providers list on one line, so nothing was changed"},
+	} {
+		out, log, err := guardRun(t, tc.installed, tc.next, nil)
+		if err == nil || !strings.Contains(out, tc.want) || log != "" ||
+			strings.Contains(out, "preflight reached") {
+			t.Errorf("%s list missing: err %v, want %q:\n%s\n%s", name, err, tc.want, out, log)
+		}
+	}
+}
+
+// TestWriteDeployedLeavesTheOldFileWhole stops a write before its move and checks nothing changed
+func TestWriteDeployedLeavesTheOldFileWhole(t *testing.T) {
+	body := `
+deployed=$T/etc/deployed
+mkdir -p "$T/etc"
+printf 'current=v1\nprevious=v0\nproviders=boat\n' >"$deployed"
+mv() { echo "mv refused" >&2; return 1; }
+(write_deployed v2 v1 "boat self") && echo "the write went on"
+printf '== %s\n' "$(tr '\n' ' ' <"$deployed")"
+ls "$T/etc"
+unset -f mv
+write_deployed v2 v1 "boat Self self"
+printf '== %s\n' "$(tr '\n' ' ' <"$deployed")"
+stat -c '%a' "$deployed" 2>/dev/null || stat -f '%Lp' "$deployed"
+ls "$T/etc"
+`
+	out, _, err := deployScript(t, nil, nil, body)
+	if err != nil {
+		t.Fatalf("the script failed: %v\n%s", err, out)
+	}
+	want := []string{
+		"== current=v1 previous=v0 providers=boat ",
+		"== current=v2 previous=v1 providers=boat self ",
+	}
+	if got := deployEnds(out); !slices.Equal(got, want) {
+		t.Fatalf("the file read\n%s\nwant\n%s\nout:\n%s", strings.Join(got, "\n"),
+			strings.Join(want, "\n"), out)
+	}
+	if strings.Contains(out, "the write went on") || strings.Contains(out, "deployed.") ||
+		!strings.Contains(out, "\n644\n") ||
+		!strings.Contains(out, "leaves out Self, which is no provider name") {
+		t.Errorf("want a refused write, no temp file left, mode 644 and Self left out:\n%s", out)
 	}
 }
 

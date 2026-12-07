@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ import (
 
 	hostv1 "github.com/bugnet-sh/bugnet-proto/gen/go/bugnet/host/v1"
 	"github.com/bugnet-sh/bugnet-proto/gen/go/bugnet/host/v1/hostv1connect"
+	"github.com/bugnet-sh/bugnet-run/agentwire"
 
 	"github.com/bugnet-sh/bugnet-router/internal/provider"
 )
@@ -67,6 +69,10 @@ type fakeHost struct {
 	protos []string
 	// dirs are the directories WriteFile and OpenWriter wrote into
 	dirs []string
+	// spills is the local folder that stands in for the guest's spillDir
+	spills string
+	// execs holds the argv of each exec the fake ran, as the router sent it
+	execs [][]string
 }
 
 func newFakeHost(t *testing.T) *fakeHost { return startFake(t, nil) }
@@ -77,7 +83,7 @@ func startFake(t *testing.T, conf *tls.Config) *fakeHost {
 	f := &fakeHost{
 		vms: map[string]*fakeVM{}, calls: map[string]int{}, faults: map[string]error{},
 		aborts: map[string]bool{}, hostNow: time.Now, pageSize: 100, waitsLeft: map[string]int{},
-		host: roomyHost(),
+		host: roomyHost(), spills: t.TempDir(),
 	}
 	path, h := hostv1connect.NewHostServiceHandler(f)
 	mux := http.NewServeMux()
@@ -119,6 +125,14 @@ func (f *fakeHost) madeDir(name string) error {
 	f.dirs = append(f.dirs, dir)
 	f.mu.Unlock()
 	return os.MkdirAll(dir, 0o755)
+}
+
+// local maps a guest path under spillDir to the fake's own folder, any other path as it is
+func (f *fakeHost) local(name string) string {
+	if rest, ok := strings.CutPrefix(name, spillDir+"/"); ok {
+		return filepath.Join(f.spills, rest)
+	}
+	return name
 }
 
 // client is a HostService client that reaches the fake over HTTP/2
@@ -430,6 +444,19 @@ func (f *fakeHost) Exec(
 	if len(argv) == 0 {
 		return refuse(hostv1.RefusalCode_REFUSAL_CODE_INVALID, "no argv")
 	}
+	// The daemon's helper refuses a request whose agent wire JSON passes the wire's cap
+	js, err := json.Marshal(agentwire.Request{Call: agentwire.CallExec, Argv: argv,
+		Cwd: req.Msg.GetCwd(), Env: req.Msg.GetEnv()})
+	if err != nil || len(js) > agentwire.DefaultLimits().MaxJSON {
+		return refuse(hostv1.RefusalCode_REFUSAL_CODE_INVALID, "a request of %d bytes", len(js))
+	}
+	f.mu.Lock()
+	f.execs = append(f.execs, slices.Clone(argv))
+	f.mu.Unlock()
+	argv = slices.Clone(argv)
+	for i, a := range argv {
+		argv[i] = f.local(a)
+	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = req.Msg.GetCwd()
 	cmd.Env = os.Environ()
@@ -525,7 +552,7 @@ func (f *fakeHost) WriteFile(
 	if _, err := f.live(req.Msg.GetId()); err != nil {
 		return nil, err
 	}
-	name := req.Msg.GetPath()
+	name := f.local(req.Msg.GetPath())
 	if err := f.madeDir(name); err != nil {
 		return nil, fsError(err)
 	}

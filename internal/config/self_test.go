@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -217,6 +218,65 @@ version = "2026.12.1"
 	eq(t, c.Pricing.Rule.Overhead, map[string]time.Duration{"self": 0})
 }
 
+// TestSelfRefusedWhereItCannotServe is one row for each list or switch self never takes
+func TestSelfRefusedWhereItCannotServe(t *testing.T) {
+	pool := "[[pools.pool]]\nprovider = %q\nsize = \"2x2\"\nmax = 1\n"
+	runGPUChecks(t, map[string]gpuCheck{
+		"ssh": {
+			pass:   "[ssh]\nproviders = [\"e2b\"]\n",
+			refuse: "[ssh]\nproviders = [\"e2b\", \"self\"]\n",
+			want:   "ssh.providers may not list self",
+		},
+		"hooks": {
+			pass:   "[hooks]\nproviders = [\"e2b\"]\n",
+			refuse: "[hooks]\nproviders = [\"e2b\", \"self\"]\n",
+			want:   "hooks.providers may not list self",
+		},
+		"pool": {
+			pass:   fmt.Sprintf(pool, "boxd"),
+			refuse: fmt.Sprintf(pool, "self"),
+			want:   "pools.pool[0].provider self cannot keep a pool",
+		},
+		"reserve": {
+			pass:   "[reserve]\nspeculative_providers = [\"e2b\"]\n",
+			refuse: "[reserve]\nspeculative_providers = [\"e2b\", \"self\"]\n",
+			want:   "reserve.speculative_providers cannot list self",
+		},
+		"harden required": {
+			pass:   "[self]\nharden_required = true\n",
+			refuse: "[self]\nharden_required = false\n",
+			want:   "self.harden_required must stay true",
+		},
+		"harden no gateway": {
+			pass:   "[self]\nharden_no_gateway = true\n",
+			refuse: "[self]\nharden_no_gateway = false\n",
+			want:   "self.harden_no_gateway must stay true",
+		},
+		"harden allow gateway": {
+			pass:   "[self]\nharden_allow = [\"198.51.100.7\"]\n",
+			refuse: "[self]\nharden_allow = [\"198.51.100.7\", \"169.254.0.22\"]\n",
+			want:   "self.harden_allow entry 2 overlaps 169.254.0.0/16, where a VM reaches",
+		},
+		"harden allow slots": {
+			pass:   "[self]\nharden_allow = [\"10.13.0.0/16\"]\n",
+			refuse: "[self]\nharden_allow = [\"10.13.0.0/16\", \"10.0.0.0/8\"]\n",
+			want:   "self.harden_allow entry 2 overlaps 10.12.0.0/16, where a VM reaches",
+		},
+		"harden allow everything": {
+			pass:   "[self]\nharden_allow = [\"198.51.100.0/24\", \"::/0\"]\n",
+			refuse: "[self]\nharden_allow = [\"0.0.0.0/0\"]\n",
+			want:   "self.harden_allow entry 1 overlaps 169.254.0.0/16",
+		},
+		"harden allow server": {
+			pass: "[self]\naddr = \"h1.example.net:7443\"\n" +
+				"harden_allow = [\"203.0.113.0/24\"]\n",
+			refuse: "[self]\naddr = \"203.0.113.10:7443\"\n" +
+				"harden_allow = [\"203.0.113.0/24\"]\n",
+			want: "self.harden_allow entry 1 overlaps 203.0.113.10/32",
+		},
+	})
+}
+
 func TestSelfHardenRule(t *testing.T) {
 	c, err := LoadFile(writeFile(t, ""))
 	if err != nil {
@@ -224,12 +284,12 @@ func TestSelfHardenRule(t *testing.T) {
 	}
 	// The VM's gateway is the host, so harden blocks it like any other address
 	eq(t, c.Hardening.Rules["self"], HardenRule{Required: true, Allow: []string{}, NoGateway: true})
-	c, err = LoadFile(writeFile(t, "[self]\nharden_allow = [\"169.254.0.22\"]\n"))
+	c, err = LoadFile(writeFile(t, "[self]\nharden_allow = [\"198.51.100.7\"]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	eq(t, c.Hardening.Rules["self"], HardenRule{
-		Required: true, Allow: []string{"169.254.0.22/32"}, NoGateway: true,
+		Required: true, Allow: []string{"198.51.100.7/32"}, NoGateway: true,
 	})
 }
 

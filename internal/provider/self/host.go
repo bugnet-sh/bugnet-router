@@ -98,6 +98,29 @@ func (p *Provider) newest() *reading {
 	return p.last
 }
 
+// Clock is how a reading's clocks stand against the most skew sandboxes start under
+type Clock int
+
+const (
+	// ClockInStep is a skew that stays within the bound with half the round trip added
+	ClockInStep Clock = iota
+	// ClockUnsure is a skew within the bound that half the round trip carries past it
+	ClockUnsure
+	// ClockSkewed is a skew past the bound on its own
+	ClockSkewed
+)
+
+// ClockOf reads skew, off by up to slack, against most, the one rule admission and the beat share
+func ClockOf(skew, slack, most time.Duration) Clock {
+	switch {
+	case skew > most:
+		return ClockSkewed
+	case skew+max(slack, 0) > most:
+		return ClockUnsure
+	}
+	return ClockInStep
+}
+
 // Admits reports whether a fresh reading with the clocks in step lets a start of size live for life
 func (p *Provider) Admits(size provider.Size, life time.Duration) bool {
 	r := p.newest()
@@ -109,7 +132,7 @@ func (p *Provider) Admits(size provider.Size, life time.Duration) bool {
 	if age := now.Sub(r.at); age < 0 || age > staleAfter {
 		return false
 	}
-	if r.skew+r.slack > p.s.MaxSkew || r.host.GetCordoned() {
+	if ClockOf(r.skew, r.slack, p.s.MaxSkew) != ClockInStep || r.host.GetCordoned() {
 		return false
 	}
 	i := slices.IndexFunc(r.host.GetSizes(), func(s *hostv1.SizeState) bool {
@@ -118,20 +141,34 @@ func (p *Provider) Admits(size provider.Size, life time.Duration) bool {
 	if i < 0 || !r.host.GetSizes()[i].GetTemplateReady() || !r.host.GetSizes()[i].GetAdmits() {
 		return false
 	}
-	if drain := timeOf(r.host.GetDrainBy()); drain.After(now) && now.Add(life).After(drain) {
+	if drain, ok := drainAhead(r, now); ok && now.Add(life).After(drain) {
 		return false
 	}
 	return true
 }
 
+// DrainIn is how long until a drain_by ahead, the most life Admits grants, false for none
+func (p *Provider) DrainIn() (time.Duration, bool) {
+	now := p.now()
+	drain, ok := drainAhead(p.newest(), now)
+	if !ok {
+		return 0, false
+	}
+	return drain.Sub(now), true
+}
+
 // MaxUntil is the daemon's drain_by while it lies ahead, a past one ignored
 func (p *Provider) MaxUntil(provider.Ref) (time.Time, bool) {
-	r := p.newest()
+	return drainAhead(p.newest(), p.now())
+}
+
+// drainAhead is r's drain_by while it lies after now, false for none, a past one, or no reading
+func drainAhead(r *reading, now time.Time) (time.Time, bool) {
 	if r == nil {
 		return time.Time{}, false
 	}
 	drain := timeOf(r.host.GetDrainBy())
-	if !drain.After(p.now()) {
+	if !drain.After(now) {
 		return time.Time{}, false
 	}
 	return drain, true

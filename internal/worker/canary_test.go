@@ -123,6 +123,8 @@ type gauged struct {
 
 func (g gauged) Admits(provider.Size, time.Duration) bool { return g.admits }
 
+func (gauged) DrainIn() (time.Duration, bool) { return 0, false }
+
 func TestAdmitterKeepsCanaryCadence(t *testing.T) {
 	// An Admitter is not costly, so a canary 7 minutes ago is past its 5-minute interval
 	self := gauged{metered: newMetered(t, "self"), admits: true}

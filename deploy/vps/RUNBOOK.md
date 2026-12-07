@@ -805,6 +805,7 @@ sudo ~/bugnet-deploy/<v>/deploy.sh x402-index --router ~/index.json
 
 ```text
 deploy.sh: Payments has the index; run x402-index --router next, then deploy the gateway
+deploy.sh: provider <p>, on the providers= line of /etc/bugnet/deployed but not in /etc/bugnet/router.toml, has no live placement
 deploy.sh: router.toml: allowed_shared_hosts = [...]
 deploy.sh: starting router-api@<v>_r<timestamp>
 deploy.sh: stopping router-api@<v>, which drains on its own
@@ -812,7 +813,12 @@ check.sh: ...
 ```
 
 A broken file stops at the first command and changes nothing. Later router deploys keep the line,
-generated from `/etc/bugnet/router-x402-index.json`.
+generated from `/etc/bugnet/router-x402-index.json`. The `--router` step runs the deploy's
+provider guard first, from `/`. The `provider <p>` line comes once for each provider that only the
+`providers=` line of `/etc/bugnet/deployed` names, which a deploy that dropped it kept there; with
+none, the guard prints nothing. While such a provider still has live placements, or they cannot be
+counted, the step stops before any change, since its roll would stop the old router-api that
+reaches them, and says so on the same kind of line. Fix forward first (10.1).
 
 Index now (2026-11-16): the gateway index of 13 services (unchanged from `400d608` to `4ef8d70`) (sha256 `8428c2db…3750`) is in
 all three. Payments took it on 2026-11-14. The router's copy went in with the
@@ -970,8 +976,11 @@ steps:
 ### 10.1 Router, edges, sessions, secrets, egress
 
 Every shipped bundle stays in `~/bugnet-deploy/<version>/` on the VPS, and
-`/etc/bugnet/deployed` holds `current=<v>` and `previous=<old>`. Deploy the old bundle again; it
-rolls every unit and puts back that version's settings:
+`/etc/bugnet/deployed` holds `current=<v>`, `previous=<old>` and, from bundles that carry the
+provider guard, `providers=<every provider a router may serve>`: the last deploy that passed
+`check.sh` narrows it to its list, keeping a dropped provider a router may still reach, and a
+deploy that failed once it began installing its configs leaves its own list added.
+Deploy the old bundle again; it rolls every unit and puts back that version's settings:
 
 ```sh
 cd ~/bugnet-deploy/<old> && sudo ./deploy.sh <old> ./bin
@@ -979,6 +988,19 @@ cd ~/bugnet-deploy/<old> && sudo ./deploy.sh <old> ./bin
 
 The last line must be `deploy.sh: deployed <old>`. A version that is already running gets a fresh
 instance named `<old>_r<timestamp>`.
+
+A deploy that drops a provider stops before any change while that provider has a live placement, and
+so does `x402-index --router` for a provider only the `providers=` line names. Only a deploy that
+drops a provider and passes `check.sh` waits: it says so, waits until at least 40 s have passed
+since its roll on `/proc/uptime` (the old router-api's stats feed may hold its listener open 10 s,
+and a start it took may try a dropped provider for the saga's 30 s), or counts at once and says so
+when `check.sh` ran past that, then warns and keeps the provider on the `providers=` line when it
+has a live placement, while any placement is still placing, or when a count fails. A deploy that
+drops nothing never waits. Either way, fix forward: put the provider back in `config/router.toml`
+and ship that, so the router can reach and end those placements, then drop it again once they have
+ended. The next deploy counts them again. A start the old router-api abandoned at exit is failed by
+router-worker, whose sweep reaches a dropped provider while its key is still in `router.env`, and
+otherwise logs each sandbox it may have left there to delete by hand.
 
 Across a database migration: the old bundle's `deploy.sh` runs the old `router-api migrate`,
 which applies nothing, because goose skips versions newer than the ones it ships. The old code

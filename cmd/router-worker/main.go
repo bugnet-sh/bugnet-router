@@ -164,6 +164,9 @@ func serve(
 	if err != nil {
 		return err
 	}
+	// A sweep reaches a provider a deploy dropped while the settings can still build its adapter
+	unlisted := providers.NewUnlisted(cfg, vk, tel)
+	defer func() { _ = unlisted.Close() }()
 
 	// Probes boot sandboxes as placements do, so the worker needs the runner builds and the same
 	// harden settings router-api reads
@@ -236,6 +239,7 @@ func serve(
 		}),
 		ReadyTimeouts:    cfg.ReadyTimeouts,
 		GPUPlacingBudget: cfg.GPUPlacingBudget,
+		Unlisted:         unlisted.Get,
 	}, cfg)
 	if err != nil {
 		return err

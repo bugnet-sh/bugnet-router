@@ -44,6 +44,8 @@ type Option func(*options)
 type options struct {
 	// packages are the packages sold, each held to check 8 at each new HF price
 	packages []catalog.Package
+	// sweepOnly builds a provider out of providers, which a sweep reaches but nothing places on
+	sweepOnly bool
 }
 
 // WithPackages names the packages sold, so a new HF price that fails check 8 logs an error
@@ -67,71 +69,11 @@ func Build(cfg config.Config, vk valkey.Client, tel *telemetry.Telemetry, opts .
 		}
 	}()
 	for _, name := range cfg.Providers {
-		switch name {
-		case "local":
-			p, err := local.Open(cfg.LocalEnabled, local.Options{
-				Name:             "local",
-				Root:             cfg.LocalRoot,
-				Sizes:            []provider.Size{localSize},
-				HourlyCostMicros: cfg.LocalHourlyMicros,
-				Increment:        time.Second,
-				RunnerPath:       cfg.LocalRunnerPath,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "boxd":
-			key := cfg.ProviderKeys["boxd"]
-			if key == "" {
-				return nil, fmt.Errorf("providers: boxd needs BOXD_API_KEY")
-			}
-			p, err := boxd.New(boxdOptions(cfg, key))
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "e2b":
-			p, err := buildE2B(cfg, cfg.ProviderKeys["e2b"])
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "koyeb":
-			p, err := buildKoyeb(cfg, cfg.ProviderKeys["koyeb"])
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "boat":
-			p, err := buildBoat(
-				cfg.Boat, cfg.ProviderKeys["boat"], vk, cfg.ValkeyPrefix, cfg.Hooks.BoatWindow,
-				cfg.Images.Boat.Ref)
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "lium":
-			p, err := buildLium(cfg)
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "hf":
-			p, err := buildHF(cfg, vk, o.packages)
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		case "self":
-			p, err := buildSelf(cfg, os.LookupEnv)
-			if err != nil {
-				return nil, fmt.Errorf("providers: %w", err)
-			}
-			ps = append(ps, p)
-		default:
-			return nil, fmt.Errorf("providers: %s has no adapter", name)
+		p, err := build(cfg, name, vk, o)
+		if err != nil {
+			return nil, fmt.Errorf("providers: %w", err)
 		}
+		ps = append(ps, p)
 	}
 	if tel.Enabled() {
 		tr := tel.Tracer("bugnet-router/provider")
@@ -144,6 +86,52 @@ func Build(cfg config.Config, vk valkey.Client, tel *telemetry.Telemetry, opts .
 		return nil, fmt.Errorf("providers: %w", err)
 	}
 	return reg, nil
+}
+
+// build makes the adapter of the provider name from the settings
+func build(cfg config.Config, name string, vk valkey.Client, o options) (
+	provider.Provider, error) {
+	switch name {
+	case "local":
+		return adapter(local.Open(cfg.LocalEnabled, local.Options{
+			Name:             "local",
+			Root:             cfg.LocalRoot,
+			Sizes:            []provider.Size{localSize},
+			HourlyCostMicros: cfg.LocalHourlyMicros,
+			Increment:        time.Second,
+			RunnerPath:       cfg.LocalRunnerPath,
+		}))
+	case "boxd":
+		key := cfg.ProviderKeys["boxd"]
+		if key == "" {
+			return nil, errors.New("boxd needs BOXD_API_KEY")
+		}
+		return adapter(boxd.New(boxdOptions(cfg, key)))
+	case "e2b":
+		return adapter(buildE2B(cfg, cfg.ProviderKeys["e2b"], !o.sweepOnly))
+	case "koyeb":
+		return adapter(buildKoyeb(cfg, cfg.ProviderKeys["koyeb"]))
+	case "boat":
+		return adapter(buildBoat(
+			cfg.Boat, cfg.ProviderKeys["boat"], vk, cfg.ValkeyPrefix, cfg.Hooks.BoatWindow,
+			cfg.Images.Boat.Ref))
+	case "lium":
+		return adapter(buildLium(cfg))
+	case "hf":
+		return adapter(buildHF(cfg, vk, o.packages))
+	case "self":
+		return adapter(buildSelf(cfg, os.LookupEnv))
+	default:
+		return nil, fmt.Errorf("%s has no adapter", name)
+	}
+}
+
+// adapter is p as a provider, nil with err so no refusal carries a typed nil
+func adapter[P provider.Provider](p P, err error) (provider.Provider, error) {
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 // closeAll closes every provider in ps that has a Close
@@ -198,13 +186,13 @@ func Runners(cfg config.Config, reg *provider.Registry) (map[string][]byte, erro
 	return out, nil
 }
 
-// buildE2B builds E2B from its settings, an adapter without templates is never a candidate
-func buildE2B(c config.Config, key string) (*e2b.Provider, error) {
+// buildE2B builds E2B from its settings, warning when one that places has no templates to place on
+func buildE2B(c config.Config, key string, places bool) (*e2b.Provider, error) {
 	if key == "" {
 		return nil, errors.New("e2b needs E2B_API_KEY")
 	}
 	opts := e2bOptions(c, key)
-	if len(opts.Templates) == 0 {
+	if places && len(opts.Templates) == 0 {
 		slog.Warn("e2b has no templates and is never a candidate, set e2b.templates")
 	}
 	p, err := e2b.New(opts)

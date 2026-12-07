@@ -253,6 +253,8 @@ type Deps struct {
 	Telemetry *telemetry.Telemetry
 	// DeadlineCheck reads a placement its deadline ends once, answering the outage it calls for
 	DeadlineCheck func(ctx context.Context, p store.Placement) (End, bool, error)
+	// Unlisted builds a provider out of the registry from the installed settings, none when nil
+	Unlisted func(name string) (provider.Provider, error)
 }
 
 // ErrNoDeadlineCheck is RequireDeadlineCheck's refusal
@@ -1420,6 +1422,7 @@ func (s *Saga) FailStuck(ctx context.Context, id uuid.UUID, reason string) error
 	ctx, span := s.orderSpanByID(ctx, id, "saga.fail_stuck", attr.Reason(reason))
 	defer span.End()
 	var ev Event
+	var attempts []store.Attempt
 	failed := false
 	err := s.d.Store.WithTx(ctx, func(tx pgx.Tx) error {
 		ts := s.d.Store.Tx(tx)
@@ -1430,8 +1433,7 @@ func (s *Saga) FailStuck(ctx context.Context, id uuid.UUID, reason string) error
 		if ev, err = s.recordFailed(ctx, tx, id, reason); err != nil {
 			return err
 		}
-		attempts, err := ts.Attempts(ctx, id)
-		if err != nil {
+		if attempts, err = ts.Attempts(ctx, id); err != nil {
 			return err
 		}
 		for _, a := range attempts {
@@ -1473,8 +1475,54 @@ func (s *Saga) FailStuck(ctx context.Context, id uuid.UUID, reason string) error
 	ctx = context.WithoutCancel(ctx)
 	s.publish(ctx, ev)
 	s.sessionEnded(ctx, id)
-	s.wg.Go(func() { s.sweep(ctx, id, s.d.Registry.Ordered(), nil) })
+	s.wg.Go(func() { s.sweep(ctx, id, s.sweepable(id, attempts), nil) })
 	return nil
+}
+
+// errNoUnlisted is why an attempt's provider out of the registry cannot be built
+var errNoUnlisted = errors.New("the router builds no provider outside its registry")
+
+// sweepable returns the registry's providers and those Unlisted builds for undestroyed attempts
+func (s *Saga) sweepable(id uuid.UUID, attempts []store.Attempt) []provider.Provider {
+	provs := s.d.Registry.Ordered()
+	added := map[string]bool{}
+	for _, a := range attempts {
+		_, listed := s.d.Registry.Get(a.Provider)
+		if listed || a.Provider == "" || a.DestroyedAt != nil {
+			continue
+		}
+		p, err := s.unlisted(a.Provider)
+		if err != nil {
+			// A refused create asks too, since an earlier try of it may have made a sandbox
+			s.askHandDelete(id, a, err)
+			continue
+		}
+		if !added[a.Provider] {
+			added[a.Provider] = true
+			provs = append(provs, p)
+		}
+	}
+	return provs
+}
+
+// askHandDelete logs the sandbox a person deletes by hand, with its state and error code
+func (s *Saga) askHandDelete(id uuid.UUID, a store.Attempt, err error) {
+	// A create that never answered left no id, and the placement label still finds it
+	s.d.Log.Error("cannot sweep a provider out of providers, delete its sandbox by hand",
+		"placement", id, "provider", a.Provider, "sandbox", a.SandboxID, "state", a.State,
+		"error_code", a.ErrorCode, "err", err)
+}
+
+// unlisted builds the provider name through Unlisted, refused when there is none
+func (s *Saga) unlisted(name string) (provider.Provider, error) {
+	if s.d.Unlisted == nil {
+		return nil, errNoUnlisted
+	}
+	p, err := s.d.Unlisted(name)
+	if err == nil && p == nil {
+		err = errNoUnlisted
+	}
+	return p, err
 }
 
 // recordFailed marks a placing placement failed and refundable with its placement.failed event

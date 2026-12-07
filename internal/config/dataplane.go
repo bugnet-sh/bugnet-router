@@ -176,6 +176,13 @@ func (f file) dataPlane(c *Config) error {
 		return errors.New("secrets.providers may not list lium, lium pods can be read by " +
 			"their host operator, so secrets never go there")
 	}
+	if slices.Contains(c.SSH.Providers, "self") {
+		return errors.New("ssh.providers may not list self, which serves no SSH until its " +
+			"live SSH rows pass")
+	}
+	if slices.Contains(c.Hooks.Providers, "self") {
+		return errors.New("hooks.providers may not list self, whose daemon sends no webhooks")
+	}
 	if err := checkNames(c.Names); err != nil {
 		return err
 	}
