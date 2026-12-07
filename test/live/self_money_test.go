@@ -138,6 +138,7 @@ func (s *stack) selfSettings(t *testing.T, m map[string]any) {
 	}
 	dev, _ := m["packages_file"].(string)
 	m["packages_file"] = s.selfPackages(t, dev)
+	s.selfChannel(t, m)
 	name, _ := self["key_credential"].(string)
 	name = cmp.Or(name, defaultSelfCredential)
 	dir := filepath.Join(s.dir, "credentials")
@@ -147,6 +148,22 @@ func (s *stack) selfSettings(t *testing.T, m map[string]any) {
 	if err := os.Symlink(selfCredential(t, name), filepath.Join(dir, name)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// selfChannel sets images.channel to the channel self's templates were built on, as the router
+// refuses a sandbox whose manifest names another, and the daemon keeps templates by version alone
+func (s *stack) selfChannel(t *testing.T, m map[string]any) {
+	t.Helper()
+	version, _ := table(table(m, "images"), "self")["version"].(string)
+	raw, err := os.ReadFile(selfRecord(t, s.root, version))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec buildRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	table(m, "images")["channel"] = rec.Channel
 }
 
 // selfCredential is the dev client key's path under $CREDENTIALS_DIRECTORY, as systemd gives it
