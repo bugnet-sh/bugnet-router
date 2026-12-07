@@ -1328,9 +1328,10 @@ production ships run from `lanes/c1/router` on `deploy/prod`.
      `sudo /opt/bugnet/host/current/deploy/host/check-host.sh firecracker-outside-core` names.
    - The `cordoned:` line names `window`: the patch window came due during the ship, and the
      script stops at once. Leave the cordon. The window's reboot clears the window's part,
-     while `uncordon` calls the window off (13.5). Whether the ship's own cordon outlives that
-     reboot: `<after Task 22b>`. Read `status` as soon as the core is back. If it reads
-     `taking creates`, the core took creates from its boot unchecked, so cordon it at once:
+     while `uncordon` calls the window off (13.5). The ship's own cordon outlives that reboot,
+     since the core keeps an operator's cordon in `/var/lib/bugnet-host/cordons.json`. Read
+     `status` as soon as the core is back. If it reads `taking creates`, the core took creates
+     from its boot unchecked, so cordon it at once:
      `sudo /opt/bugnet/host/current/bugnet-hostctl cordon --reason ship-host`. Then check the
      lines as in step 4, and uncordon, cordon again with the kept parts alone (above), or roll
      back.
@@ -1378,11 +1379,14 @@ keep the others. It takes `BUGNET_HOST_PING_URL`, `BUGNET_HOST_FAIL_URL` and
 
 A ship keeps an operator's or an escape's cordon: the new core is cordoned again with the old
 reason and stays cordoned after the ship. After a stopped status wait, step 3 says how to keep
-it. Whether that cordon outlives a restart of the core by hand or a reboot:
-`<after Task 22b>`. After either, read `status`, and if the old reason is gone from its
-`cordoned:` line, cordon again with it at once. An escape also keeps `self` closed on the router
-side (13.9), so no reboot reopens its sales. An operator `drain-by` is dropped by a ship and a
-restart alike, so set it again afterwards if it must hold.
+it. That cordon outlives a restart of the core by hand and a reboot: the core keeps an
+operator's reason and a suspected escape in `/var/lib/bugnet-host/cordons.json` on the state
+disk, takes them back as it starts, and only `uncordon` clears them. A file there that does not
+read cordons the core with `the saved cordons do not read: ...`. After either, still read
+`status`, and if the old reason is gone from its `cordoned:` line, cordon again with it at once.
+An escape also keeps `self` closed on the router side (13.9), so no reboot reopens its sales.
+An operator `drain-by` is dropped by a ship and a restart alike, so set it again afterwards if
+it must hold.
 
 ### 13.3 Router rollbacks while `self` has sandboxes
 
@@ -1527,13 +1531,14 @@ sudo /opt/bugnet/host/current/bugnet-hostctl status
 - If another cordon stands at the window (an operator's, an escape, the host table), the reason
   reads `<reason>; window`. The router's job then ends nothing, and the reboot ends those
   sandboxes as `host_reboot`, an outage refund. Lift an operator cordon before Tuesday 04:00 UTC
-  unless that is meant. Whether an operator's or an escape's cordon stands again after the
-  boot: `<after Task 22b>`. So when an escape is suspected, close `self` on the router side at
-  once, as 13.9 "A suspected escape" says: in `config/router.toml` set
-  `[images] accept = ["2026.11.3"]` and `exempt = ["local", "lium", "boat", "boxd"]`, commit
-  and ship (5.3), and keep it so until the cause is known. No reboot, the Tuesday 04:00 UTC
-  window's or any other, can then reopen `self` sales. For an operator's cordon that must hold,
-  read `status` after the boot and cordon again if its reason is gone.
+  unless that is meant. An operator's or an escape's cordon stands again after the boot, kept in
+  `/var/lib/bugnet-host/cordons.json` until `uncordon`. Even so, when an escape is suspected,
+  close `self` on the router side at once, as 13.9 "A suspected escape" says: in
+  `config/router.toml` set `[images] accept = ["2026.11.3"]` and
+  `exempt = ["local", "lium", "boat", "boxd"]`, commit and ship (5.3), and keep it so until the
+  cause is known. No reboot, the Tuesday 04:00 UTC window's or any other, can then reopen `self`
+  sales. For an operator's cordon that must hold, read `status` after the boot and cordon again
+  if its reason is gone.
 - A failed reboot is not tried again on its own. The window's cordon stays and pages. Reboot by
   hand once the cause is fixed: `sudo systemctl reboot`.
 - When the core was down at 04:00 UTC, or the timer did not run, the core's sweep starts the
@@ -1832,10 +1837,10 @@ The core keeps a list of problem lines. Three places show them:
 | `no reading of the host: ...` | The core cannot read memory or CPU. Admission refuses every create | Read the error; restart the core only cordoned (13.11) |
 | `core <what>: <error>` | A failure in the core's own work, such as `core recovery <id> end`, `core recovery orphan <kind> <name>`, `core window` or `core volume <n>` | Read the error. Each clears itself once the work succeeds; one that stands needs a person |
 
-**A suspected escape.** The core ended that VM and cordoned. Whether that cordon outlives a
-reboot: `<after Task 22b>`. The patch window reboots at Tuesday 04:00 UTC with nobody there
-whenever a fix is pending (13.5). So close `self` on the router side too, at once, and keep it
-closed until the cause is known:
+**A suspected escape.** The core ended that VM and cordoned. That cordon outlives a restart
+and a reboot (`/var/lib/bugnet-host/cordons.json`, cleared only by `uncordon`), but one
+`uncordon` or a lost state disk reopens sales. So close `self` on the router side too, at once,
+and keep it closed until the cause is known:
 
 1. In `lanes/c1/router` on `deploy/prod`, set the `[images]` lines of `config/router.toml` to
    13.3's lever, which accepts no version of `self`'s. At the cut they read
@@ -1929,9 +1934,9 @@ The server is production and lab both (founder decision 3, 2026-12-01). Since st
   ```
 
   A cordon other than the window stops `router-worker`'s heartbeat, so the outside check pages
-  once its grace passes (`<after Task 37>`): that is expected. A ship keeps the cordon. Whether
-  a restart of the core by hand keeps it: `<after Task 22b>`. So after one, read `status` and
-  cordon again if the reason is gone and the work goes on (13.2).
+  once its grace passes (`<after Task 37>`): that is expected. A ship keeps the cordon, and
+  so does a restart of the core by hand (`/var/lib/bugnet-host/cordons.json`). After one, still
+  read `status` and cordon again if the reason is gone and the work goes on (13.2).
 - `bugnet` stays out of the `kvm` and `lxd` groups, and `/opt/lab/bin` stays removed
   (`setup-host.sh --after-lab` ran on 2026-12-04). `setup-host.sh --lab` is never run again: once
   the daemon is shipped, `check-host.sh` fails while the lab is open.

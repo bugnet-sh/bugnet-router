@@ -125,9 +125,10 @@ In order, a ship:
    rollback restarts either uncordoned, as does a ship that found the core unit stopped and
    then finds it running. Such a rollback reads no earlier cordon, and opens sales once the new
    core reads ok: read `journalctl -u bugnet-host` for an escape, a stray VMM or an
-   operator's cordon, and cordon the new core for it. A core forgets its cordons as it
-   restarts, so the new core is cordoned at once, with the kept reason if there is one, as
-   soon as it answers (up to 10 minutes while it adopts its VMs).
+   operator's cordon, and cordon the new core for it. A core keeps only an operator's and an
+   escape's cordon as it restarts (`/var/lib/bugnet-host/cordons.json`), so the new core is
+   cordoned at once, with the kept reason if there is one, as soon as it answers (up to 10
+   minutes while it adopts its VMs).
 8. Writes `fc-shipped` after the restart, so the old core never reads a version it does not
    run, puts a `--relay` pair through `bugnet-hostctl certs put`, and enables the patch window,
    heartbeat and release check timers.
