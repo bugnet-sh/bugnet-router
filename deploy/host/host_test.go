@@ -2313,6 +2313,35 @@ echo "after the ship: $(sed -n 2p <<<"$("$current/bugnet-hostctl" status)")"
 	}
 }
 
+// r2 adv M3, a carried cordon the new core lost after its hold fails the ship, cordoned again
+func TestShipHostReadsCarriedCordon(t *testing.T) {
+	out, calls := shipCore(t, map[string]string{"escape": "escape suspected"}, `
+read_core
+restart_core
+rm -f "$current/operator"
+wait_status >/dev/null
+if ! ( open_sales ) 2>&1; then echo "the ship failed"; fi
+echo "after the ship: $(cordon_of "$("$current/bugnet-hostctl" status)")"
+`)
+	if !strings.Contains(out, "the core lost the cordon the ship carried, for escape suspected") ||
+		!strings.Contains(out, "the ship failed\n") ||
+		!strings.Contains(out, "after the ship: escape suspected\n") ||
+		strings.Contains(calls, "uncordon") {
+		t.Errorf("a ship called a lost carried cordon kept:\n%s\n%s", out, calls)
+	}
+	// a carried cordon still there passes
+	out, _ = shipCore(t, map[string]string{"escape": "escape suspected"}, `
+read_core
+restart_core
+wait_status >/dev/null
+open_sales
+`)
+	if !strings.Contains(out, "the core was cordoned before the ship, for escape suspected, so "+
+		"it stays cordoned") {
+		t.Errorf("a carried cordon still there fails the ship:\n%s", out)
+	}
+}
+
 // r2 review m1, an escape raised while the old core waits out its creates outlives the restart
 func TestShipHostRereadsOldCore(t *testing.T) {
 	out, calls := shipCore(t, nil, `

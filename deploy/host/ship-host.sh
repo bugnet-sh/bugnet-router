@@ -952,10 +952,37 @@ taking() {
 		"uncordon, for $(cordon_of "$out")"
 }
 
+# still_held reads status once more, the carried cordon's every part still there (adv M3)
+still_held() {
+	local ctl=$current/bugnet-hostctl out cordon p lost=''
+	if ((dry)); then
+		printf '+ %s status, which must read cordoned for %s\n' "$ctl" "$held"
+		return 0
+	fi
+	out=$("$ctl" status 2>&1 </dev/null) || true
+	cordon=$(cordon_of "$out")
+	while IFS= read -r p; do
+		if ! has_part "$cordon" "$p"; then
+			lost=${lost:+$lost; }$p
+		fi
+	done < <(cordon_parts "$held")
+	if [[ -z $lost ]]; then
+		say "the core was cordoned before the ship, for $held, so it stays cordoned"
+		return 0
+	fi
+	# a core restarted after the ship's cordon forgot it, so it is cordoned again before the stop
+	if "$ctl" cordon --reason "$held" </dev/null >/dev/null 2>&1; then
+		die "the core lost the cordon the ship carried, for $lost, so it restarted during the" \
+			"ship, it is cordoned for $held again, read journalctl -u bugnet-host"
+	fi
+	die "the core lost the cordon the ship carried, for $lost, and took no cordon again, so" \
+		"cordon it with $ctl cordon --reason '$held' and read journalctl -u bugnet-host"
+}
+
 # open_sales uncordons the core and reads it take creates, unless an earlier cordon was carried
 open_sales() {
 	if [[ -n $held ]]; then
-		say "the core was cordoned before the ship, for $held, so it stays cordoned"
+		still_held
 		return 0
 	fi
 	run "$current/bugnet-hostctl" uncordon
