@@ -929,8 +929,8 @@ recheck_core() {
 	fi
 	# an escape or disk part raised during the wait for creates, ahead of the kept reason's cut
 	held=$(reason_text "$(kept_cordon "$(cordon_of "$out")${held:+; $held}")" "$held_max")
-	# a problem line the old core raised during the wait is one the old core had
-	before=${before:+$before$'\n'}$(problems_of "$out")
+	# lines the old core raised during the wait are its own, not a certificate's, which --keys sets
+	before=${before:+$before$'\n'}$(problems_of "$out" | grep -v '^certificate ' || true)
 }
 
 # window_due stops a ship the patch window came due in, leaving the cordon for its reboot

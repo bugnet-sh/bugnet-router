@@ -2447,6 +2447,18 @@ echo "after the ship: $(sed -n 2p <<<"$("$current/bugnet-hostctl" status)")"
 	if !strings.Contains(out, "after the ship: taking creates\n") {
 		t.Errorf("a problem line the old core raised during the wait failed the ship:\n%s", out)
 	}
+	// r4 adv M1, but a certificate line then may come from the pair --keys installed, so it counts
+	out, calls = shipCore(t, nil, `
+read_core
+wait_creates() { echo "certificate api expires 2026-12-20T00:00:00Z" > "$current/problem"; }
+restart_core
+if ! ( wait_status ) 2>&1; then echo "the ship failed"; fi
+`)
+	if !strings.Contains(out, "for certificate api expires 2026-12-20T00:00:00Z, so the core "+
+		"stays cordoned") || !strings.Contains(out, "the ship failed\n") ||
+		strings.Contains(calls, "uncordon") {
+		t.Errorf("a certificate line raised during the wait passed the ship:\n%s\n%s", out, calls)
+	}
 	// a window that comes due before the restart stops the ship with the old core cordoned
 	out, calls = shipCore(t, nil, `
 read_core
