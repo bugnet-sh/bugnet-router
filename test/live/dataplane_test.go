@@ -1912,12 +1912,12 @@ const (
 	secretName = "ECHO_TOKEN"
 	// applyWithin is how long a secret may take to reach the sandbox's environment
 	applyWithin = time.Minute
-	// restartWithin is how long X4 gives systemd to bring the forwarder back
+	// restartWithin is how long X4 gives the forwarder's supervisor to bring it back
 	restartWithin = 45 * time.Second
 )
 
 // secretProviders are the providers whose secret rows run, never local
-var secretProviders = []string{"e2b", "boxd", "koyeb", "boat"}
+var secretProviders = []string{"e2b", "boxd", "koyeb", "boat", "self"}
 
 func init() {
 	for _, id := range []string{"X1", "X2", "X3", "X4", "X5", "X6"} {
