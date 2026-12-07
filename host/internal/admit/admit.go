@@ -55,10 +55,11 @@ func Free(r Reading, a hostcfg.Admission) int64 {
 	return r.MemAvailableMiB - min(max(r.TemplatesMiB, 0), a.TemplateBudgetMiB)
 }
 
-// Charge is a new VM's count until its first reading, plus its template copy under 12.2 b
+// Charge is a new VM's least count until it settles, and its template copy under 12.2 b
 func Charge(a hostcfg.Admission, tplNonZeroMiB int64) int64 {
 	if a.ShareTemplate {
-		return a.StartChargeMiB
+		// an idle VM's balloon pause brings it near its template's non-zero size (LR Task 33)
+		return max(a.StartChargeMiB, tplNonZeroMiB)
 	}
 	return a.StartChargeMiB + max(tplNonZeroMiB, 0)
 }

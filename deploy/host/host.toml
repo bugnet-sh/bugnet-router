@@ -75,7 +75,8 @@ memory = "touched"
 share_template = true
 # New starts stop once real use plus the new VM's charge passes this share of the budget
 start_line_percent = 85
-# A new VM's charge until its first reading, plus its template copy under 12.2 b
+# A new VM's least charge until it first pauses or settles, its template's non-zero size if larger
+# Task 33, an idle 2x4 grows from 29 to 74 MiB at its balloon pause, past what admission read
 # Task 3b, a 2x2 holds 62 MiB 4 s after create with the boot steps and 132 MiB at most in 20 s
 start_charge_mib = 128
 # MemAvailable under this ends VMs as memory_reclaim until it is back at host_floor_mib

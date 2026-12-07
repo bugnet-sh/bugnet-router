@@ -23,6 +23,7 @@ import (
 	hostv1 "github.com/bugnet-sh/bugnet-proto/gen/go/bugnet/host/v1"
 	"github.com/bugnet-sh/bugnet-run/agentwire"
 
+	"github.com/bugnet-sh/bugnet-router/host/internal/admit"
 	"github.com/bugnet-sh/bugnet-router/host/internal/cgroup"
 	"github.com/bugnet-sh/bugnet-router/host/internal/disk"
 	"github.com/bugnet-sh/bugnet-router/host/internal/envelope"
@@ -213,8 +214,9 @@ func TestRefusals(t *testing.T) {
 
 func TestConcurrentCreatesHoldTheLine(t *testing.T) {
 	r := newRig(t)
-	// room under the start line for three starting charges of host.toml's start_charge_mib
-	r.cgroups.use["/helpers"] = (startLine - 3*r.core.cfg.Admission.StartChargeMiB - 10) << 20
+	// room under the start line for three starting charges of a canary
+	charge := admit.Charge(r.core.cfg.Admission, r.tpls.NonZeroMiB("", "canary"))
+	r.cgroups.use["/helpers"] = (startLine - 3*charge - 10) << 20
 	r.core.Sweep()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -238,6 +240,60 @@ func TestConcurrentCreatesHoldTheLine(t *testing.T) {
 	wg.Wait()
 	if ok != 3 || full != 7 {
 		t.Errorf("%d made and %d no_room, want 3 and 7", ok, full)
+	}
+}
+
+// setUse sets what a VM's cgroup reads as its real use
+func (r *rig) setUse(id string, mib int64) {
+	r.core.mu.Lock()
+	path := r.core.vms[id].slot.scope.Group().Path
+	r.core.mu.Unlock()
+	r.cgroups.mu.Lock()
+	r.cgroups.use[path] = mib << 20
+	r.cgroups.mu.Unlock()
+}
+
+func TestStartChargeHeldUntilTheVMSettles(t *testing.T) {
+	r := newRig(t)
+	a := r.core.cfg.Admission
+	charge := admit.Charge(a, r.tpls.NonZeroMiB("", "2x2"))
+	flight := func() int64 { r.core.refresh(r.clock()); return r.core.Reading().InFlightMiB }
+
+	// a running VM counts its charge, less what it uses, past its first reading
+	rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+	r.setUse(rec.ID, 30)
+	if got := flight(); got != charge-30 {
+		t.Errorf("a fresh VM using 30 MiB holds %d MiB in flight, want %d", got, charge-30)
+	}
+	r.setUse(rec.ID, charge+5)
+	if got := flight(); got != 0 {
+		t.Errorf("a VM past its charge holds %d MiB in flight, want 0", got)
+	}
+	// its first pause ends the charge for good, the balloon's growth then read as use
+	r.setUse(rec.ID, 30)
+	r.core.mu.Lock()
+	r.core.vms[rec.ID].paused = true
+	r.core.mu.Unlock()
+	if got := flight(); got != 0 {
+		t.Errorf("a paused VM holds %d MiB in flight, want 0", got)
+	}
+	r.core.mu.Lock()
+	r.core.vms[rec.ID].paused = false
+	r.core.mu.Unlock()
+	if got := flight(); got != 0 {
+		t.Errorf("a woken VM holds %d MiB in flight again, want 0", got)
+	}
+
+	// a VM that never pauses settles after idle_after, balloon_wait and one sweep
+	busy := r.create(r.prod(), "k2", "2x2", time.Hour)
+	r.setUse(busy.ID, 30)
+	r.advance(a.IdleAfter + a.BalloonWait + SweepEvery - time.Second)
+	if got := flight(); got != charge-30 {
+		t.Errorf("a VM short of settling holds %d MiB in flight, want %d", got, charge-30)
+	}
+	r.advance(time.Second)
+	if got := flight(); got != 0 {
+		t.Errorf("a settled VM holds %d MiB in flight, want 0", got)
 	}
 }
 
