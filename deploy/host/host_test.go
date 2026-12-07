@@ -2516,8 +2516,10 @@ if ! ( restart_core ) 2>&1; then echo "the run failed"; fi
 		t.Fatal(err)
 	}
 	out = shipDry(t, router, root, nil, "--rollback")
+	ls := lines(out)
 	if !strings.Contains(out, "the running core does not answer status, so no earlier cordon") ||
-		!has(lines(out), "+ systemctl restart bugnet-host.service bugnet-host-relay.service "+
+		!has(ls, "+ a refused dial restarts the core uncordoned, as it answered no status") ||
+		!has(ls, "+ systemctl restart bugnet-host.service bugnet-host-relay.service "+
 			"bugnet-host-logs.service") {
 		t.Errorf("a rollback stopped on a core that answers no call:\n%s", out)
 	}

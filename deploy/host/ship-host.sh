@@ -892,10 +892,15 @@ cordon_old() {
 	local out
 	if ((dry)); then
 		run "$1" cordon --reason "$(hold_reason)"
+		if ((!answered)); then
+			printf '+ a refused dial restarts the core uncordoned, as it answered no status\n'
+		fi
 		return 0
 	fi
 	if out=$("$1" cordon --reason "$(hold_reason)" 2>&1 </dev/null); then
-		printf '%s\n' "$out"
+		if [[ -n $out ]]; then
+			printf '%s\n' "$out"
+		fi
 		return 0
 	fi
 	# the core serves its API only once its control socket listens, so a refused dial means no API
