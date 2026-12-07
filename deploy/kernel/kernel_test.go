@@ -684,6 +684,27 @@ func TestImageBuildBakesTheReleaseRunner(t *testing.T) {
 	}
 }
 
+// self-base.sh pushes with oras under sudo, so root holds a ghcr.io login of its own
+func TestSelfBaseLogsInForRoot(t *testing.T) {
+	selfBase := job(t, read(t, "../../.github/workflows/image.yml"), "self-base")
+	for _, want := range []string{
+		`| sudo oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin`,
+		`sudo -E env "PATH=$PATH" deploy/image/self-base.sh`,
+	} {
+		if !strings.Contains(selfBase, want) {
+			t.Errorf("the self-base job lacks %q", want)
+		}
+	}
+	script := read(t, "../image/self-base.sh")
+	for _, want := range []string{
+		`chown --reference="$RECORD" "$tmp"`, `chmod --reference="$RECORD" "$tmp"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("self-base.sh lacks %q, so root's record is unread by the next step", want)
+		}
+	}
+}
+
 func TestKernelJobRunsOnlyOnKernelTags(t *testing.T) {
 	src := read(t, "../../.github/workflows/image.yml")
 	for _, want := range []string{
