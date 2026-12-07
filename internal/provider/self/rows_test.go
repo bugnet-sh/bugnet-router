@@ -1085,8 +1085,9 @@ func TestSELF11(t *testing.T) {
 		t.Fatalf("io.max names no device, %q", ioMax)
 	}
 	dev := fields[0]
-	r.bg(ctx, t, a, "sh", "-c", "dd if=/dev/zero of=/var/tmp/fill bs=1M 2>/var/tmp/fill.err; "+
-		"echo filled >> /var/tmp/fill.err")
+	// dd's message goes to /run, a tmpfs, as the full disk takes no new block for it
+	r.bg(ctx, t, a, "sh", "-c", "dd if=/dev/zero of=/var/tmp/fill bs=1M 2>/run/fill.err; "+
+		"echo filled >> /run/fill.err")
 	pause(ctx, t, 10*time.Second)
 	stat := cgroupFile(t, ra, "io.stat")
 	sum := `awk -v dev=` + dev + ` '$1 == dev { for (i = 2; i <= NF; i++) ` +
@@ -1106,7 +1107,7 @@ func TestSELF11(t *testing.T) {
 	deadline := time.Now().Add(15 * time.Minute)
 	var log string
 	for {
-		log = r.sh(ctx, t, a, "cat /var/tmp/fill.err 2>/dev/null; true")
+		log = r.sh(ctx, t, a, "cat /run/fill.err 2>/dev/null; true")
 		if strings.Contains(log, "filled") {
 			break
 		}
