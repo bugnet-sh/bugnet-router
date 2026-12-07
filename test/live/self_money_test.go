@@ -156,8 +156,7 @@ func (s *stack) selfSettings(t *testing.T, m map[string]any) {
 	}
 }
 
-// selfChannel sets images.channel to the channel self's templates were built on, as the router
-// refuses a sandbox whose manifest names another, and the daemon keeps templates by version alone
+// selfChannel sets images.channel to the one self's templates were built on, which the saga checks
 func (s *stack) selfChannel(t *testing.T, m map[string]any) {
 	t.Helper()
 	version, _ := table(table(m, "images"), "self")["version"].(string)

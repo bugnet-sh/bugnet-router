@@ -92,8 +92,7 @@ func rowGuestStops(t *testing.T, s *stack) {
 	p := liveAdapter(t, s.provider)
 	stops := []string{"sudo poweroff", "sudo kill -9 1"}
 	if s.provider == "self" {
-		// self's image has no poweroff and its init, as any VM's, ignores SIGKILL, so root's two
-		// stops are the reboot call poweroff -f makes and a kernel crash
+		// self has no poweroff and its init ignores SIGKILL, so root stops it by syscall or crash
 		stops = []string{asRoot + `$S python3 -c 'import ctypes, os; os.sync(); ` +
 			`ctypes.CDLL(None).reboot(0x4321FEDC)'`, asRoot + `echo c | $S tee /proc/sysrq-trigger`}
 	}
