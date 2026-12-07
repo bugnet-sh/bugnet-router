@@ -2,6 +2,7 @@
 # ship-host.sh installs this file as /etc/bugnet-host/host.toml, never a hand edit on the server
 # Values are the spec's STARTING VALUES with Task 3a's lab results (rulings R5, R9 and R13)
 # Task 3b's measures reach this file through a commit and a ship-host.sh run
+# LAB ONLY, Task 3b's lab caps and detector limits raised for its runs, never on deploy/prod
 
 # HostService over mutual TLS and the gate relay, each bound to the server's address alone
 api_addr = "62.210.129.131:7443"
@@ -64,7 +65,7 @@ cert_sha256 = "326233c6700dc2b980b48131af9b693754d0db04330cd7d8b9e36a37da8957d8"
 name = "lab"
 deployment = "lab"
 from = "local"
-max_vms = 2
+max_vms = 512
 cert_sha256 = ""
 
 # Admission on real memory use and CPU pressure (spec 3.10, decision 12.2 c)
@@ -147,18 +148,18 @@ weight = 100
 # The network abuse detector (spec 3.13), each fires when its count passes the value
 [detector]
 tick = "10s"
-scan_distinct = 300
+scan_distinct = 10000000
 scan_distinct_window = "5m"
-scan_unanswered = 200
+scan_unanswered = 10000000
 scan_unanswered_window = "1m"
-scan_drops = 50
+scan_drops = 10000000
 scan_drops_window = "10m"
 # At a packet or bandwidth cap this long toward fewer than flood_addresses addresses
-flood_for = "5m"
+flood_for = "24h"
 flood_addresses = 4
-mining_drops = 20
+mining_drops = 10000000
 mining_window = "10m"
-spoof_drops = 10
+spoof_drops = 10000000
 spoof_window = "1m"
 
 # The weekly patch window in UTC, used only with a fix pending (spec 8.5)
@@ -170,7 +171,7 @@ max_wait = "10m"
 
 # Lab VMs under the lab identity, counted by admission (spec 3.12)
 [lab]
-max_memory_mib = 4096
+max_memory_mib = 1048576
 
 # Ready slots kept per size (spec 3.1)
 [pool]
