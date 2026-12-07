@@ -41,7 +41,19 @@ env_needed="BUGNET_HOST_PING_URL BUGNET_HOST_FAIL_URL"
 server_keys="host-ca.pem host-server.pem host-server-key.pem"
 # The router's [self] ready_timeout, the longest a create may still run once cordoned
 ready_timeout=60
+# How long the restarted core may take to answer, its recovery adopting every VM first
+hold_wait=600
 status_wait=180
+# A ship refuses a drain_by this close, its longest run from the server's check to its uncordon
+window_guard=$((ready_timeout + hold_wait + status_wait + 60))
+# The cordon reasons a ship sets, while it runs and once its status wait failed
+ship_reason=ship-host
+fail_reason="ship-host status not ok"
+# An earlier cordon a ship carries is cut to this many bytes, so the failed wait's fits in 200
+held_max=170
+# The server half's lock and log, a dropped SSH session leaving the run going to its end
+lock=/run/lock/bugnet-ship-host.lock
+log=/var/log/bugnet-ship-host.log
 version_re='^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$'
 
 dry=0
@@ -83,8 +95,9 @@ clean_version() {
 			-e 's/^v//'
 }
 
+# good_version refuses the two link names and the .new names a switch renames from
 good_version() {
-	[[ $1 =~ $version_re && $1 != current && $1 != previous ]]
+	[[ $1 =~ $version_re && $1 != current && $1 != previous && $1 != *.new ]]
 }
 
 #### The Mac's half
@@ -378,8 +391,8 @@ bugnet@62.210.129.131"}"
 	if [[ -z $version ]]; then
 		version=$(date -u +%Y%m%d-%H%M)-$(git -C "$router" rev-parse --short HEAD)
 	fi
-	good_version "$version" || die "a version is letters, digits, . and -, never current or" \
-		"previous"
+	good_version "$version" || die "a version is letters, digits, . and -, never current," \
+		"previous or a name ending in .new"
 	fc_tag=$(pin FC_VERSION)
 	fc_url=$(pin FC_URL)
 	fc_tgz_sha=$(pin FC_TGZ_SHA256)
@@ -593,6 +606,11 @@ install_settings() {
 	run install -m 0644 -o root -g root "$dir/deploy/vps/config/mining-pools.txt" \
 		"$etc/mining-pools.txt"
 	IFS=, read -r -a list <<<"$units"
+	u=bugnet-host-relay.socket
+	if [[ -f $root$dir/deploy/host/systemd/$u ]] &&
+		! cmp -s "$root$dir/deploy/host/systemd/$u" "$root$unit_dir/$u"; then
+		socket_new=1
+	fi
 	for u in ${list[@]+"${list[@]}"}; do
 		run install -m 0644 -o root -g root "$dir/deploy/host/systemd/$u" "$unit_dir/$u"
 	done
@@ -636,6 +654,8 @@ wait_creates() {
 			"$state"
 		return 0
 	fi
+	# a create admitted just before the cordon writes its record a moment later
+	sleep 2
 	for ((i = 0; i < ready_timeout; i++)); do
 		if ! grep -l -s -F '"state":"creating"' "$state"/vms/*.json >/dev/null; then
 			return 0
@@ -646,71 +666,152 @@ wait_creates() {
 		"given up on it"
 }
 
-# restart_core keeps the running core's problem lines and cordon, cordons it, waits for its
-# creates, then restarts the three units
+# cordon_parts prints each part of a cordon's reason, which the core joins by semicolon and space
+cordon_parts() {
+	local r=$1
+	while [[ $r == *'; '* ]]; do
+		printf '%s\n' "${r%%; *}"
+		r=${r#*; }
+	done
+	if [[ -n $r ]]; then
+		printf '%s\n' "$r"
+	fi
+}
+
+# cordon_of prints the cordon's reason of a status answer, empty while it takes creates
+cordon_of() {
+	sed -n 's/^cordoned: //p' <<<"$1"
+}
+
+# own_part answers whether a cordon part is one a ship sets
+own_part() {
+	[[ $1 == "$ship_reason" || $1 == "$fail_reason" ]]
+}
+
+# auto_part answers whether the core sets a cordon part itself, so a restarted core reads it anew
+auto_part() {
+	case $1 in
+	'recovery has not finished' | 'the Firecracker version is unread'* | \
+		'the thin pool is full' | 'disk failed: '* | 'host table missing or changed: '* | window)
+		return 0
+		;;
+	esac
+	return 1
+}
+
+# has_part answers whether a cordon's reason holds a part
+has_part() {
+	local p
+	while IFS= read -r p; do
+		if [[ $p == "$2" ]]; then
+			return 0
+		fi
+	done < <(cordon_parts "$1")
+	return 1
+}
+
+# kept_cordon prints the parts of the old core's cordon a ship carries, an operator's or an escape
+# A core forgets those as it restarts, and sets its own parts and the window's again by itself
+kept_cordon() {
+	local p out=''
+	while IFS= read -r p; do
+		if [[ -n $p ]] && ! own_part "$p" && ! auto_part "$p"; then
+			out=${out:+$out; }$p
+		fi
+	done < <(cordon_parts "$1")
+	printf '%s' "$out"
+}
+
+# reason_text keeps the printable ASCII of a cordon reason, at most $2 bytes, as the core takes it
+reason_text() {
+	printf '%s' "$1" | LC_ALL=C tr -cd '\040-\176' | head -c "$2"
+}
+
+# hold_reason prints the cordon a ship holds the core with, an earlier one kept
+hold_reason() {
+	printf '%s' "${held:-$ship_reason}"
+}
+
+# read_core reads the running core's status before any change, refusing while the window is near
+# It keeps the old core's problem lines and the parts of its cordon the restarted core needs
+read_core() {
+	local ctl=$current/bugnet-hostctl out drain now at
+	if ! active bugnet-host.service; then
+		say "bugnet-host.service is not running, so no window or earlier cordon is read"
+		return 0
+	fi
+	out=$("$root$ctl" status 2>/dev/null </dev/null) || true
+	if ! grep -q '^version ' <<<"$out"; then
+		say "the running core does not answer status, so no window or earlier cordon is read"
+		return 0
+	fi
+	# a ship's cordon hides the window from the router, and its uncordon calls the window off
+	if has_part "$(cordon_of "$out")" window; then
+		die "the patch window cordons the core, so nothing ships before the window's reboot"
+	fi
+	drain=$(sed -n 's/^drain_by //p' <<<"$out")
+	if [[ -n $drain ]]; then
+		now=$(date -u +%s)
+		at=$(date -u -d "$drain" +%s) || die "the core's drain_by $drain reads as no time"
+		((at - now > window_guard)) || die "the core's drain_by $drain comes within" \
+			"$window_guard s, so nothing ships before it passes"
+	fi
+	before=$(sed -n 's/^problem: //p' <<<"$out" | grep -v '^cordoned: ') || true
+	held=$(reason_text "$(kept_cordon "$(cordon_of "$out")")" "$held_max")
+}
+
+# restart_core cordons the running core, waits for its creates, then restarts the three units
 restart_core() {
-	local ctl=$base/$old/bugnet-hostctl out
+	local ctl=$base/$old/bugnet-hostctl
 	if [[ ! -x $root$ctl ]]; then
 		ctl=$current/bugnet-hostctl
 	fi
-	if ! active bugnet-host.service; then
-		say "bugnet-host.service is not running, so nothing is cordoned"
-	elif ((dry)); then
-		printf '+ %s status, its problem lines and cordon kept for the restarted core\n' "$ctl"
-	else
-		out=$("$ctl" status 2>/dev/null </dev/null) || true
-		before=$(printf '%s\n' "$out" | sed -n 's/^problem: //p' | grep -v '^cordoned: ') || true
-		held=$(kept_cordon "$(printf '%s\n' "$out" | sed -n 's/^cordoned: //p' | head -n 1)")
-	fi
 	if active bugnet-host.service; then
-		run "$ctl" cordon --reason ship-host || die "the running core took no cordon, and" \
-			"$current names $version now, restart it by hand or roll back with --rollback"
+		run "$ctl" cordon --reason "$(hold_reason)" || die "the running core took no cordon," \
+			"and $current names $version now, restart it by hand or roll back with --rollback"
 		wait_creates
+	else
+		say "bugnet-host.service is not running, so nothing is cordoned"
 	fi
-	run systemctl restart "${restart_units[@]}"
+	if ((socket_new)); then
+		# a changed socket unit takes effect only once the socket itself restarts
+		run systemctl restart bugnet-host-relay.socket "${restart_units[@]}"
+	else
+		run systemctl restart "${restart_units[@]}"
+	fi
 	hold_new
 }
 
-# kept_cordon prints the part of a cordon's reason a ship keeps, an earlier ship's own left out,
-# so a ship after a failed one opens sales again
-kept_cordon() {
-	local r=$1
-	r=${r#ship-host status not ok}
-	r=${r#ship-host}
-	r=${r#; }
-	printf '%s' "$r"
-}
-
-# hold_new cordons the restarted core until its status reads ok, an earlier cordon's reason kept,
-# since a core forgets its cordons as it restarts
+# hold_new cordons the restarted core until its status is read, since a core forgets its cordons
 hold_new() {
-	local reason=${held:-ship-host} i
-	reason=${reason:0:200}
+	local reason i
+	reason=$(hold_reason)
 	if ((dry)); then
 		run "$current/bugnet-hostctl" cordon --reason "$reason"
 		return 0
 	fi
-	# the core's socket answers a few seconds after its start
-	for ((i = 0; i < status_wait; i++)); do
+	# the socket answers once recovery adopted every VM and the first sweep ran
+	for ((i = 0; i < hold_wait; i++)); do
 		if "$current/bugnet-hostctl" cordon --reason "$reason" </dev/null >/dev/null 2>&1; then
 			return 0
 		fi
 		sleep 1
 	done
-	die "the restarted core never answered on its control socket, read journalctl -u" \
-		"bugnet-host, then roll back with ship-host.sh --rollback"
+	die "the restarted core never answered on its control socket within $hold_wait s, so it is" \
+		"not cordoned, cordon it with bugnet-hostctl cordon --reason '$reason' once it answers," \
+		"read journalctl -u bugnet-host, then roll back with ship-host.sh --rollback"
 }
-
 # first_start makes the pool before the core's first start, then starts the units (Task 11)
 first_start() {
 	run bash "$base/$version/deploy/host/setup-host.sh" --pool
 	run systemctl enable --now "${core_units[@]}"
 	# before the first status, so the heartbeat already carries what keeps it from ok
 	timers_on
-	# the release check runs once now, so its line never holds the first status (R54)
+	# the release check runs once now in its own confined unit, so its line never holds the status
 	run install -d -m 0755 -o root -g root "$state/release"
-	run "$current/bugnet-hostctl" fc-watch || die "bugnet-hostctl fc-watch failed, so" \
-		"fc-release.json is missing and the status cannot read ok"
+	run systemctl start bugnet-host-fcwatch.service || die "bugnet-host-fcwatch.service failed," \
+		"read journalctl -u bugnet-host-fcwatch, fc-release.json is missing and the status cannot" \
+		"read ok (R54)"
 }
 
 # timers_on enables and starts the window, heartbeat and release check timers (R54, S30)
@@ -746,15 +847,22 @@ put_relay() {
 	die "bugnet-hostctl certs put failed for 30 s, so the relay has no certificate"
 }
 
-# unexpected prints the problem lines of a status answer the ship waits out, leaving out the
-# cordons, the lines the old core had and, after a Firecracker change, missing templates (R65)
-# The lines of an unread certificate, release check or fc-shipped and of an old binary still
-# running always count (R54)
+# unexpected prints the problem lines of a status answer a ship waits out
+# Every cordon part counts but the ship's own and the ones it carried (review I1)
+# Lines the old core had and, after a Firecracker change, missing templates do not count (R65)
+# An unread certificate, release check or fc-shipped and an old binary running always count (R54)
 unexpected() {
-	local l
+	local l p
 	while IFS= read -r l; do
 		case $l in
-		'problem: cordoned: '*) continue ;;
+		'problem: cordoned: '*)
+			while IFS= read -r p; do
+				if ! own_part "$p" && ! has_part "$held" "$p"; then
+					printf 'cordoned: %s\n' "$p"
+				fi
+			done < <(cordon_parts "${l#problem: cordoned: }")
+			continue
+			;;
 		'problem: '*) l=${l#problem: } ;;
 		*) continue ;;
 		esac
@@ -768,17 +876,16 @@ unexpected() {
 		if [[ -n $fc_changed && $l == 'template missing: '* ]]; then
 			continue
 		fi
-		if [[ -n $before ]] && printf '%s\n' "$before" | grep -Fqx -- "$l"; then
+		if [[ -n $before ]] && grep -Fqx -- "$l" <<<"$before"; then
 			continue
 		fi
 		printf '%s\n' "$l"
 	done <<<"$1"
 }
 
-# wait_status waits for status to read ok, the certificate and release lines gone among them
-# (R54), and leaves cordoned a core whose status never does
+# wait_status waits for status to read ok with R54's lines gone, else leaves the core cordoned
 wait_status() {
-	local ctl=$current/bugnet-hostctl out='' left='' i
+	local ctl=$current/bugnet-hostctl out='' left='' i reason
 	if ((dry)); then
 		printf '+ wait up to %d s for %s status to read ok\n' "$status_wait" "$ctl"
 		return 0
@@ -786,7 +893,13 @@ wait_status() {
 	for ((i = 0; i < status_wait; i += 2)); do
 		out=$("$ctl" status 2>&1 </dev/null) || true
 		# an answer of the core, not a failed dial
-		if printf '%s\n' "$out" | grep -q '^version '; then
+		if grep -q '^version ' <<<"$out"; then
+			if has_part "$(cordon_of "$out")" window; then
+				printf '%s\n' "$out" >&2
+				die "the patch window came due during the ship, so the core stays cordoned" \
+					"and its reboot clears that, while bugnet-hostctl uncordon would call the" \
+					"window off"
+			fi
 			left=$(unexpected "$out")
 			if [[ -z $left ]]; then
 				printf '%s\n' "$out"
@@ -796,14 +909,49 @@ wait_status() {
 		sleep 2
 	done
 	printf '%s\n' "$out" >&2
-	"$ctl" cordon --reason "ship-host status not ok" </dev/null >/dev/null 2>&1 || true
+	# an earlier cordon's parts stay, so the next ship or rollback carries them again (adv I2)
+	reason=${held:+$held; }$fail_reason
+	"$ctl" cordon --reason "$reason" </dev/null >/dev/null 2>&1 || true
 	die "status did not read ok within $status_wait s${left:+, for ${left//$'\n'/, }}, so the" \
-		"core stays cordoned, fix that, then uncordon it or roll back with ship-host.sh --rollback"
+		"core stays cordoned for $reason, fix that, then uncordon it" \
+		"${held:+(which clears $held too) }or roll back with ship-host.sh --rollback"
+}
+
+# taking reads status once more after the uncordon, which must take creates (review I1)
+taking() {
+	local out
+	if ((dry)); then
+		printf '+ %s status, which must read taking creates\n' "$current/bugnet-hostctl"
+		return 0
+	fi
+	out=$("$current/bugnet-hostctl" status 2>&1 </dev/null) || true
+	grep -qx 'taking creates' <<<"$out" || die "the core still reads cordoned after the" \
+		"uncordon, for $(cordon_of "$out")"
+}
+
+# open_sales uncordons the core and reads it take creates, unless an earlier cordon was carried
+open_sales() {
+	if [[ -n $held ]]; then
+		say "the core was cordoned before the ship, for $held, so it stays cordoned"
+		return 0
+	fi
+	run "$current/bugnet-hostctl" uncordon
+	taking
+}
+
+# lock_and_log keeps a second ship out and copies every line to the log
+# A dropped SSH session then leaves the run going to its end, its lines in the log (adv M5)
+lock_and_log() {
+	exec 9>>"$lock"
+	flock -n 9 || die "another ship-host.sh run holds $lock"
+	(umask 077 && : >>"$log")
+	exec > >(tee -p -a "$log") 2>&1
+	say "$(date -u +%Y-%m-%dT%H:%M:%SZ) $mode, its lines also go to $log"
 }
 
 remote_main() {
-	local mode version fc stage units keys relay names old prev fc_changed='' check=0
-	# the old core's problem lines and its cordon's reason, read before the ship cordons it
+	local mode version fc stage units keys relay names old prev fc_changed='' check=0 socket_new=0
+	# the old core's problem lines and the parts of its cordon a ship carries, read by read_core
 	local before='' held=''
 
 	while [[ ${1:-} == --dry-run || ${1:-} == --check ]]; do
@@ -825,6 +973,8 @@ remote_main() {
 	[[ $units == - || $units =~ ^[a-z0-9.,-]+$ ]] || die "the unit list is bad"
 	if ((dry)); then
 		stage='<stage>'
+	elif ((!check)); then
+		lock_and_log
 	fi
 	old=$(link_target "$current")
 	prev=$(link_target "$previous")
@@ -858,6 +1008,9 @@ remote_main() {
 	fi
 	preflight
 	fc_note
+	if [[ $mode != first ]]; then
+		read_core
+	fi
 	if ((check)); then
 		return 0
 	fi
@@ -887,10 +1040,8 @@ remote_main() {
 		timers_on
 	fi
 	wait_status
-	if [[ $mode != first && -n $held ]]; then
-		say "the core was cordoned before the ship, for $held, so it stays cordoned"
-	elif [[ $mode != first ]]; then
-		run "$current/bugnet-hostctl" uncordon
+	if [[ $mode != first ]]; then
+		open_sales
 	fi
 	if ((dry)); then
 		return 0

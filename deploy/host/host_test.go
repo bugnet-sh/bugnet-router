@@ -1584,7 +1584,11 @@ var shipStubs = map[string]string{
 	"sudo": `[ "$1" = -n ] && shift; exec "$@"`,
 	"systemctl": `log; case "$1 $*" in is-enabled*timer*) echo disabled; exit 1;; ` +
 		`is-enabled*) echo enabled; exit 0;; is-active*) exit 0;; esac; exit 0`,
-	"date": `case "$*" in *%Y%m%d*) echo 20261207-0300;; *) echo 2026-12-07T03:00:00Z;; esac`,
+	// now is 2026-12-07T03:00:00Z, and -d reads a time of December 2026 alone
+	"date": `case "$*" in *%Y%m%d*) echo 20261207-0300;; "-u +%s") echo 1796612400;; ` +
+		`"-u -d "*" +%s") set -- $(echo "$3" | tr 'T:Z-' '    '); ` +
+		`echo $((1796601600 + (1$3 - 107) * 86400 + (1$4 - 100) * 3600 + (1$5 - 100) * 60 + ` +
+		`1$6 - 100));; *) echo 2026-12-07T03:00:00Z;; esac`,
 }
 
 // copyTree copies a folder's files but its Go tests
@@ -1762,7 +1766,8 @@ func TestShipHostDryRunOrder(t *testing.T) {
 		`^\+ systemctl restart bugnet-host\.service bugnet-host-relay\.service `+
 			`bugnet-host-logs\.service$`,
 		`^\+ wait up to [0-9]+ s for /opt/bugnet/host/current/bugnet-hostctl status to read ok$`,
-		`^\+ /opt/bugnet/host/current/bugnet-hostctl uncordon$`)
+		`^\+ /opt/bugnet/host/current/bugnet-hostctl uncordon$`,
+		`^\+ /opt/bugnet/host/current/bugnet-hostctl status, which must read taking creates$`)
 	ls := lines(out)
 	for _, want := range []string{
 		"+ ln -sfn " + oldRelease + " /opt/bugnet/host/previous.new",
@@ -1853,6 +1858,32 @@ func TestShipHostRollback(t *testing.T) {
 		t.Errorf("a rollback to Firecracker 1.17.0 does not warn:\n%s", out)
 	}
 
+	// adv M8, a socket unit that changes restarts with the relay, since only that applies it
+	sock := "etc/systemd/system/bugnet-host-relay.socket"
+	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(sock)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		installed string
+		restart   bool
+	}{{"[Socket]\n", false}, {"[Socket]\nListenStream=old\n", true}} {
+		if err := os.WriteFile(filepath.Join(root, prev+"deploy/host/systemd/"+
+			"bugnet-host-relay.socket"), []byte("[Socket]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, sock), []byte(tc.installed), 0o644); err !=
+			nil {
+			t.Fatal(err)
+		}
+		out = shipDry(t, router, root, nil, "--rollback")
+		got := has(lines(out), "+ systemctl restart bugnet-host-relay.socket bugnet-host.service "+
+			"bugnet-host-relay.service bugnet-host-logs.service")
+		if got != tc.restart {
+			t.Errorf("a socket unit %q restarts the socket %v, want %v:\n%s", tc.installed, got,
+				tc.restart, out)
+		}
+	}
+
 	out, err := ship(t, router, shipHost(t, nil), nil, "--dry-run", "--rollback")
 	if err == nil || !strings.Contains(out, "no previous version") {
 		t.Errorf("a rollback with no previous version passed (%v):\n%s", err, out)
@@ -1893,6 +1924,15 @@ func TestShipHostRefusesDirtyTree(t *testing.T) {
 	out = shipDry(t, router, shipHost(t, nil), nil, "--allow-branch")
 	if !strings.Contains(out, "WARNING") || !strings.Contains(out, "+ tar ") {
 		t.Errorf("--allow-branch does not ship with a warning:\n%s", out)
+	}
+
+	// adv M6, a version named like a switch's temp link would wedge every later switch
+	for _, v := range []string{"current.new", "previous.new", "current", "v2.new"} {
+		out, err := ship(t, shipRepo(t, true), shipHost(t, nil), nil, "--dry-run", "--version", v)
+		if err == nil || !strings.Contains(out, "never current") ||
+			strings.Contains(out, "+ tar ") {
+			t.Errorf("a ship of version %s went on (%v):\n%s", v, err, out)
+		}
 	}
 
 	// S13, a core with an identity unpinned serves no TCP, so that ship is refused
@@ -1948,8 +1988,8 @@ func TestShipHostFirst(t *testing.T) {
 			`bugnet-host-relay\.service bugnet-host-logs\.service$`,
 		`^\+ systemctl enable --now bugnet-host-window\.timer bugnet-host-ping\.timer `+
 			`bugnet-host-fcwatch\.timer$`,
-		// R54, the release check runs once, so its line never holds the first status
-		`^\+ /opt/bugnet/host/current/bugnet-hostctl fc-watch$`,
+		// R54, the release check runs once in its confined unit, so its line never holds the status
+		`^\+ systemctl start bugnet-host-fcwatch\.service$`,
 		`^\+ write /var/lib/bugnet-host/fc-shipped \(0644 root:root\)$`,
 		`^\+ /opt/bugnet/host/current/bugnet-hostctl certs put `,
 		`^\+ wait up to [0-9]+ s for /opt/bugnet/host/current/bugnet-hostctl status to read ok$`)
@@ -2100,18 +2140,229 @@ func TestShipHostStatusLines(t *testing.T) {
 	if got != always {
 		t.Errorf("the ship does not wait on the lines R54 names:\n%s", got)
 	}
+	// the core joins its holders' reasons by key, disk, escape, firecracker, hold, host table,
+	// operator, recovery and window, and a restarted core sets its own parts again
 	for reason, want := range map[string]string{
-		"":                              "",
-		"ship-host":                     "",
-		"ship-host status not ok":       "",
-		"window":                        "window",
-		"ship-host; escape suspected":   "escape suspected",
-		"maintenance; window":           "maintenance; window",
-		"ship-host status not ok; disk": "disk",
+		"":                            "",
+		"ship-host":                   "",
+		"ship-host status not ok":     "",
+		"escape suspected; ship-host": "escape suspected",
+		"escape suspected; ship-host status not ok": "escape suspected",
+		"escape suspected; maintenance":             "escape suspected; maintenance",
+		// review I2, the window's cordon is never carried as an operator's
+		"window":              "",
+		"maintenance; window": "maintenance",
+		// review Minor 2 and adv M3, a part the core sets itself is never made sticky
+		"disk failed: io; escape suspected; ship-host status not ok; window": "escape suspected",
+		`the Firecracker version is unread, firecracker --version gave ""; recovery has not ` +
+			`finished`: "",
+		"the thin pool is full; host table missing or changed: x; maintenance": "maintenance",
 	} {
 		if got := shipFuncs(t, map[string]string{"REASON": reason},
 			`kept_cordon "$REASON"`); got != want {
 			t.Errorf("a cordon for %q keeps %q, want %q", reason, got, want)
 		}
+	}
+	// review I1, every cordon part counts but the ship's own and those it carried, old or not
+	for _, tc := range []struct{ held, cordon, want string }{
+		{"", "ship-host", ""},
+		{"", "ship-host status not ok", ""},
+		{"", `the Firecracker version is unread, firecracker --version gave ""; ship-host`,
+			`cordoned: the Firecracker version is unread, firecracker --version gave ""`},
+		{"", "host table missing or changed: bugnet_host differs; ship-host",
+			"cordoned: host table missing or changed: bugnet_host differs"},
+		{"escape suspected", "escape suspected", ""},
+		{"escape suspected; maintenance", "escape suspected; maintenance", ""},
+		{"maintenance", "escape suspected; maintenance", "cordoned: escape suspected"},
+		{"maintenance", "maintenance; window", "cordoned: window"},
+	} {
+		got := shipFuncs(t, map[string]string{"HELD": tc.held, "BEFORE": "cordoned: " + tc.cordon,
+			"STATUS": "version v1 boot b\ncordoned: " + tc.cordon + "\nvms 0 of 512\n" +
+				"problem: cordoned: " + tc.cordon + "\n"},
+			`held=$HELD before=$BEFORE fc_changed=; unexpected "$STATUS"`)
+		if strings.TrimSuffix(got, "\n") != tc.want {
+			t.Errorf("a cordon for %q with %q carried waits on %q, want %q", tc.cordon, tc.held,
+				got, tc.want)
+		}
+	}
+}
+
+// fakeCore is a bugnet-hostctl that keeps its cordon holders in files of its folder
+// It joins them by key as the core does, escape, auto (a part the core sets), operator, window
+const fakeCore = `#!/bin/sh
+d=$(dirname "$0")
+echo "$*" >> "$d/calls"
+case "$1" in
+status)
+	r=''
+	for h in escape auto operator window; do
+		[ -f "$d/$h" ] && r="${r:+$r; }$(cat "$d/$h")"
+	done
+	echo "version v1 boot b"
+	if [ -n "$r" ]; then echo "cordoned: $r"; else echo "taking creates"; fi
+	[ -f "$d/problem" ] && echo "problem: $(cat "$d/problem")"
+	[ -n "$r" ] && echo "problem: cordoned: $r"
+	exit 0 ;;
+cordon) printf '%s' "$3" > "$d/operator" ;;
+uncordon) rm -f "$d/operator" "$d/escape" "$d/window" ;;
+esac
+`
+
+// shipCore runs a snippet against fakeCore with the server half's functions, as root would
+// systemctl restart makes the core forget its escape and operator cordons, as a restart does
+func shipCore(t *testing.T, setup map[string]string, snippet string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	core := filepath.Join(dir, "cur")
+	files := map[string]string{"bugnet-hostctl": fakeCore}
+	for k, v := range setup {
+		files[k] = v
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "state/vms"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(core, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(core, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := shipFuncs(t, map[string]string{"DIR": dir}, `
+base=$DIR old=cur current=$DIR/cur state=$DIR/state root= dry=0 status_wait=2 fc_changed=
+mode=ship version=v2 socket_new=0 before= held=
+active() { return 0; }
+systemctl() { rm -f "$current/escape" "$current/operator"; }
+`+snippet)
+	calls, _ := os.ReadFile(filepath.Join(core, "calls"))
+	return out, string(calls)
+}
+
+// adv I2, a held cordon survives a failed status wait and the rollback the script advises
+func TestShipHostKeepsCordon(t *testing.T) {
+	out, calls := shipCore(t, map[string]string{"escape": "escape suspected",
+		"problem": "certificate unreadable: relay: no such file"}, `
+read_core
+restart_core
+if ! ( wait_status ) >/dev/null 2>&1; then echo "the ship failed"; fi
+echo "after the ship: $(cordon_of "$("$current/bugnet-hostctl" status)")"
+rm -f "$current/problem"
+before= held=
+read_core
+restart_core
+wait_status >/dev/null
+open_sales
+echo "after the rollback: $(cordon_of "$("$current/bugnet-hostctl" status)")"
+`)
+	for _, want := range []string{"the ship failed",
+		"after the ship: escape suspected; ship-host status not ok",
+		"after the rollback: escape suspected"} {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("the run lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(calls, "uncordon") {
+		t.Errorf("a ship uncordoned a core cordoned for an escape:\n%s", calls)
+	}
+	// the escape cordon goes onto the old core and the restarted one before anything else
+	if !strings.HasPrefix(calls, "status\ncordon --reason escape suspected\n") {
+		t.Errorf("the old core was not cordoned with the kept reason first:\n%s", calls)
+	}
+
+	// with nothing held the ship opens sales and reads them open
+	out, calls = shipCore(t, nil, `
+read_core
+restart_core
+wait_status >/dev/null
+open_sales
+echo "after the ship: $(sed -n 2p <<<"$("$current/bugnet-hostctl" status)")"
+`)
+	if !strings.Contains(out, "after the ship: taking creates\n") ||
+		!strings.Contains(calls, "cordon --reason ship-host\n") ||
+		!strings.Contains(calls, "cordon --reason ship-host\nstatus\nuncordon\nstatus\n") {
+		t.Errorf("a plain ship does not end taking creates:\n%s\n%s", out, calls)
+	}
+}
+
+// review I1, a cordon the restarted core sets itself holds the ship, the window stops it at once
+func TestShipHostWaitsOnCoreCordons(t *testing.T) {
+	out, calls := shipCore(t, nil, `
+read_core
+restart_core
+echo "host table missing or changed: bugnet_host differs" > "$current/auto"
+if ! ( wait_status ) 2>&1; then echo "the ship failed"; fi
+`)
+	if !strings.Contains(out, "for cordoned: host table missing or changed: bugnet_host differs") ||
+		!strings.Contains(out, "the ship failed") || strings.Contains(calls, "uncordon") {
+		t.Errorf("a core cordoned for its host table passed the wait:\n%s\n%s", out, calls)
+	}
+	// review I2, a window that came due mid-ship keeps its cordon and is never uncordoned
+	out, calls = shipCore(t, nil, `
+read_core
+restart_core
+echo window > "$current/window"
+if ! ( wait_status ) 2>&1; then echo "the ship failed"; fi
+`)
+	if !strings.Contains(out, "the patch window came due during the ship") ||
+		strings.Contains(calls, "uncordon") || strings.Count(calls, "status") != 2 {
+		t.Errorf("a window that came due mid-ship was waited on or uncordoned:\n%s\n%s", out,
+			calls)
+	}
+	// the post-uncordon read fails a core that still reads cordoned
+	out, _ = shipCore(t, nil, `
+echo "the thin pool is full" > "$current/auto"
+if ! ( open_sales ) 2>&1; then echo "the ship failed"; fi
+`)
+	if !strings.Contains(out,
+		"still reads cordoned after the uncordon, for the thin pool is full") {
+		t.Errorf("a core still cordoned after the uncordon passed:\n%s", out)
+	}
+}
+
+// review I2, no ship or rollback starts while the patch window holds the core or comes soon
+func TestShipHostWindowGuard(t *testing.T) {
+	router := shipRepo(t, true)
+	core := func(lines string) map[string]string {
+		ctl := "#!/bin/sh\n[ \"$1\" = status ] || exit 0\nprintf 'version v1 boot b\\n" + lines +
+			"vms 0 of 512\\n'\n"
+		return map[string]string{"opt/bugnet/host/" + oldRelease + "/bugnet-hostctl": ctl}
+	}
+	for _, tc := range []struct{ name, lines, want string }{
+		{"the window's cordon", `cordoned: window\nproblem: cordoned: window\n`,
+			"the patch window cordons the core"},
+		{"a drain_by in 10 minutes", `taking creates\ndrain_by 2026-12-07T03:10:00Z\n`,
+			"drain_by 2026-12-07T03:10:00Z comes within"},
+	} {
+		out, err := ship(t, router, shipHost(t, core(tc.lines)), nil, "--dry-run")
+		if err == nil || !strings.Contains(out, tc.want) || strings.Contains(out, "+ tar ") {
+			t.Errorf("%s: the ship went on (%v):\n%s", tc.name, err, out)
+		}
+	}
+	out := shipDry(t, router, shipHost(t, core(`taking creates\ndrain_by 2026-12-08T04:00:00Z\n`)),
+		nil)
+	if !strings.Contains(out, "+ tar ") {
+		t.Errorf("a drain_by a day away stops the ship:\n%s", out)
+	}
+	// an operator's cordon is carried to the restarted core and kept at the end
+	out = shipDry(t, router, shipHost(t, core(`cordoned: maintenance\n`)), nil)
+	ls := lines(out)
+	if !has(ls, "+ /opt/bugnet/host/"+oldRelease+"/bugnet-hostctl cordon --reason maintenance") ||
+		!has(ls, "+ /opt/bugnet/host/current/bugnet-hostctl cordon --reason maintenance") ||
+		strings.Contains(out, "uncordon") {
+		t.Errorf("a ship does not keep the operator's cordon:\n%s", out)
+	}
+
+	prev := "opt/bugnet/host/" + prevRelease + "/"
+	root := shipHost(t, with(core(`cordoned: window\n`), map[string]string{
+		prev + "SHA256SUMS": "", prev + "deploy/host/pins.conf": "FC_VERSION=v1.18.0\n"}))
+	if err := os.Symlink(prevRelease, filepath.Join(root, "opt/bugnet/host/previous")); err !=
+		nil {
+		t.Fatal(err)
+	}
+	out, err := ship(t, router, root, nil, "--dry-run", "--rollback")
+	if err == nil || !strings.Contains(out, "the patch window cordons the core") ||
+		strings.Contains(out, "+ ln ") {
+		t.Errorf("a rollback went on while the window cordons the core (%v):\n%s", err, out)
 	}
 }
