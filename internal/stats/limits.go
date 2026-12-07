@@ -9,7 +9,9 @@ func RouterLimits(c *config.Config) map[string]int64 {
 		"transfer.max_file_bytes":  c.Transfers.MaxBytes,
 	}
 	if w := c.Wallets; w.UsePayer {
-		out["wallet.max_concurrent"] = int64(w.MaxConcurrent)
+		if !w.ConcurrentUncapped() {
+			out["wallet.max_concurrent"] = int64(w.MaxConcurrent)
+		}
 		out["wallet.starts_per_hour"] = int64(w.StartsPerHour)
 		out["wallet.starts_per_day"] = int64(w.StartsPerDay)
 		if n, ok := walletBytesPerDay(c); ok {

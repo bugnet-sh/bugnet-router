@@ -1624,6 +1624,10 @@ in `docs/website/site-and-stats.md` section 7). With `stats.listen_addr` set:
   landing's when none is available. Providers keep the `providers` order and sizes the adapter's
   order. A package a size cannot hold, and a size no package lands on, are left out. No cost, rate
   or fee goes out.
+- `limits` holds the router's keys of control-plane 20.6.2 beside Payments' own. It leaves out
+  the per-wallet keys while `wallets.use_payer` is off, and `wallet.max_concurrent` at its
+  maximum, 1000000, which no wallet meets. A feature's limit goes out only while a provider
+  offers it.
 - A failed Payments call keeps the last good Payments part and its time, so `generatedAt` shows
   how old the money is. Without any Payments part the row holds no body.
 - `daily` leaves out Payments' days over a day before the router's first order, or over 90 days

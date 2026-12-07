@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/bugnet-sh/bugnet-router/internal/config"
 	"github.com/bugnet-sh/bugnet-router/internal/saga"
 	"github.com/bugnet-sh/bugnet-router/internal/store"
 )
@@ -553,6 +554,34 @@ func TestRouterLimitsLeaveOutWhatNoOneMeets(t *testing.T) {
 	eq(t, RouterLimits(cfg(t)), map[string]int64{
 		"sandbox.max_running_jobs": 16, "transfer.max_file_bytes": 1 << 30,
 	})
+	// max_concurrent at the check's maximum is no cap, so the page shows none
+	lim := RouterLimits(cfg(t, "wallets.use_payer = true", "wallets.max_concurrent = 1000000"))
+	if v, ok := lim["wallet.max_concurrent"]; ok {
+		t.Errorf("the feed sends wallet.max_concurrent %d at the check's maximum", v)
+	}
+	eq(t, lim["wallet.starts_per_hour"], int64(30))
+	lim = RouterLimits(cfg(t, "wallets.use_payer = true", "wallets.max_concurrent = 999999"))
+	eq(t, lim["wallet.max_concurrent"], int64(999999))
+}
+
+// TestProductionRouterLimits sends production's per-wallet limits but the cap no wallet meets
+func TestProductionRouterLimits(t *testing.T) {
+	c, err := config.LoadFile("../../deploy/vps/config/router.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := RouterLimits(&c)
+	if v, ok := lim["wallet.max_concurrent"]; ok && c.Wallets.MaxConcurrent >= 1000000 {
+		t.Errorf("production sends wallet.max_concurrent %d, a cap no wallet meets", v)
+	}
+	for _, k := range []string{
+		"wallet.starts_per_hour", "wallet.starts_per_day", "wallet.bytes_per_day",
+		"wallet.failed_refunds_per_day",
+	} {
+		if _, ok := lim[k]; !ok {
+			t.Errorf("production leaves out %s", k)
+		}
+	}
 }
 
 func TestEndReasonWords(t *testing.T) {

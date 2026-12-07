@@ -79,6 +79,9 @@ type walletsFile struct {
 // maxWalletLimit keeps every count and rate far inside what the buckets and Postgres hold
 const maxWalletLimit = 1_000_000
 
+// ConcurrentUncapped reports max_concurrent at the most the check takes, a cap no wallet meets
+func (w Wallets) ConcurrentUncapped() bool { return w.MaxConcurrent >= maxWalletLimit }
+
 func defaultWallets() walletsFile {
 	return walletsFile{
 		MaxConcurrent: 5, StartsPerHour: 30, StartsBurst: 5, StartsPerDay: 200,
