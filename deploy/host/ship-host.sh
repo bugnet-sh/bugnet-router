@@ -698,7 +698,7 @@ own_part() {
 
 # auto_part answers whether the core sets a cordon part itself, so a restarted core reads it anew
 auto_part() {
-	local vmm_hold='^VMM [0-9]+ of [^ ]+ (unread: |runs outside its scope$)'
+	# a stray VMM's hold is carried, since a restarted core reads its record ended (adv r4 I1)
 	local vm_hold='^(VM [^ ]+ unread|status of [^ ]+): '
 	# a failed disk is carried, since a new core misses its kernel line once the ring wraps (adv I1)
 	case $1 in
@@ -715,7 +715,7 @@ auto_part() {
 		return 0
 		;;
 	esac
-	[[ $1 =~ $vmm_hold || $1 =~ $vm_hold ]]
+	[[ $1 =~ $vm_hold ]]
 }
 
 # has_part answers whether a cordon's reason holds a part

@@ -2185,8 +2185,12 @@ func TestShipHostStatusLines(t *testing.T) {
 		"the thin pool is full; host table missing or changed: x; maintenance": "maintenance",
 		// r3 adv M1, recovery's holds are the core's own, cleared by a sweep once they pass
 		"chrony unsynced; maintenance": "maintenance",
-		"escape suspected; VMM 12 of vm-1 runs outside its scope; origins not attached: b1: " +
-			"io; maintenance": "escape suspected; maintenance",
+		"escape suspected; origins not attached: b1: io; maintenance": "escape suspected; " +
+			"maintenance",
+		// r4 adv I1, but a stray VMM's hold is carried, a restarted core never raising it again
+		"escape suspected; VMM 12 of vm-1 runs outside its scope; maintenance": "escape " +
+			"suspected; VMM 12 of vm-1 runs outside its scope; maintenance",
+		"VMM 12 of vm-1 unread: no such process": "VMM 12 of vm-1 unread: no such process",
 		"host table changed: it reads a, the shipped rules b; jail tmpfs: /run/j is ext4, not " +
 			"tmpfs; templates not read back: x; VM vm-2 unread: y; status of vm-3: z; " +
 			"orphans unread: w; end vm-4: the record did not read": "",
@@ -2319,6 +2323,22 @@ echo "after the ship: $(cordon_of "$("$current/bugnet-hostctl" status)")"
 	if !strings.Contains(out, "after the ship: disk failed: "+line+"\n") ||
 		strings.Contains(calls, "uncordon") {
 		t.Errorf("a ship reopened sales on a failed disk:\n%s\n%s", out, calls)
+	}
+
+	// r4 adv I1, a stray VMM's hold the restart forgets is carried, so sales stay closed
+	stray := "VMM 4242 of vm-1 runs outside its scope"
+	out, calls = shipCore(t, map[string]string{"auto": stray}, `
+systemctl() { rm -f "$current/escape" "$current/operator" "$current/auto"; }
+read_core
+restart_core
+wait_status >/dev/null
+open_sales
+echo "after the ship: $(cordon_of "$("$current/bugnet-hostctl" status)")"
+`)
+	if !strings.Contains(out, "the core was cordoned before the ship, for "+stray+", so it "+
+		"stays cordoned") || !strings.Contains(out, "after the ship: "+stray+"\n") ||
+		strings.Contains(calls, "uncordon") {
+		t.Errorf("a ship reopened sales while a VMM runs outside its scope:\n%s\n%s", out, calls)
 	}
 
 	// with nothing held the ship opens sales and reads them open

@@ -113,9 +113,13 @@ In order, a ship:
    uncordons a kept disk part once the disk is replaced. The parts the core sets itself
    (recovery and its holds, such as `chrony unsynced` or `templates not read back`, a full
    pool, host table, Firecracker, the window) it sets again on its own, and the ship waits for
-   them to clear. An operator's reason that reads like one of those is not kept. Just before
-   the restart it reads the old core once more and keeps a part raised during the wait, ahead
-   of the kept reason, which is cut to 170 bytes.
+   them to clear. An operator's reason that reads like one of those is not kept. One hold is
+   the exception, a stray VMM's (`VMM <pid> of <id> runs outside its scope`, or `unread: ...`):
+   recovery ends that VM's record, so a restarted core does not raise it again while the VMM
+   still runs outside every scope, where no destroy ends it. The ship keeps it, and a person
+   ends that VMM, then uncordons.
+   Just before the restart it reads the old core once more and keeps a part raised during the
+   wait, ahead of the kept reason, which is cut to 170 bytes.
 7. Restarts the core, the relay and the log drain, and the relay's socket too when its unit
    changed. VMs keep running. A core that answered no call takes no cordon, and serves no API
    either, so a rollback restarts it uncordoned. A core forgets its cordons as it restarts, so
