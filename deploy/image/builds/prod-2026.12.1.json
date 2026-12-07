@@ -13,6 +13,22 @@
     "base_sha256": "460156d64ea8c3c01e1bf69b6f80b28a484fa69c916649798c16c1e9d7aabf7e",
     "blob_sha256": "79ef8b3aff0e62b201e57af6210908023e1fff9b01af5e3b7f782aadbe77ae5b",
     "kernel_sha256": "dd1233d780b51cea48746a1b9bfce289801e2b4919010087cdb07a8364e54437",
+    "os": "ubuntu-24.04",
+    "tools": {
+      "git": "2.43",
+      "tar": "1.35",
+      "python3": "3.12",
+      "node": "24.22",
+      "docker": "none",
+      "pnpm": "12.18",
+      "uv": "0.13",
+      "hf": "2.4",
+      "gcc": "13.3",
+      "make": "4.3",
+      "sshd": "9.6",
+      "nft": "1.0",
+      "curl": "8.5"
+    },
     "templates": {
       "2x2": {
         "mem_bytes": 2147483648,
