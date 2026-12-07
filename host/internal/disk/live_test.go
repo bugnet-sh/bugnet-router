@@ -512,12 +512,18 @@ func TestIOErrorsFollowPartitions(t *testing.T) {
 		}
 		return n
 	}
+	// sdb's first partition, whichever the pool's layout made, since ship-host.sh wipes sdb
+	parts, err := filepath.Glob("/sys/block/sdb/sdb[0-9]*")
+	if err != nil || len(parts) == 0 {
+		t.Skipf("sdb has no partition (%v)", err)
+	}
+	part := "/dev/" + filepath.Base(parts[0])
 	before := read()
-	got, err := sysDM{}.ioErrors("/dev/sdb2", "/dev/sdb")
+	got, err := sysDM{}.ioErrors(part, "/dev/sdb")
 	after := read()
 	if err != nil || got < before || got > after {
-		t.Fatalf("sdb2 and sdb read %d errors %v, sdb's counter is %d to %d", got, err, before,
-			after)
+		t.Fatalf("%s and sdb read %d errors %v, sdb's counter is %d to %d", part, got, err,
+			before, after)
 	}
 }
 
