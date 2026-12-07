@@ -8,6 +8,7 @@
 #   density-s      idle 2x2 sandboxes made until the start line refuses one, share_template true
 #   density-c      the same under share_template false
 #   honest         a 2x2's detector inputs through a load test, pip, npm, a git clone, a crawler
+#   honest-summary the honest results again from a run's files, named by --tag
 #   counters       the cost of the core's counter reads at the lab VMs alive now
 #   helper         the cost of one agent call, the helper's start included
 #   overhead       per size, host memory past the guest's own once the guest fills its memory
@@ -17,13 +18,15 @@
 # A density run past the lab's own caps needs host.toml's [lab] and lab identity raised by a ship
 # The boot steps are the saga's, setup with its gate and sampler, then harden as for self
 # --keep leaves a density run's VMs alive for counters, which clean ends
-# --size limits touched to one size, --max bounds a density run's VMs
+# --size limits touched and overhead to one size, --max bounds a density run's VMs
+# --tag names an honest run's files, --phases picks its phases, loadtest,pip,npm,git,crawler
 # Runs as root on the self host with the core up, BUGNET_HOSTCTL moves bugnet-hostctl
 set -euo pipefail
 
 usage="usage: lab-measure.sh <mode> [--out DIR] [--version V] [--size S] [--max N] [--keep]
-       modes template-size, touched, density-s, density-c, honest, counters, helper, overhead,
-       clean"
+       [--tag T] [--phases P,Q]
+       modes template-size, touched, density-s, density-c, honest, honest-summary, counters,
+       helper, overhead, clean"
 hostctl=${BUGNET_HOSTCTL:-/opt/bugnet/host/current/bugnet-hostctl}
 etc=/etc/bugnet-host
 state=/var/lib/bugnet-host
@@ -94,6 +97,8 @@ version=2026.12.1
 only_size=
 max_vms=512
 keep=0
+tag=run
+phases=loadtest,pip,npm,git,crawler
 new_id=
 create_err=
 create_ms=0
@@ -299,7 +304,8 @@ mode_touched() {
 			start_window_real_first4: ([$se[:4][].real] | max), idle_after_s: $is, idle: $i,
 			destroy_ms: $d, series_real: [$se[].real]}]' <<<"$rows")
 	done
-	write touched "$(jq -n --argjson r "$rows" --arg st "$(share_template)" \
+	write "touched${only_size:+-$only_size}" "$(jq -n --argjson r "$rows" \
+		--arg st "$(share_template)" \
 		'{share_template: ($st == "true"), sizes: $r}')"
 }
 
@@ -378,59 +384,27 @@ sample_slot() {
 	done
 }
 
-mode_honest() {
-	local id ns samples phases sampler name cmd t0 rc pps mbit
+# honest_summary turns a run's slot samples, phases and probe calls into the detector's inputs
+honest_summary() {
+	local tag=$1 pps mbit
 	pps=$(awk -F '=' '/^vm_pps/ { gsub(/[ \t]/, "", $2); print $2 }' "$etc/host.toml")
 	mbit=$(awk -F '=' '/^vm_mbit/ { gsub(/[ \t]/, "", $2); print $2 }' "$etc/host.toml")
-	make_vm "$small" || die "no VM for the honest run: $create_err"
-	id=$new_id
-	boot "$id"
-	ns=bn$(record "$id" .slot)
-	samples=$out/honest-samples.jsonl
-	phases=$out/honest-phases.jsonl
-	: >"$samples"
-	: >"$phases"
-	sample_slot "$ns" "$(cgdir "$id")" "$samples" &
-	sampler=$!
-	trap 'kill "$sampler" 2>/dev/null || true' EXIT
-	sleep 25
-	local -a names=(loadtest pip npm git crawler)
-	local -A cmds=(
-		[loadtest]="cd /root && head -c 26214400 /dev/urandom >blob &&
-			{ timeout 75 curl -s -o /dev/null --parallel --parallel-max 64 \
-			'https://speed.cloudflare.com/__down?bytes=100&n=[1-200000]' || true; } &&
-			{ timeout 150 curl -s -o /dev/null --parallel --parallel-max 8 -T blob \
-			'https://speed.cloudflare.com/__up?n=[1-100000]' || true; } && rm -f blob"
-		[pip]="python3 -m venv /root/venv && /root/venv/bin/pip install -q --no-cache-dir \
-			numpy pandas scipy scikit-learn matplotlib requests flask django sqlalchemy boto3"
-		[npm]="mkdir -p /root/np && cd /root/np && npm init -y >/dev/null &&
-			npm install --no-audit --no-fund --loglevel=error express react react-dom next \
-			typescript webpack eslint jest lodash axios @babel/core"
-		[git]="git clone -q --depth 1 https://github.com/torvalds/linux /root/linux &&
-			du -sh /root/linux"
-		[crawler]="printf '%s' '$(base64 -w0 <<<"$crawler")' | base64 -d >/root/crawl.py &&
-			python3 /root/crawl.py 240 $crawl_seeds"
-	)
-	for name in "${names[@]}"; do
-		cmd=${cmds[$name]}
-		say "honest $name"
-		t0=$(date +%s.%3N)
-		rc=0
-		guest "$id" "$cmd" >"$out/honest-$name.out" 2>&1 || rc=$?
-		jq -cn --arg n "$name" --argjson a "$t0" --argjson b "$(date +%s.%3N)" --argjson rc "$rc" \
-			--arg tail "$(tail -n 3 "$out/honest-$name.out")" \
-			'{name: $n, from: $a, to: $b, rc: $rc, tail: $tail}' >>"$phases"
-		# a quiet minute between phases so each window shows its own phase
-		sleep 60
-	done
-	kill "$sampler" 2>/dev/null || true
-	trap - EXIT
-	destroy "$id"
-	write honest "$(python3 -I - "$samples" "$phases" "$pps" "$mbit" "$cap_share" <<'PY'
+	python3 -I - "$out/honest-$tag-samples.jsonl" "$out/honest-$tag-phases.jsonl" "$pps" "$mbit" \
+		"$cap_share" "$out/honest-$tag-probe.jsonl" <<'PY'
 import json, sys
 samples = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 phases = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
 pps_cap, mbit_cap, share = float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
+try:
+    probe = [json.loads(l) for l in open(sys.argv[6]) if l.strip()]
+except OSError:
+    probe = []
+def lat(a, b):
+    ms = sorted(x["ms"] for x in probe if a <= x["t"] <= b)
+    if not ms:
+        return None
+    q = lambda f: ms[min(len(ms) - 1, int(round(f * (len(ms) - 1))))]
+    return {"n": len(ms), "p50": q(0.5), "p95": q(0.95), "p99": q(0.99), "max": ms[-1]}
 def c(s, n, i=0):
     return s["c"].get(n, [0, 0])[i]
 steps = []
@@ -490,10 +464,82 @@ out = {"caps": {"vm_pps": pps_cap, "vm_mbit": mbit_cap, "share": share},
 for ph in phases:
     st = [x for x in steps if x["to"] > ph["from"] and x["from"] < ph["to"] + 10]
     out["phases"].append({"name": ph["name"], "rc": ph["rc"], "tail": ph["tail"],
-                          "seconds": round(ph["to"] - ph["from"]), "inputs": summary(st)})
+                          "seconds": round(ph["to"] - ph["from"]), "inputs": summary(st),
+                          "other_vm_exec_ms": lat(ph["from"], ph["to"])})
 print(json.dumps(out))
 PY
-)"
+}
+
+# probe_loop times an exec in another VM every 2 s, the SELF13 reading while the run works
+probe_loop() {
+	local id=$1 file=$2 t0 rc
+	while :; do
+		t0=$(now_ms)
+		rc=0
+		guest "$id" true >/dev/null 2>&1 || rc=$?
+		printf '{"t":%s,"ms":%s,"rc":%s}\n' "$(date +%s.%3N)" "$(($(now_ms) - t0))" "$rc" >>"$file"
+		sleep 2
+	done
+}
+
+# mode_honest runs the honest phases in one 2x2, a canary beside it answering an exec every 2 s
+mode_honest() {
+	local id probe ns sampler prober name cmd t0 rc d0 destroy_ms
+	local -a names
+	IFS=',' read -r -a names <<<"$phases"
+	make_vm "$small" || die "no VM for the honest run: $create_err"
+	id=$new_id
+	boot "$id"
+	make_vm canary || die "no probe VM for the honest run: $create_err"
+	probe=$new_id
+	boot "$probe"
+	ns=bn$(record "$id" .slot)
+	: >"$out/honest-$tag-samples.jsonl"
+	: >"$out/honest-$tag-phases.jsonl"
+	: >"$out/honest-$tag-probe.jsonl"
+	sample_slot "$ns" "$(cgdir "$id")" "$out/honest-$tag-samples.jsonl" &
+	sampler=$!
+	probe_loop "$probe" "$out/honest-$tag-probe.jsonl" &
+	prober=$!
+	trap 'kill "$sampler" "$prober" 2>/dev/null || true' EXIT
+	sleep 25
+	local -A cmds=(
+		[loadtest]="cd /root && head -c 26214400 /dev/urandom >blob &&
+			{ timeout 75 curl -s -o /dev/null --parallel --parallel-max 64 \
+			'https://speed.cloudflare.com/__down?bytes=100&n=[1-200000]' || true; } &&
+			{ timeout 150 curl -s -o /dev/null --parallel --parallel-max 8 -T blob \
+			'https://speed.cloudflare.com/__up?n=[1-100000]' || true; } && rm -f blob"
+		[pip]="python3 -m venv /root/venv && /root/venv/bin/pip install -q --no-cache-dir \
+			numpy pandas scipy scikit-learn matplotlib requests flask django sqlalchemy boto3"
+		[npm]="mkdir -p /root/np && cd /root/np && npm init -y >/dev/null &&
+			npm install --no-audit --no-fund --loglevel=error express react react-dom next \
+			typescript webpack eslint jest lodash axios @babel/core"
+		[git]="git clone -q --depth 1 https://github.com/torvalds/linux /root/linux &&
+			du -sh /root/linux"
+		[crawler]="printf '%s' '$(base64 -w0 <<<"$crawler")' | base64 -d >/root/crawl.py &&
+			python3 /root/crawl.py 240 $crawl_seeds"
+	)
+	for name in "${names[@]}"; do
+		[[ -n ${cmds[$name]:-} ]] || die "no honest phase $name"
+		cmd=${cmds[$name]}
+		say "honest $tag $name"
+		t0=$(date +%s.%3N)
+		rc=0
+		guest "$id" "$cmd" >"$out/honest-$tag-$name.out" 2>&1 || rc=$?
+		jq -cn --arg n "$name" --argjson a "$t0" --argjson b "$(date +%s.%3N)" --argjson rc "$rc" \
+			--arg tail "$(tail -n 3 "$out/honest-$tag-$name.out")" \
+			'{name: $n, from: $a, to: $b, rc: $rc, tail: $tail}' >>"$out/honest-$tag-phases.jsonl"
+		# a quiet minute between phases so each window shows its own phase
+		sleep 60
+	done
+	kill "$sampler" "$prober" 2>/dev/null || true
+	trap - EXIT
+	d0=$(now_ms)
+	destroy "$id"
+	destroy_ms=$(($(now_ms) - d0))
+	destroy "$probe"
+	write "honest-$tag" "$(honest_summary "$tag" |
+		jq --argjson d "$destroy_ms" '. + {destroy_ms: $d}')"
 }
 
 mode_counters() {
@@ -631,7 +677,7 @@ print(len(b))' && dd if=/dev/zero of=/root/fill bs=1M count=$fill conv=fsync sta
 			file_mib: (($st.file // 0) | tostring | mib)}]' <<<"$rows")
 		destroy "$id" || true
 	done
-	write overhead "$(jq -n --argjson r "$rows" \
+	write "overhead${only_size:+-$only_size}" "$(jq -n --argjson r "$rows" \
 		--arg base "$(awk -F '=' '/^overhead_base_mib/ { gsub(/[ \t]/, "", $2); print $2 }' \
 		"$etc/host.toml")" \
 		--arg div "$(awk -F '=' '/^overhead_divisor/ { gsub(/[ \t]/, "", $2); print $2 }' \
@@ -661,6 +707,8 @@ while [[ $# -gt 0 ]]; do
 	--size) only_size=${2:?--size needs a size} && shift ;;
 	--max) max_vms=${2:?--max needs a count} && shift ;;
 	--keep) keep=1 ;;
+	--tag) tag=${2:?--tag needs a name} && shift ;;
+	--phases) phases=${2:?--phases needs a list} && shift ;;
 	*)
 		printf '%s\n' "$usage" >&2
 		exit 2
@@ -669,7 +717,8 @@ while [[ $# -gt 0 ]]; do
 	shift
 done
 case $mode in
-template-size | touched | density-s | density-c | honest | counters | helper | overhead | clean) ;;
+template-size | touched | density-s | density-c | honest | honest-summary | counters | helper | \
+	overhead | clean) ;;
 *)
 	printf '%s\n' "$usage" >&2
 	exit 2
@@ -685,6 +734,7 @@ touched) mode_touched ;;
 density-s) mode_density true density-s ;;
 density-c) mode_density false density-c ;;
 honest) mode_honest ;;
+honest-summary) write "honest-$tag" "$(honest_summary "$tag")" ;;
 counters) mode_counters ;;
 helper) mode_helper ;;
 overhead) mode_overhead ;;
