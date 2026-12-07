@@ -86,6 +86,8 @@ const (
 	selfHostRowsEnv = "BUGNET_SELF_HOST_ROWS"
 	// hostSSHEnv holds the ssh arguments that reach the server's admin account
 	hostSSHEnv = "BUGNET_HOST_SSH"
+	// hostctl is the shipped control tool, which no PATH on the server holds
+	hostctl = "/opt/bugnet/host/current/bugnet-hostctl"
 )
 
 const (
@@ -314,7 +316,9 @@ func rowSELF12(t *testing.T, s *stack) {
 	t.Cleanup(start)
 	boot := strings.TrimSpace(mustHost(t, "cat /proc/sys/kernel/random/boot_id"))
 	rebootAt := time.Now()
-	if out, err := onHost(t, "sudo -n systemctl reboot"); err != nil {
+	// a timer reboots, so the call returns before the host goes down
+	reboot := "sudo -n systemd-run --on-active=2 /usr/bin/systemctl reboot"
+	if out, err := onHost(t, reboot); err != nil {
 		t.Logf("SELF12: the reboot command answered %v %s", err, strings.TrimSpace(out))
 	}
 	allowAgain(t, boot, ip)
@@ -845,7 +849,7 @@ func allowAgain(t *testing.T, boot, ip string) {
 		time.Sleep(10 * time.Second)
 	}
 	for {
-		out, err := onHost(t, "sudo -n bugnet-hostctl allow "+ip+" --for 4h")
+		out, err := onHost(t, "sudo -n "+hostctl+" allow "+ip+" --for 4h")
 		if err == nil {
 			return
 		}
