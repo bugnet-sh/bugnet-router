@@ -320,6 +320,8 @@ type target struct {
 	lingers bool
 	// out is set once the relay ended the request to make room, its charge then outside its share
 	out bool
+	// promised is set once its answer's header kept the connection, an idle slot held for it
+	promised bool
 }
 
 // charge takes n bytes of the budget for the request, unless it has ended
@@ -724,7 +726,7 @@ func (f flushed) WriteHeader(code int) {
 		return
 	}
 	// past the bound on idle connections the edge learns the connection ends before it reuses it
-	if code >= http.StatusOK && f.Header().Get("Connection") != "close" && f.t.held.closes() {
+	if code >= http.StatusOK && f.Header().Get("Connection") != "close" && f.t.held.closes(f.t) {
 		f.Header().Set("Connection", "close")
 	}
 	f.ResponseWriter.WriteHeader(code)
@@ -874,6 +876,8 @@ type budget struct {
 	ending int64
 	// idle is what the relay alone holds for connections between requests, outside every share
 	idle int64
+	// promised is the idle slots held for answers whose header kept their connection
+	promised int64
 	// live is each VM's requests whose handlers run, which a VM under its fair share may end
 	live map[string]map[*target]struct{}
 	// lingering is each VM's requests Go's server holds past their handlers, ended after live ones
@@ -1169,14 +1173,22 @@ func (b *budget) give(t *target, n int64) {
 	}
 }
 
-// closes answers whether a connection going idle now would pass idleMax, and counts its close
-func (b *budget) closes() bool {
+// closes answers whether t's answer ends its connection, else holds an idle slot for it
+func (b *budget) closes(t *target) bool {
 	b.mu.Lock()
-	full := b.idle+idleCost > b.idleMax
+	if t.promised {
+		b.mu.Unlock()
+		return false
+	}
+	// every answer that kept its connection holds a slot, so none finds the bound full at idle
+	full := b.idle+b.promised+idleCost > b.idleMax
 	var lines []string
 	if full {
 		b.shut.n++
 		lines = b.endLines()
+	} else {
+		b.promised += idleCost
+		t.promised = true
 	}
 	b.mu.Unlock()
 	for _, l := range lines {
@@ -1188,8 +1200,13 @@ func (b *budget) closes() bool {
 // keep gives back all t holds but k, kept for the relay alone unless idle would pass idleMax
 func (b *budget) keep(t *target, k int64) (int64, bool) {
 	b.mu.Lock()
+	// the slot t's answer held goes back first, so its connection finds it free as it goes idle
+	if t.promised {
+		b.promised -= idleCost
+		t.promised = false
+	}
 	k = min(k, t.charged)
-	ok := b.idle+k <= b.idleMax
+	ok := b.idle+b.promised+k <= b.idleMax
 	var lines []string
 	if !ok {
 		k = 0
@@ -1504,7 +1521,7 @@ func (c *gatedConn) settle(s http.ConnState) {
 	// Go keeps the connection and its last line while it idles, and the kernel its last answer
 	k, ok := req.idle(idleCost)
 	if !ok {
-		// the bound filled after the answer's header went, so the connection closes with its answer
+		// only an answer whose header no slot was held for finds the bound full, and it closes
 		_ = c.Close()
 		return
 	}

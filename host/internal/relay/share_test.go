@@ -728,8 +728,8 @@ func TestIdleConnectionsHaveABound(t *testing.T) {
 		t.Errorf("the minute's wait wrote %q, want a second %q", lines, want)
 	}
 	// an answer written while the bound is full ends its connection, and its close is counted
-	if !b.closes() {
-		t.Error("an answer at the full bound keeps its connection")
+	if !b.closes(&target{id: vmA, held: b}) || b.promised != 0 {
+		t.Errorf("an answer at the full bound keeps its connection, or holds %d", b.promised)
 	}
 	if len(lines) != 2 || len(waits) != 2 || waits[1] != time.Minute {
 		t.Fatalf("an answer's close inside the minute wrote %q and set waits %v, want a second "+
@@ -759,8 +759,61 @@ func TestIdleConnectionsHaveABound(t *testing.T) {
 		t.Errorf("once every request and idle connection let go the budget holds %d, idle %d, "+
 			"ending %d, shares %v", b.used, b.idle, b.ending, b.byVM)
 	}
-	if n := len(lines); b.closes() || len(lines) != n {
-		t.Errorf("an answer under the bound ends its connection, or wrote %q", lines[n:])
+	open := &target{id: vmA, held: b}
+	if n := len(lines); b.closes(open) || len(lines) != n || b.promised != idleCost {
+		t.Errorf("an answer under the bound ends its connection, holds %d, or wrote %q",
+			b.promised, lines[n:])
+	}
+	open.free()
+	if b.promised != 0 || b.used != 0 {
+		t.Errorf("a closed connection's slot left %d held and %d used", b.promised, b.used)
+	}
+}
+
+func TestAnswersHoldTheirIdleSlot(t *testing.T) {
+	b := newBudget(40<<20, 40<<20)
+	slots := b.idleMax / idleCost
+	goIdle := func(tg *target) (int64, bool) {
+		tg.finish()
+		return tg.idle(idleCost)
+	}
+	// the tenant's idle connections leave one slot free
+	for i := range slots - 1 {
+		if k, ok := goIdle(charged(t, b, vmA, 2*idleCost)); k != idleCost || !ok {
+			t.Fatalf("idle connection %d kept %d (%v)", i, k, ok)
+		}
+	}
+	first, second := charged(t, b, vmB, 2*idleCost), charged(t, b, vmB, 2*idleCost)
+	if b.closes(first) || b.promised != idleCost {
+		t.Fatalf("the answer that found the last slot ends its connection, or holds %d",
+			b.promised)
+	}
+	if !b.closes(second) || b.closes(first) || b.promised != idleCost {
+		t.Errorf("a second answer kept its connection beside the held slot, or the first "+
+			"holds %d", b.promised)
+	}
+	// a connection whose answer no slot was held for finds none at idle
+	if k, ok := goIdle(charged(t, b, vmB, 2*idleCost)); k != 0 || ok {
+		t.Errorf("an answer with no slot held took the held one at idle: %d (%v)", k, ok)
+	}
+	second.end()
+	if k, ok := goIdle(first); k != idleCost || !ok || b.promised != 0 {
+		t.Errorf("the answer the slot was held for kept %d (%v) at idle, %d still held", k, ok,
+			b.promised)
+	}
+	if b.idle != slots*idleCost || b.used != b.idle || len(b.byVM) != 0 {
+		t.Errorf("the budget holds %d, idle %d, shares %v, want %d slots idle alone", b.used,
+			b.idle, b.byVM, slots)
+	}
+	// a slot held for a connection that closes before it goes idle is free again
+	b.unidle(idleCost)
+	third := charged(t, b, vmB, 2*idleCost)
+	if b.closes(third) {
+		t.Fatal("an answer beside a free slot ends its connection")
+	}
+	third.end()
+	if b.promised != 0 || b.closes(&target{id: vmB, held: b}) {
+		t.Errorf("a closed connection's slot is still held: %d", b.promised)
 	}
 }
 
@@ -860,12 +913,17 @@ func TestIdleConnectionsLeaveRoomForOtherVMs(t *testing.T) {
 	// past the bound the relay closed each connection as it went idle, with its answer read
 	kept := held.idleMax / idleCost
 	var closed atomic.Int64
+	var left []*tls.Conn
 	for _, c := range open {
 		wg.Go(func() {
 			_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 			if _, err := c.Read(make([]byte, 1)); errors.Is(err, io.EOF) {
 				closed.Add(1)
+				return
 			}
+			cmu.Lock()
+			left = append(left, c)
+			cmu.Unlock()
 		})
 	}
 	wg.Wait()
@@ -896,10 +954,14 @@ func TestIdleConnectionsLeaveRoomForOtherVMs(t *testing.T) {
 		t.Errorf("16 GETs of a VM holding nothing beside the idle connections gave %v", victim)
 	}
 	// the edge's transport sends a POST once, so none may land on a connection the relay closes
-	tr := &http.Transport{TLSClientConfig: cfg, DisableCompression: true, MaxIdleConnsPerHost: 64}
-	t.Cleanup(tr.CloseIdleConnections)
-	edge := &http.Client{Transport: tr}
-	send := func(method, tok string) (int, bool, error) {
+	edgeTransport := func() *http.Transport {
+		tr := &http.Transport{TLSClientConfig: cfg, DisableCompression: true,
+			MaxIdleConnsPerHost: 64}
+		t.Cleanup(tr.CloseIdleConnections)
+		return tr
+	}
+	edge := &http.Client{Transport: edgeTransport()}
+	send := func(edge *http.Client, method, tok string) (int, bool, error) {
 		var body io.Reader
 		if method == http.MethodPost {
 			body = io.NopCloser(strings.NewReader(strings.Repeat("p", 512)))
@@ -922,30 +984,34 @@ func TestIdleConnectionsLeaveRoomForOtherVMs(t *testing.T) {
 		_ = resp.Body.Close()
 		return resp.StatusCode, resp.Close, nil
 	}
-	posts := map[string]int{}
-	var failed error
-	for range 16 {
-		wg.Go(func() {
-			for range 50 {
-				code, _, err := send(http.MethodPost, toks[attackers])
-				cmu.Lock()
-				if err != nil {
-					posts["error"]++
-					failed = err
-				} else {
-					posts[fmt.Sprint(code)]++
+	post := func(edge *http.Client, workers, n int) (map[string]int, error) {
+		posts := map[string]int{}
+		var failed error
+		for range workers {
+			wg.Go(func() {
+				for range n / workers {
+					code, _, err := send(edge, http.MethodPost, toks[attackers])
+					cmu.Lock()
+					if err != nil {
+						posts["error"]++
+						failed = err
+					} else {
+						posts[fmt.Sprint(code)]++
+					}
+					cmu.Unlock()
 				}
-				cmu.Unlock()
-			}
-		})
+			})
+		}
+		wg.Wait()
+		return posts, failed
 	}
-	wg.Wait()
-	if posts["200"] != 800 {
+	if posts, failed := post(edge, 16, 800); posts["200"] != 800 {
 		t.Errorf("800 POSTs of a VM holding nothing beside the idle connections gave %v, last "+
 			"error %v", posts, failed)
 	}
 	// the relay's own refusal ends its connection too while the bound is full
-	if code, closing, err := send(http.MethodGet, "x"); code != http.StatusForbidden || !closing {
+	if code, closing, err := send(edge, http.MethodGet, "x"); code != http.StatusForbidden ||
+		!closing {
 		t.Errorf("a bad token at the full bound gave %d, closing %v (%v), want 403 and a close",
 			code, closing, err)
 	}
@@ -960,10 +1026,38 @@ func TestIdleConnectionsLeaveRoomForOtherVMs(t *testing.T) {
 	if len(shut) != 1 || !strings.HasPrefix(shut[0], "relay: closed 1 connections from the edge") {
 		t.Errorf("the closes wrote %q, want one line within the minute", shut)
 	}
+	// with a few slots free each answer that keeps its connection holds one until it is idle
+	settled := func(idle int64) func() bool {
+		return func() bool {
+			held.mu.Lock()
+			defer held.mu.Unlock()
+			return held.idle == idle && held.promised == 0 && len(held.live) == 0
+		}
+	}
+	for _, free := range []int64{1, 4, 16} {
+		for int64(len(left)) > kept-free {
+			_ = left[0].Close()
+			left = left[1:]
+		}
+		waitFor(t, "the tenant's connections to close", settled((kept-free)*idleCost))
+		for _, workers := range []int{4, 16, 64} {
+			tr := edgeTransport()
+			posts, failed := post(&http.Client{Transport: tr}, workers, 1024)
+			if posts["200"] != 1024 {
+				t.Errorf("%d slots free, 1024 POSTs from %d workers gave %v, last error %v", free,
+					workers, posts, failed)
+			}
+			tr.CloseIdleConnections()
+			waitFor(t, "the edge's connections to close", settled((kept-free)*idleCost))
+		}
+	}
 	for _, c := range clients.all() {
 		_ = c.Close()
 	}
 	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	if held.promised != 0 {
+		t.Errorf("the empty budget still holds %d idle slots", held.promised)
+	}
 }
 
 func TestIdleConnectionGivesBackItsChargeAsItIsReused(t *testing.T) {
