@@ -31,8 +31,8 @@ import (
 )
 
 const (
-	// sessionsKeepLive is how long a finished run's page lives in the sessions suite
-	sessionsKeepLive = 3 * time.Minute
+	// sessionsKeepLive is the sessions suite's sessions.keep, the least the router takes
+	sessionsKeepLive = time.Hour
 	// copyWithin is how long the copy may leave a record pending
 	copyWithin = 10 * time.Minute
 	// sessionsPayer is a canonical Solana address, the wallet SESS5 blocks
@@ -524,7 +524,8 @@ func rowSESS4(t *testing.T, s *stack) {
 	link := s.sessionLink(t, h)
 	s.sh(t, h, "echo sess4")
 	s.endAndCopy(t, h, link)
-	s.waitView(t, link, sessionsKeepLive+time.Minute, func(code int, v pageView) bool {
+	s.expireNow(t, h)
+	s.waitView(t, link, time.Minute, func(code int, v pageView) bool {
 		return code == http.StatusOK && v.State == "expired"
 	})
 	s.restartWorker(t)
@@ -538,6 +539,19 @@ func rowSESS4(t *testing.T, s *stack) {
 			t.Fatalf("live: the expired link still answers %d after a worker restart", code)
 		}
 		time.Sleep(2 * time.Second)
+	}
+}
+
+// expireNow brings the ended record of h's placement to its expiry, an hour away at the least
+func (s *stack) expireNow(t *testing.T, h string) {
+	t.Helper()
+	st, pool := s.db(t)
+	p := placementOf(t, st, h)
+	tag, err := pool.Exec(t.Context(), `update session_records set expires_at = now()
+		where placement_id = $1 and expires_at is not null`, p.ID)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("live: moving the expiry of %s's record: %v, %d rows, want one ended record",
+			h, err, tag.RowsAffected())
 	}
 }
 
