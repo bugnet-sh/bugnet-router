@@ -229,17 +229,12 @@ func Run(ctx context.Context, d Deps) (Report, error) {
 	// 1, the host table and the jail tmpfs, each a hold until it reads right
 	r.hold("host table", r.checkHostTable)
 	r.hold("jail tmpfs", r.checkJailMount)
-	all, err := d.Records.All()
-	if err != nil {
-		return r.rep, fmt.Errorf("recovery: records: %w", err)
-	}
-	// the core's own read at its start may have failed, so no recorded number goes unheld
-	d.Core.HoldRecorded(all)
+	// the earlier core's last heartbeat, read before this core's first sweep writes its own
 	r.beat, r.beatErr = d.Heartbeat.Last()
-	// 2 to 6, each record ended or adopted by the core's own paths
-	r.records(ctx, all)
-	// 7, what no record names, a sweep running it when the records do not read now
-	stepped := r.orphans()
+	// 2 to 7, a sweep running them when the records do not read now
+	stepped := r.steps(ctx)
+	// 7's record-free half, which needs no record to run
+	r.orphanLeftovers()
 	// 8, the bases and templates read back, then the clock, before admission opens
 	r.hold("origins", r.attachOrigins)
 	r.hold("templates", r.reload)
@@ -249,6 +244,36 @@ func Run(ctx context.Context, d Deps) (Report, error) {
 		d.Core.EndRecovery()
 	}
 	return r.rep, nil
+}
+
+// steps runs steps 2 to 7 once the records read, so one failed read leaves no VM unmanaged
+func (r *recov) steps(ctx context.Context) bool {
+	ran, first := false, true
+	r.hold("records", func() error {
+		l, atStart := r, first
+		first = false
+		if !atStart {
+			l = r.fresh()
+		}
+		all, err := l.d.Records.All()
+		if err != nil {
+			// no VM is adopted or ended on a guess, a sweep reads again and ends the overdue then
+			return fmt.Errorf("records unread, no VM of the earlier core is managed yet: %w", err)
+		}
+		// the core's own read at its start may have failed, so no recorded number goes unheld
+		l.d.Core.HoldRecorded(all)
+		// 2 to 6, each record ended or adopted by the core's own paths
+		l.records(ctx, all)
+		// 7, what no record names, a sweep running it when the records do not read now
+		stepped := l.orphans()
+		if !atStart && stepped {
+			// recovery ends with the steps it could not run as the core started, the pool after
+			l.d.Core.EndRecovery()
+		}
+		ran = atStart && stepped
+		return nil
+	})
+	return ran
 }
 
 // fresh is the state of a sweep's check, which reports to no one and spends the sweep's wait
@@ -814,7 +839,6 @@ func (r *recov) orphans() bool {
 		ran = atStart
 		return nil
 	})
-	r.orphanLeftovers()
 	return ran
 }
 

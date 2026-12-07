@@ -609,3 +609,39 @@ func TestAStateRecoveryCouldNotWriteClearsOnceTheDiskAgrees(t *testing.T) {
 			r.core.Problems())
 	}
 }
+
+// TestAStartWhoseRecordsDoNotReadRunsTheStepsInASweep adopts and ends every VM once a read works
+func TestAStartWhoseRecordsDoNotReadRunsTheStepsInASweep(t *testing.T) {
+	r := newRig(t)
+	due := r.vm(spec{key: "due", slot: 0, alive: true, life: 70 * time.Minute})
+	live := r.vm(spec{key: "live", slot: 1, alive: true})
+	other := r.vm(spec{key: "other", slot: 2, alive: true})
+	r.start()
+	// one record that does not read as recovery starts, the core's own read before it fine
+	breakRecord(r, other.ID)
+	rep, err := Run(context.Background(), r.deps())
+	if err != nil || !rep.Cordoned {
+		t.Fatalf("Run answered %+v, %v, want the steps held and no error", rep, err)
+	}
+	r.core.Sweep()
+	if admits(r) || !hasLine(r.core.Problems(), "records unread") {
+		t.Errorf("no line for the held steps: %v", r.core.Problems())
+	}
+	mendRecord(r, other.ID)
+	r.advance(10 * time.Minute)
+	r.core.Sweep()
+	gone(t, r, due.ID, records.EndLifetime, r.clock())
+	if running(r, due) {
+		t.Error("the overdue VM's VMM still runs")
+	}
+	for _, rec := range []records.Record{live, other} {
+		if err := r.core.Destroy(context.Background(), r.prod(), rec.ID,
+			records.EndDestroyed); err != nil {
+			t.Errorf("the core holds no process for %s once the steps ran: %v", rec.Key, err)
+		}
+	}
+	r.core.Sweep()
+	if !admits(r) {
+		t.Errorf("admission stays closed once the steps ran: %v", r.core.Problems())
+	}
+}
