@@ -12,10 +12,12 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -292,6 +294,10 @@ func TestGateCloseOptionsThatFailWriteALine(t *testing.T) {
 		lines = append(lines, fmt.Sprintf(format, args...))
 	}
 	t.Cleanup(func() { logf = func(string, ...any) {} })
+	// a fresh limit, as earlier runs in the process may have taken its window's lines
+	old := closeLines
+	closeLines = newCloseLines()
+	t.Cleanup(func() { closeLines = old })
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -320,5 +326,24 @@ func TestGateCloseOptionsThatFailWriteALine(t *testing.T) {
 		if !strings.HasPrefix(l, "relay: a gate socket's close options: ") {
 			t.Errorf("a failed close option wrote %q", l)
 		}
+	}
+}
+
+func TestCloseLinesCountGateSockets(t *testing.T) {
+	var lines []string
+	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	t.Cleanup(func() { logf = func(string, ...any) {} })
+	clk := &clock{now: time.Unix(1000, 0)}
+	l := newCloseLines()
+	l.now = clk.Now
+	l.after = func(time.Duration, func()) {}
+	for i := range lineBurst + 2 {
+		l.logf("line %d", i)
+	}
+	clk.add(lineWindow)
+	l.logf("next")
+	want := []string{"relay: 2 lines about gate sockets were dropped", "next"}
+	if len(lines) != lineBurst+2 || !slices.Equal(lines[lineBurst:], want) {
+		t.Errorf("the next window wrote %q, want %q", lines[min(len(lines), lineBurst):], want)
 	}
 }

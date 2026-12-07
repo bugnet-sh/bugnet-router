@@ -912,7 +912,7 @@ func TestLineLimit(t *testing.T) {
 	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
 	t.Cleanup(func() { logf = func(string, ...any) {} })
 	clk := &clock{now: time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)}
-	l := newLineLimit(clk.Now)
+	l := newLineLimit(clk.Now, "requests")
 	var flushes []func()
 	l.after = func(d time.Duration, f func()) {
 		if d != lineWindow {

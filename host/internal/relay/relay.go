@@ -160,7 +160,7 @@ func Handler(rc RouteClient, dial Dialer) http.Handler {
 }
 
 func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
-	lines := newLineLimit(time.Now)
+	lines := newLineLimit(time.Now, "requests")
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			t, _ := ctx.Value(targetKey{}).(*target)
@@ -1208,17 +1208,19 @@ func (b *buffers) Put(buf []byte) {
 
 // lineLimit passes lineBurst lines a window and counts the rest, so no gate floods the journal
 type lineLimit struct {
-	now     func() time.Time
-	after   func(time.Duration, func())
-	write   func(string, ...any)
+	now   func() time.Time
+	after func(time.Duration, func())
+	write func(string, ...any)
+	// about names what the lines are about in the count of those dropped
+	about   string
 	mu      sync.Mutex
 	start   time.Time
 	n       int
 	dropped int
 }
 
-func newLineLimit(now func() time.Time) *lineLimit {
-	return &lineLimit{now: now, write: logf,
+func newLineLimit(now func() time.Time, about string) *lineLimit {
+	return &lineLimit{now: now, write: logf, about: about,
 		after: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
 }
 
@@ -1243,7 +1245,7 @@ func (l *lineLimit) logf(format string, args ...any) {
 	}
 	l.mu.Unlock()
 	if dropped > 0 {
-		l.write("relay: %d lines about requests were dropped", dropped)
+		l.write("relay: %d lines about %s were dropped", dropped, l.about)
 	}
 	if pass {
 		l.write(format, args...)
@@ -1259,7 +1261,7 @@ func (l *lineLimit) flush() {
 	}
 	l.mu.Unlock()
 	if dropped > 0 {
-		l.write("relay: %d lines about requests were dropped", dropped)
+		l.write("relay: %d lines about %s were dropped", dropped, l.about)
 	}
 }
 
@@ -1286,7 +1288,7 @@ func Server(h http.Handler, cert func(*tls.ClientHelloInfo) (*tls.Certificate, e
 		Protocols:         &protos,
 		ConnState:         connState,
 		ConnContext:       connContext,
-		ErrorLog:          log.New(logWriter{newLineLimit(time.Now)}, "", 0),
+		ErrorLog:          log.New(logWriter{newLineLimit(time.Now, "connections")}, "", 0),
 	}
 }
 
@@ -1339,7 +1341,7 @@ type gatedListener struct {
 
 func listen(ln net.Listener, reads, waits int) net.Listener {
 	return &gatedListener{Listener: ln, slots: make(chan struct{}, reads),
-		waits: make(chan struct{}, waits), lines: newLineLimit(time.Now)}
+		waits: make(chan struct{}, waits), lines: newLineLimit(time.Now, "connections")}
 }
 
 func (l *gatedListener) Accept() (net.Conn, error) {

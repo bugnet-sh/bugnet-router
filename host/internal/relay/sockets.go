@@ -98,8 +98,14 @@ func capGate(c net.Conn) error {
 }
 
 // closeLines carries the lines about gate sockets whose close the kernel would not set up
-var closeLines = &lineLimit{now: time.Now, write: func(f string, a ...any) { logf(f, a...) },
-	after: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
+var closeLines = newCloseLines()
+
+// newCloseLines is a limit for lines about gate sockets, writing through logf as it is at the time
+func newCloseLines() *lineLimit {
+	l := newLineLimit(time.Now, "gate sockets")
+	l.write = func(f string, a ...any) { logf(f, a...) }
+	return l
+}
 
 // endGate closes a gate connection, abortively unless it carries an upgraded stream
 func endGate(c net.Conn, stream bool) error {
