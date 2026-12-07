@@ -54,11 +54,13 @@ jobs:
           path: proto
           persist-credentials: false
 
+      # The whole history brings run's tags, which set the runner's module version as on the Mac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: bugnet-sh/bugnet-run
           ref: ${{ env.SIBLINGS_REF }}
           path: run
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -80,7 +82,10 @@ jobs:
           case "$channel" in dev | prod) ;; *) echo "no channel in '$INPUT' or '$REF'" >&2; exit 1 ;; esac
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
 
+      # The Go ship.sh builds the release's runner with, so the image bakes the router's bytes
       - name: Build bugnet-run
+        env:
+          GOTOOLCHAIN: go1.27.3
         run: make -C ../run build
 
       # The CA is public, kept outside every repository, and checked against pins.conf by build.sh

@@ -670,6 +670,20 @@ func job(t *testing.T, src, name string) string {
 	return rest
 }
 
+// The build job bakes the runner ship.sh builds, so bakedRunner skips the upload on every target
+func TestImageBuildBakesTheReleaseRunner(t *testing.T) {
+	build := job(t, read(t, "../../.github/workflows/image.yml"), "build")
+	for _, want := range []string{
+		"path: run\n          fetch-depth: 0\n",
+		"GOTOOLCHAIN: go1.",
+		"run: make -C ../run build",
+	} {
+		if !strings.Contains(build, want) {
+			t.Errorf("the build job lacks %q", want)
+		}
+	}
+}
+
 func TestKernelJobRunsOnlyOnKernelTags(t *testing.T) {
 	src := read(t, "../../.github/workflows/image.yml")
 	for _, want := range []string{
