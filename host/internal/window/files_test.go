@@ -350,3 +350,28 @@ func TestReleaseLivesInItsOwnFolder(t *testing.T) {
 		t.Errorf("a failed write left %v", es)
 	}
 }
+
+// TestSavedCordons reads back what was saved, a missing file as none and a bad one as an error
+func TestSavedCordons(t *testing.T) {
+	s := CordonsAt{Path: filepath.Join(t.TempDir(), CordonsName)}
+	if v, err := s.LoadCordons(); err != nil || v.Operator != "" || v.Escape ||
+		len(v.Escapes) != 0 {
+		t.Fatalf("a missing file reads %+v, %v, want none", v, err)
+	}
+	want := Cordons{Operator: "disk swap", Escape: true,
+		Escapes: []string{"escape suspected: VM vm-0123456789abcdef0123: peer pid 9"}}
+	if err := s.SaveCordons(want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadCordons()
+	if err != nil || got.Operator != want.Operator || !got.Escape ||
+		strings.Join(got.Escapes, "|") != strings.Join(want.Escapes, "|") {
+		t.Errorf("the saved cordons read %+v, %v, want %+v", got, err, want)
+	}
+	if err := os.WriteFile(s.Path, []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LoadCordons(); err == nil {
+		t.Error("a file that does not parse reads with no error")
+	}
+}

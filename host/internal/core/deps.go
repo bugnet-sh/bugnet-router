@@ -143,6 +143,12 @@ type WindowStore interface {
 	SaveWindow(window.Saved) error
 }
 
+// CordonStore keeps the operator's and an escape's cordon across a restart and a reboot (R69)
+type CordonStore interface {
+	LoadCordons() (window.Cordons, error)
+	SaveCordons(window.Cordons) error
+}
+
 // CoreDeps is what the core works with, each part behind an interface so tests use fakes
 type CoreDeps struct {
 	Cfg       hostcfg.Config
@@ -176,6 +182,8 @@ type CoreDeps struct {
 	Reboot func() error
 	// WindowStore keeps the window's drain_by for a core restart in the same boot, nil for none
 	WindowStore WindowStore
+	// Cordons keeps the cordons only an uncordon clears, through a reboot too, nil for none
+	Cordons CordonStore
 	// Sleep waits out the balloon and an idle tick's run, time.Sleep unless a test sets it
 	Sleep func(time.Duration)
 	// Random is where tokens and identities come from, crypto/rand unless a test sets it

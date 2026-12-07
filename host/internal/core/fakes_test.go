@@ -139,6 +139,8 @@ func newRigWith(t *testing.T, cfg hostcfg.Config) *rig {
 		Reboot:    func() error { return r.step("reboot") },
 		// the window's value lives on tmpfs in production, here beside the records
 		WindowStore: window.SavedAt{Path: filepath.Join(dir, "window.json")},
+		// the cordons live on the state disk in production, here beside the records too
+		Cordons: window.CordonsAt{Path: filepath.Join(dir, window.CordonsName)},
 		Sleep: func(time.Duration) {
 			r.mu.Lock()
 			f := r.onSleep

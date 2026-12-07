@@ -180,6 +180,8 @@ func runCore(ctx context.Context, cfg hostcfg.Config, p paths, logger *log.Logge
 		LogsDir: filepath.Join(p.state, "logs"), HelpersCgroup: p.helpers,
 		Version: filepath.Base(bin), FCVersion: fcVersion, Reboot: reboot(p.reboot),
 		WindowStore: window.SavedAt{Path: p.window},
+		// the state disk keeps the cordons only an uncordon clears through a reboot (R69)
+		Cordons: window.CordonsAt{Path: filepath.Join(p.state, window.CordonsName)},
 	})
 	defer c.Close()
 	if err := images.ClearStages(imagesDir); err != nil {

@@ -235,6 +235,8 @@ type Core struct {
 
 	// winSaveMu orders the window store's writes, so the last one holds the newest value
 	winSaveMu sync.Mutex
+	// cordonSaveMu orders the cordon store's writes, so the last one holds the newest cordons
+	cordonSaveMu sync.Mutex
 	// kvmMu makes one load at a time, so a diff of KVM's threads names one VM's own
 	kvmMu sync.Mutex
 	// logMu guards the drain and every slot's pipes, which a teardown closes
@@ -283,6 +285,8 @@ func NewCore(d CoreDeps) *Core {
 	}
 	// a window announced earlier in this boot holds across the restart, its cordon due at once
 	c.restoreWindow()
+	// an escape's and the operator's cordon hold across a restart and a reboot alike (R69)
+	c.restoreCordons()
 	// no create and no pooled slot until recovery adopted or ended every record (R38)
 	c.cordons[cordonRecovery] = "recovery has not finished"
 	// a VM with no Firecracker version would keep a shipped fix pending for good (R39)
@@ -744,6 +748,7 @@ func (c *Core) RelayWake(ctx context.Context, id string) error {
 
 // Cordon refuses new creates for the operator's reason until Uncordon
 func (c *Core) Cordon(reason string) {
+	defer c.saveCordons()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if reason == "" {
@@ -756,6 +761,7 @@ func (c *Core) Cordon(reason string) {
 func (c *Core) Uncordon() {
 	failed, _, _, _ := c.diskState()
 	defer c.saveWindow()
+	defer c.saveCordons()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, k := range []string{cordonOperator, cordonDisk, cordonEscape, cordonWindow} {
@@ -775,6 +781,47 @@ func (c *Core) Uncordon() {
 	// a passed window is cleared, so the next sweep sets the window after it (spec 8.5 step 4)
 	if !c.winDrain.After(now) {
 		c.winDrain = time.Time{}
+	}
+}
+
+// savedEscapes is how many of the newest escape lines the cordon store keeps
+const savedEscapes = 32
+
+// saveCordons writes the cordons only an uncordon clears, so a restart or a reboot keeps them
+func (c *Core) saveCordons() {
+	if c.d.Cordons == nil {
+		return
+	}
+	c.cordonSaveMu.Lock()
+	defer c.cordonSaveMu.Unlock()
+	c.mu.Lock()
+	v := window.Cordons{Operator: c.cordons[cordonOperator]}
+	if _, on := c.cordons[cordonEscape]; on {
+		v.Escape = true
+		v.Escapes = slices.Clone(c.escapes[max(0, len(c.escapes)-savedEscapes):])
+	}
+	c.mu.Unlock()
+	c.note("cordon state", c.d.Cordons.SaveCordons(v))
+}
+
+// restoreCordons takes back the saved cordons, a store that does not read cordoning on its own
+func (c *Core) restoreCordons() {
+	if c.d.Cordons == nil {
+		return
+	}
+	v, err := c.d.Cordons.LoadCordons()
+	if err != nil {
+		// the unread cordons may be an escape's, so the core cordons until an operator looks
+		c.cordons[cordonOperator] = fmt.Sprintf("the saved cordons do not read: %v", err)
+		c.noteLocked("cordon state", err)
+		return
+	}
+	if v.Operator != "" {
+		c.cordons[cordonOperator] = v.Operator
+	}
+	if v.Escape {
+		c.cordons[cordonEscape] = "escape suspected"
+		c.escapes = v.Escapes
 	}
 }
 
@@ -833,6 +880,7 @@ func (c *Core) EscapeSuspected(id string, cause error) {
 		v.escapedBy = records.EndVMMCrash
 	}
 	c.mu.Unlock()
+	c.saveCordons()
 	switch {
 	case creating:
 		v.cancel()

@@ -201,6 +201,49 @@ func HostSaved() SavedAt {
 	return SavedAt{Path: SavedFile}
 }
 
+// Cordons are the cordons only an uncordon clears, the operator's reason and the escapes seen
+type Cordons struct {
+	Operator string   `json:"operator,omitempty"`
+	Escape   bool     `json:"escape,omitempty"`
+	Escapes  []string `json:"escapes,omitempty"`
+}
+
+// CordonsName is the cordons' file in the state folder, on disk so a boot keeps them (R69)
+const CordonsName = "cordons.json"
+
+// maxCordonsBytes bounds cordons.json, the escapes in it cut to the newest few
+const maxCordonsBytes = 64 << 10
+
+// CordonsAt keeps the cordons at Path across a restart of the core and a reboot of the host
+type CordonsAt struct {
+	Path string
+}
+
+// LoadCordons reads the saved cordons, a missing file none and no error
+func (s CordonsAt) LoadCordons() (Cordons, error) {
+	b, err := readSmall(s.Path, maxCordonsBytes)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Cordons{}, nil
+	}
+	if err != nil {
+		return Cordons{}, err
+	}
+	var v Cordons
+	if err := json.Unmarshal(b, &v); err != nil {
+		return Cordons{}, fmt.Errorf("parse %s: %w", s.Path, err)
+	}
+	return v, nil
+}
+
+// SaveCordons writes the cordons whole, by temp file and rename
+func (s CordonsAt) SaveCordons(v Cordons) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return replace(filepath.Dir(s.Path), filepath.Base(s.Path), append(b, '\n'))
+}
+
 // LoadWindow reads the saved window, a missing file the zero Saved and no error
 func (s SavedAt) LoadWindow() (Saved, error) {
 	b, err := readSmall(s.Path, maxSavedBytes)

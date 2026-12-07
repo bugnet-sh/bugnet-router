@@ -25,6 +25,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/host/internal/envelope"
 	"github.com/bugnet-sh/bugnet-router/host/internal/helper"
 	"github.com/bugnet-sh/bugnet-router/host/internal/records"
+	"github.com/bugnet-sh/bugnet-router/host/internal/window"
 )
 
 // TestRefreshRacesTheTeardown reads the VMs' groups while an end removes a slot, race free
@@ -575,5 +576,85 @@ func TestAgentsMadeWithoutNewAgentsFailClosed(t *testing.T) {
 	}
 	if _, err := a.Call(context.Background(), rec, ping, nil, noOut); err == nil {
 		t.Error("Agents with no slot bound answered nil")
+	}
+}
+
+// TestCordonsOutliveARestartAndAReboot keeps an escape's and the operator's cordon to an uncordon
+func TestCordonsOutliveARestartAndAReboot(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		cordon     func(r *rig)
+	}{
+		{"an escape", "escape suspected", func(r *rig) {
+			a := r.create(r.prod(), "a", "2x2", time.Hour)
+			r.core.EscapeSuspected(a.ID, errors.New("v.sock peer pid 9, record pid 8"))
+		}},
+		{"the operator", "disk swap", func(r *rig) { r.core.Cordon("disk swap") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			tc.cordon(r)
+			restart := func() {
+				r.core.Close()
+				r.core = r.newCore()
+				r.core.Sweep()
+			}
+			refused := func(when string) {
+				t.Helper()
+				rec, err := r.core.Create(context.Background(), r.prod(),
+					req("k-"+strings.ReplaceAll(when, " ", "-"), "2x2", time.Hour))
+				if err == nil {
+					// a VM a wrong create made would hold the window on a clock that never moves
+					_ = r.core.Destroy(context.Background(), r.prod(), rec.ID, records.EndDestroyed)
+				}
+				if codeOf(err) != hostv1.RefusalCode_REFUSAL_CODE_CORDONED ||
+					!strings.Contains(err.Error(), tc.want) {
+					t.Errorf("%s a create answered %v, want cordoned for %s", when, err, tc.want)
+				}
+			}
+			restart()
+			refused("after a restart")
+			// the window's run reboots the host, and the core starts in a new boot
+			r.facts.mu.Lock()
+			r.facts.reboot = true
+			r.facts.mu.Unlock()
+			if _, err := r.core.RunWindow(context.Background(), true); err != nil {
+				t.Fatal(err)
+			}
+			r.facts.mu.Lock()
+			r.facts.reboot, r.facts.boot = false, "boot-2"
+			r.facts.mu.Unlock()
+			restart()
+			refused("after the window's reboot")
+			// an uncordon alone clears them, and a restart keeps that
+			r.core.Uncordon()
+			restart()
+			r.create(r.prod(), "k-open", "2x2", time.Hour)
+		})
+	}
+}
+
+// TestUnreadCordonsCordon cordons a core whose saved cordons do not read, an uncordon mending it
+func TestUnreadCordonsCordon(t *testing.T) {
+	r := newRig(t)
+	path := r.deps.Cordons.(window.CordonsAt).Path
+	if err := os.WriteFile(path, []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.core.Close()
+	r.core = r.newCore()
+	r.core.Sweep()
+	_, err := r.core.Create(context.Background(), r.prod(), req("k1", "2x2", time.Hour))
+	if codeOf(err) != hostv1.RefusalCode_REFUSAL_CODE_CORDONED ||
+		!strings.Contains(err.Error(), "saved cordons do not read") {
+		t.Fatalf("a create over unread cordons answered %v", err)
+	}
+	r.core.Uncordon()
+	r.core.Close()
+	r.core = r.newCore()
+	r.core.Sweep()
+	r.create(r.prod(), "k2", "2x2", time.Hour)
+	if hasLine(r.core.Problems(), "cordon state") {
+		t.Errorf("the cordon state line stays once written: %q", r.core.Problems())
 	}
 }
