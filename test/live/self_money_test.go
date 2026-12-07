@@ -86,6 +86,8 @@ const (
 	selfHostRowsEnv = "BUGNET_SELF_HOST_ROWS"
 	// hostSSHEnv holds the ssh arguments that reach the server's admin account
 	hostSSHEnv = "BUGNET_HOST_SSH"
+	// hostctl is the shipped control tool, which no PATH on the server holds
+	hostctl = "/opt/bugnet/host/current/bugnet-hostctl"
 )
 
 const (
@@ -134,8 +136,15 @@ func (s *stack) selfSettings(t *testing.T, m map[string]any) {
 		t.Fatal("live: config/dev.toml has no [self] addr, so a self stack has no daemon, its " +
 			"dev identity's settings belong there")
 	}
+	// The rows load these settings from test/live too, so the files are named from the checkout
+	for _, k := range []string{"ca_file", "cert_file", "cert_dir"} {
+		if v, _ := self[k].(string); v != "" && !filepath.IsAbs(v) {
+			self[k] = filepath.Join(s.root, v)
+		}
+	}
 	dev, _ := m["packages_file"].(string)
 	m["packages_file"] = s.selfPackages(t, dev)
+	s.selfChannel(t, m)
 	name, _ := self["key_credential"].(string)
 	name = cmp.Or(name, defaultSelfCredential)
 	dir := filepath.Join(s.dir, "credentials")
@@ -145,6 +154,22 @@ func (s *stack) selfSettings(t *testing.T, m map[string]any) {
 	if err := os.Symlink(selfCredential(t, name), filepath.Join(dir, name)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// selfChannel sets images.channel to the channel self's templates were built on, as the router
+// refuses a sandbox whose manifest names another, and the daemon keeps templates by version alone
+func (s *stack) selfChannel(t *testing.T, m map[string]any) {
+	t.Helper()
+	version, _ := table(table(m, "images"), "self")["version"].(string)
+	raw, err := os.ReadFile(selfRecord(t, s.root, version))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec buildRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	table(m, "images")["channel"] = rec.Channel
 }
 
 // selfCredential is the dev client key's path under $CREDENTIALS_DIRECTORY, as systemd gives it
@@ -314,7 +339,9 @@ func rowSELF12(t *testing.T, s *stack) {
 	t.Cleanup(start)
 	boot := strings.TrimSpace(mustHost(t, "cat /proc/sys/kernel/random/boot_id"))
 	rebootAt := time.Now()
-	if out, err := onHost(t, "sudo -n systemctl reboot"); err != nil {
+	// a timer reboots, so the call returns before the host goes down
+	reboot := "sudo -n systemd-run --on-active=2 /usr/bin/systemctl reboot"
+	if out, err := onHost(t, reboot); err != nil {
 		t.Logf("SELF12: the reboot command answered %v %s", err, strings.TrimSpace(out))
 	}
 	allowAgain(t, boot, ip)
@@ -845,7 +872,7 @@ func allowAgain(t *testing.T, boot, ip string) {
 		time.Sleep(10 * time.Second)
 	}
 	for {
-		out, err := onHost(t, "sudo -n bugnet-hostctl allow "+ip+" --for 4h")
+		out, err := onHost(t, "sudo -n "+hostctl+" allow "+ip+" --for 4h")
 		if err == nil {
 			return
 		}
