@@ -34,6 +34,7 @@ func (noDM) loopBacking(string) (string, bool, error) { return "", false, errLin
 func (noDM) ioErrors(...string) (int64, error)        { return 0, errLinux }
 func (noDM) checkBlank(string) error                  { return errLinux }
 func (noDM) zeroHead(string) error                    { return errLinux }
+func (noDM) discard(string, int64) error              { return errLinux }
 
 // PreReadMain fails off Linux, which alone has the cache cgroup it runs in
 func PreReadMain(_ []string) int {

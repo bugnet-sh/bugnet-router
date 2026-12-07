@@ -351,6 +351,10 @@ func (d *fakeDisks) Delete(_ uint32) error {
 	return nil
 }
 
+func (d *fakeDisks) Discard(id uint32) error {
+	return d.r.step(fmt.Sprintf("discard disk %d", id))
+}
+
 func (d *fakeDisks) Health() (disk.Health, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

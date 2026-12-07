@@ -776,6 +776,34 @@ func TestOpenGateToken(t *testing.T) {
 	}
 }
 
+// A killed VMM's last close writes its disk's dirty pages, which the discard drops first
+func TestEndDiscardsTheDiskBeforeTheKill(t *testing.T) {
+	r := newRig(t)
+	rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+	r.clearLog()
+	if err := r.core.Destroy(context.Background(), r.prod(), rec.ID,
+		records.EndDestroyed); err != nil {
+		t.Fatal(err)
+	}
+	steps := r.steps()
+	discard := slices.Index(steps, fmt.Sprintf("discard disk %d", rec.ThinID))
+	kill, del := slices.Index(steps, "kill"), slices.Index(steps, "delete disk")
+	if discard < 0 || kill < 0 || del < 0 || discard > kill {
+		t.Fatalf("the end did %v, want the discard before the kill and the delete", steps)
+	}
+	// a discard that fails costs only a slower kill, so the end goes on
+	next := r.create(r.prod(), "k2", "2x2", time.Hour)
+	r.fail = fmt.Sprintf("discard disk %d", next.ThinID)
+	err := r.core.Destroy(context.Background(), r.prod(), next.ID, records.EndDestroyed)
+	r.fail = ""
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.record(next.ID); got.State != records.StateGone {
+		t.Errorf("a VM whose discard failed reads %s", got.State)
+	}
+}
+
 func TestDetectorFireCutsThenEnds(t *testing.T) {
 	r := newRig(t)
 	rec := r.create(r.prod(), "k1", "2x2", time.Hour)

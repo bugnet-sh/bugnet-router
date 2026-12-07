@@ -229,6 +229,10 @@ func (f *fakeDM) loopBacking(dev string) (string, bool, error) {
 func (f *fakeDM) ioErrors(...string) (int64, error) { return 0, nil }
 func (f *fakeDM) checkBlank(string) error           { return nil }
 func (f *fakeDM) zeroHead(string) error             { return nil }
+func (f *fakeDM) discard(dev string, sectors int64) error {
+	f.log("discard %s %d", dev, sectors)
+	return nil
+}
 
 // testPool is a pool over the fake with its thin.json in a temp folder, a base already attached
 func testPool(t *testing.T) (*Pool, *fakeDM, string) {
@@ -368,6 +372,34 @@ func TestDeleteAgainIsDone(t *testing.T) {
 	}
 	if len(p.Volumes()) != 0 {
 		t.Fatalf("volumes left %+v", p.Volumes())
+	}
+}
+
+// A VM's end discards its volume, so the pool never writes pages the delete throws away
+func TestDiscardTakesOnlyAnActiveVolume(t *testing.T) {
+	p, f, origin := testPool(t)
+	id, dev, err := p.NewFromOrigin(4, origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.calls = nil
+	if err := p.Discard(id); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{fmt.Sprintf("discard %s %d", dev, int64(4)<<21)}; !slices.Equal(f.calls,
+		want) {
+		t.Errorf("calls %q, want %q", f.calls, want)
+	}
+	f.calls = nil
+	if err := p.Discard(id + 1); err != nil || len(f.calls) != 0 {
+		t.Errorf("a discard of an unknown id made %q, %v", f.calls, err)
+	}
+	if err := p.Deactivate(id); err != nil {
+		t.Fatal(err)
+	}
+	f.calls = nil
+	if err := p.Discard(id); err != nil || len(f.calls) != 0 {
+		t.Errorf("a discard of a volume with no device made %q, %v", f.calls, err)
 	}
 }
 

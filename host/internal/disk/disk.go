@@ -156,6 +156,8 @@ type dmOps interface {
 	checkBlank(dev string) error
 	// zeroHead writes zeros over the first zeroSectors of dev
 	zeroHead(dev string) error
+	// discard drops dev's page cache, dirty pages unwritten, and unmaps its first sectors
+	discard(dev string, sectors int64) error
 }
 
 // state is thin.json, the pool table and every thin id that may exist in the pool's metadata
@@ -689,6 +691,25 @@ func (p *Pool) deleteLocked(id uint32) error {
 	}
 	delete(p.st.Volumes, id)
 	return saveState(p.dir, &p.st)
+}
+
+// Discard drops an active volume's blocks and its unwritten pages, for a volume about to go
+func (p *Pool) Discard(id uint32) error {
+	p.mu.Lock()
+	v, ok := p.st.Volumes[id]
+	var sectors int64
+	if ok {
+		sectors = v.Sectors
+	}
+	p.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	live, err := p.ops.exists(p.devName(id))
+	if err != nil || !live {
+		return err
+	}
+	return p.ops.discard(p.Dev(id), sectors)
 }
 
 // Deactivate removes a volume's device and keeps its blocks, as for a template once it is built
