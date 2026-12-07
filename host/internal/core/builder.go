@@ -25,6 +25,15 @@ import (
 // builderHeadroomMiB lets a builder's cgroup hold the snapshot's dirty page cache (Task 12)
 const builderHeadroomMiB = 1024
 
+// builderGuestMiB caps what a builder's guest touches before its snapshot, a cold boot's few MiB
+const builderGuestMiB = 1024
+
+// builderChargeMiB is a builder's charge in flight and its scope's memory.max, one number
+func builderChargeMiB(cfg hostcfg.Config, size hostcfg.Size) int64 {
+	guest := min(int64(size.MemoryMiB), builderGuestMiB)
+	return guest + cfg.Admission.OverheadFor(size.MemoryMiB) + builderHeadroomMiB
+}
+
 var _ templates.Builders = (*Core)(nil)
 
 // Builder is one template build's slot, its number held from VMs and its network cut (spec 4.3)
@@ -37,20 +46,22 @@ type Builder struct {
 	err    error
 }
 
-// NewBuilder makes a builder slot of size, its memory charged to admission until it closes
-// Its out chain drops everything, so the builder VM has no network, its boot runs under kvmMu
+// NewBuilder makes a builder slot of size with no network, charged until it closes (spec 4.3)
 func (c *Core) NewBuilder(ctx context.Context, size hostcfg.Size) (templates.Builder, error) {
-	charge := int64(size.MemoryMiB) + c.cfg.Admission.OverheadFor(size.MemoryMiB) +
-		builderHeadroomMiB
+	charge := builderChargeMiB(c.cfg, size)
 	c.mu.Lock()
 	if _, waits := c.cordons[cordonRecovery]; waits {
 		c.mu.Unlock()
 		return nil, errors.New("recovery has not finished, no slot number is free yet")
 	}
 	r, err := c.readLocked(c.now())
-	if err != nil || !c.d.Gate.Admit(r, charge) {
+	if err != nil {
 		c.mu.Unlock()
-		return nil, fmt.Errorf("no room for a %s builder of %d MiB: %v", size.Name, charge, err)
+		return nil, fmt.Errorf("no reading of the host for a %s builder: %w", size.Name, err)
+	}
+	if !c.d.Gate.Admit(r, charge) {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("no room for a %s builder of %d MiB", size.Name, charge)
 	}
 	n := c.freeSlotLocked()
 	if n < 0 {
@@ -60,7 +71,7 @@ func (c *Core) NewBuilder(ctx context.Context, size hostcfg.Size) (templates.Bui
 	id := fmt.Sprintf("builder %d", n)
 	c.held[n], c.inflight[id] = true, charge
 	c.mu.Unlock()
-	sl, err := c.buildSlotWith(ctx, n, size, builderHeadroomMiB)
+	sl, err := c.buildSlotWith(ctx, n, size, charge)
 	if err == nil {
 		err = c.d.Slots.Cut(sl.net)
 	}
@@ -136,8 +147,7 @@ func (b *Builder) Close() error {
 	return b.err
 }
 
-// Using counts the VMs of version, those in their create apart, records the core holds not
-// included as well, so a retire never takes what a VM still maps or reads
+// Using counts the version's VMs and creates, records the core does not hold included
 func (c *Core) Using(version string) (vms, creating int) {
 	seen := map[string]bool{}
 	c.mu.Lock()
@@ -181,8 +191,7 @@ const cloneLife = 15 * time.Minute
 // maxProbe bounds what a check reads back from one clone
 const maxProbe = 64 << 10
 
-// Clones makes a template check's VMs as the lab identity in deployment check (spec 4.4)
-// They count against the lab's VM cap and pass admission, its memory cap left to lab VMs alone
+// Clones makes a check's VMs as the lab in deployment check, outside the lab's memory cap
 func (c *Core) Clones() (templates.Clones, error) {
 	cl, ok := LabCaller(c.cfg)
 	if !ok {

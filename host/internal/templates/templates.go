@@ -40,7 +40,7 @@ const tmpCheck = "stat -c %a /tmp && ls -A /tmp"
 var growArgv = []string{"resize2fs", "/dev/vda"}
 
 // guestWait bounds each guest step of a build, a resize of 100 GiB among them
-const guestWait = 5 * time.Minute
+var guestWait = 5 * time.Minute
 
 // The waits of a template volume's delete while a clone or the builder still holds it (R28)
 const (
@@ -109,10 +109,11 @@ type Disks interface {
 }
 
 // Deps holds the core's jail, slot, disk and VMM makers, the kernel path and both template dirs
-// The store keeps the templates folder, Images the pulled bases, each on the root disk (R5)
 type Deps struct {
-	Cfg      hostcfg.Config
-	Store    *Store
+	Cfg hostcfg.Config
+	// Store keeps the templates folder on the root disk (R5)
+	Store *Store
+	// Images is the folder of the pulled bases, on the root disk too
 	Images   string
 	Kernel   string
 	Disks    Disks
@@ -145,6 +146,10 @@ func Build(ctx context.Context, d Deps, version, sizeName string) (_ Built, err 
 	if d.FCVersion == "" {
 		// a snapshot loads only on the Firecracker that took it, so its record names it (4.3)
 		return Built{}, errors.New("templates: the Firecracker version is unread")
+	}
+	if d.FCVersion != d.Store.fc {
+		return Built{}, fmt.Errorf("templates: the build runs Firecracker %q, the store takes %q",
+			d.FCVersion, d.Store.fc)
 	}
 	if !records.ValidImageVersion(version) {
 		return Built{}, fmt.Errorf("templates: version %q is not like 2026.12.1", version)
@@ -292,8 +297,7 @@ var hexRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // sizeRE is a size's folder name, as host.toml names sizes
 var sizeRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
-// Retire removes a version's templates once no create uses them and its base once no VM does
-// It refuses while any VM uses the version, since under share_template its VMs map the templates
+// Retire removes a version's templates once no create maps them and its base once no VM reads it
 func Retire(d Deps, version string) error {
 	if err := d.check(); err != nil {
 		return err
@@ -325,14 +329,16 @@ func Retire(d Deps, version string) error {
 	}
 	for _, r := range recs {
 		d.Store.drop(key{version, r.Size})
+		// the record goes first, so a crash leaves a volume no record names, which recovery deletes
+		if err := removeRecord(filepath.Join(d.Store.dir, version, r.Size)); err != nil {
+			return err
+		}
 		if err := deleteVolume(d.Disks, r.ThinID, sleep); err != nil {
 			return err
 		}
-		if err := removeTemplate(filepath.Join(d.Store.dir, version, r.Size)); err != nil {
-			return err
-		}
 	}
-	if err := removeEmpty(filepath.Join(d.Store.dir, version)); err != nil {
+	// every size folder's files go, a crashed retire's too, a folder of way C copies kept
+	if err := removeVersion(filepath.Join(d.Store.dir, version)); err != nil {
 		return err
 	}
 	if vms > 0 {
@@ -342,7 +348,8 @@ func Retire(d Deps, version string) error {
 	}
 	_, base, err := images.Read(d.Images, version)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		// nothing pulled, or a folder missing its record or base, which no volume reads
+		return images.Remove(d.Images, version)
 	}
 	if err != nil {
 		return err
@@ -365,6 +372,15 @@ func deleteVolume(d Disks, id uint32, sleep func(time.Duration)) error {
 	return err
 }
 
+// removeRecord removes a template's record, after which no start reads the folder as a template
+func removeRecord(dir string) error {
+	if err := os.Remove(filepath.Join(dir, RecordFile)); err != nil && !errors.Is(err,
+		fs.ErrNotExist) {
+		return err
+	}
+	return syncDir(dir)
+}
+
 // removeTemplate removes a template's files, a way C copy bound in a jail keeping its folder
 func removeTemplate(dir string) error {
 	for _, name := range []string{RecordFile, memory.MemFile, memory.StateFile} {
@@ -379,8 +395,8 @@ func removeTemplate(dir string) error {
 	return removeIfEmpty(dir)
 }
 
-// removeEmpty removes a version's size folders a retire emptied, then the version's own
-func removeEmpty(vdir string) error {
+// removeVersion removes the template files of each size folder, then every folder left empty
+func removeVersion(vdir string) error {
 	es, err := os.ReadDir(vdir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -389,8 +405,8 @@ func removeEmpty(vdir string) error {
 		return err
 	}
 	for _, e := range es {
-		if e.IsDir() {
-			if err := removeIfEmpty(filepath.Join(vdir, e.Name())); err != nil {
+		if e.IsDir() && sizeRE.MatchString(e.Name()) {
+			if err := removeTemplate(filepath.Join(vdir, e.Name())); err != nil {
 				return err
 			}
 		}
@@ -487,6 +503,8 @@ type key struct{ version, size string }
 type Store struct {
 	dir     string
 	preRead func(path string) error
+	// fc is the Firecracker the core runs, a template taken by another never ready (spec 4.3)
+	fc string
 
 	mu     sync.Mutex
 	ready  map[key]record
@@ -495,11 +513,14 @@ type Store struct {
 	retire map[string]bool
 }
 
-// NewStore keeps the templates under dir, preRead reading each into the cache cgroup (R5)
-func NewStore(dir string, preRead func(path string) error) *Store {
-	return &Store{dir: dir, preRead: preRead, ready: map[key]record{}, builds: map[key]uint32{},
-		retire: map[string]bool{}}
+// NewStore keeps the templates under dir for Firecracker fc, preRead reading each in (R5)
+func NewStore(dir, fc string, preRead func(path string) error) *Store {
+	return &Store{dir: dir, fc: fc, preRead: preRead, ready: map[key]record{},
+		builds: map[key]uint32{}, retire: map[string]bool{}}
 }
+
+// current says whether r's snapshot loads on the core's Firecracker, never for an unread one
+func (s *Store) current(r record) bool { return s.fc != "" && r.FCVersion == s.fc }
 
 // Dir is the templates folder
 func (s *Store) Dir() string { return s.dir }
@@ -527,7 +548,7 @@ func (s *Store) Get(version, size string) (memory.Template, uint32, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.ready[key{version, size}]
-	if !ok || s.retire[version] {
+	if !ok || s.retire[version] || !s.current(r) {
 		return memory.Template{}, 0, false
 	}
 	return memory.Template{ID: version + "/" + size, Dir: filepath.Join(s.dir, version, size),
@@ -540,7 +561,8 @@ func (s *Store) List() []Listed {
 	defer s.mu.Unlock()
 	var out []Listed
 	for _, r := range s.ready {
-		out = append(out, Listed{Built: r.Built, ThinID: r.ThinID, Ready: !s.retire[r.Version]})
+		out = append(out, Listed{Built: r.Built, ThinID: r.ThinID,
+			Ready: !s.retire[r.Version] && s.current(r)})
 	}
 	for k, thin := range s.builds {
 		out = append(out, Listed{Built: Built{Version: k.version, Size: k.size}, ThinID: thin})
@@ -562,8 +584,12 @@ func (s *Store) begin(k key) error {
 	case s.retire[k.version]:
 		return fmt.Errorf("templates: %s is being retired", k.version)
 	}
-	if _, err := os.Lstat(filepath.Join(s.dir, k.version, k.size)); !errors.Is(err,
-		fs.ErrNotExist) {
+	dir := filepath.Join(s.dir, k.version, k.size)
+	if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+		if r, rerr := readRecord(dir, k.version, k.size); rerr == nil && !s.current(r) {
+			return fmt.Errorf("templates: %s %s exists from Firecracker %s, the host runs %s, "+
+				"retire the version first", k.version, k.size, r.FCVersion, s.fc)
+		}
 		return fmt.Errorf("templates: %s %s exists, retire the version first: %v", k.version,
 			k.size, err)
 	}
@@ -612,8 +638,11 @@ func (s *Store) drop(k key) {
 
 // add reads a stored template into the cache cgroup and lets creates take it
 func (s *Store) add(r record) error {
-	if err := s.readIn(filepath.Join(s.dir, r.Version, r.Size)); err != nil {
-		return err
+	// one another Firecracker took is listed, never read in, since no create loads it
+	if s.current(r) {
+		if err := s.readIn(filepath.Join(s.dir, r.Version, r.Size)); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -678,30 +707,17 @@ func (s *Store) read(version string) ([]record, error) {
 		if !e.IsDir() || !sizeRE.MatchString(e.Name()) {
 			return nil, fmt.Errorf("templates: %s is no size folder", dir)
 		}
-		r, err := readRecord(dir, version, e.Name())
-		if errors.Is(err, fs.ErrNotExist) && copiesOnly(dir) {
+		// a folder with no record holds way C copies or what a crashed retire left, no template
+		if _, err := os.Lstat(filepath.Join(dir, RecordFile)); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
+		r, err := readRecord(dir, version, e.Name())
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, r)
 	}
 	return out, nil
-}
-
-// copiesOnly says whether a folder holds nothing but way C copies, which a retire leaves
-func copiesOnly(dir string) bool {
-	es, err := os.ReadDir(dir)
-	if err != nil {
-		return false
-	}
-	for _, e := range es {
-		if !strings.HasPrefix(e.Name(), memory.CopyPrefix) {
-			return false
-		}
-	}
-	return true
 }
 
 // Volumes names the thin volume of every template on disk and of each build under way

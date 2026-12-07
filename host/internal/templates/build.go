@@ -1,5 +1,4 @@
-// Package templates builds and keeps the templates, one cold boot to a sparse snapshot per size
-// The routine lives here once, the core's builds and the live tests' testvm share it (S29)
+// Package templates builds and keeps the templates, one routine the core and testvm share (S29)
 package templates
 
 import (
@@ -56,8 +55,7 @@ type Boot struct {
 	Dir string
 	// Stage is a root-only folder on that filesystem for the raw snapshot, kept by the caller
 	Stage string
-	// Locked runs the boot under the core's KVM lock, so a VM's thread diff never takes the
-	// builder's threads (R40), nil running it as it is
+	// Locked runs the boot under the core's KVM lock (R40), nil running it as it is
 	Locked func(boot func() error) error
 	// Prepare runs the guest steps of a production template before the snapshot, nil for none
 	Prepare func(ctx context.Context, a Agent) error
@@ -122,7 +120,7 @@ func bootAndSnapshot(ctx context.Context, b Boot, fs hostFiles) (_ memory.Templa
 		return memory.Template{}, err
 	}
 	// a blocking read of the CRNG, so a clone reseeds on VMGenID (R11)
-	if err := run(ctx, b.Agent, "head", "-c", "1", "/dev/random"); err != nil {
+	if err := step(ctx, b.Agent, "head", "-c", "1", "/dev/random"); err != nil {
 		return memory.Template{}, fmt.Errorf("templates: the guest CRNG: %w", err)
 	}
 	if b.Prepare != nil {
@@ -130,11 +128,11 @@ func bootAndSnapshot(ctx context.Context, b Boot, fs hostFiles) (_ memory.Templa
 			return memory.Template{}, err
 		}
 	}
-	if err := run(ctx, b.Agent, "sync"); err != nil {
+	if err := step(ctx, b.Agent, "sync"); err != nil {
 		return memory.Template{}, err
 	}
 	// the guest's page cache would be every clone's to carry, so it goes before the pause
-	if err := run(ctx, b.Agent, "sh", "-c", "echo 3 > /proc/sys/vm/drop_caches"); err != nil {
+	if err := step(ctx, b.Agent, "sh", "-c", "echo 3 > /proc/sys/vm/drop_caches"); err != nil {
 		return memory.Template{}, fmt.Errorf("templates: drop the guest's caches: %w", err)
 	}
 	if err := b.VMM.Pause(ctx); err != nil {
@@ -229,6 +227,13 @@ func run(ctx context.Context, a Agent, argv ...string) error {
 	return err
 }
 
+// step runs one guest step of the routine within guestWait, so a hung guest frees its builder
+func step(ctx context.Context, a Agent, argv ...string) error {
+	ctx, cancel := context.WithTimeout(ctx, guestWait)
+	defer cancel()
+	return run(ctx, a, argv...)
+}
+
 // stageDir makes a fresh root-only folder in parent for one build's raw snapshot
 func stageDir(parent string) (string, error) {
 	r := make([]byte, 6)
@@ -242,7 +247,7 @@ func stageDir(parent string) (string, error) {
 	return d, nil
 }
 
-// store moves the stage's two files into dir as root's, 0644, in a 0755 folder of root's
+// store moves the stage's two files into dir as root's and 0644, making dir if it is missing
 func store(fs hostFiles, stage, dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err

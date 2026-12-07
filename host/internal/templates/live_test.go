@@ -199,7 +199,8 @@ func newLive(t *testing.T, bin string) (*live, error) {
 		return l, err
 	}
 	pool := testvm.Pool(t)
-	tpls := templates.NewStore(l.cfg.Firecracker.TemplatesDir, pool.PreRead)
+	fc := window.CleanVersion(testvm.FCVersion(t))
+	tpls := templates.NewStore(l.cfg.Firecracker.TemplatesDir, fc, pool.PreRead)
 	l.core = core.NewCore(core.CoreDeps{
 		Cfg: l.cfg, Records: store, Gate: admit.NewGate(l.cfg.Admission), Disks: pool.Pool,
 		Memory: core.SystemMemory{}, Cgroups: core.SystemCgroups{}, Templates: tpls,
@@ -216,7 +217,7 @@ func newLive(t *testing.T, bin string) (*live, error) {
 	l.core.Sweep()
 	l.deps = templates.Deps{Cfg: l.cfg, Store: tpls, Images: imagesDir,
 		Kernel: filepath.Join(bin, "vmlinux"), Disks: pool, Builders: l.core,
-		FCVersion: window.CleanVersion(testvm.FCVersion(t))}
+		FCVersion: fc}
 	return l, nil
 }
 
@@ -377,8 +378,7 @@ func TestTwoClonesDiffer(t *testing.T) {
 	}
 }
 
-// TestSparsePreReadChargesItsData drops a file's pages, then reads it from a cache group that
-// is charged about its data bytes, not its size (R5, R32)
+// TestSparsePreReadChargesItsData charges a cache group a file's data bytes, not its size (R5)
 func TestSparsePreReadChargesItsData(t *testing.T) {
 	testvm.Live(t)
 	exe, err := os.Executable()
@@ -458,4 +458,95 @@ func fileBytes(t *testing.T, g *cgroup.Group) int64 {
 	}
 	t.Fatal("memory.stat has no file line")
 	return 0
+}
+
+// scopeUse is the most a VM scope used while a test watched it
+type scopeUse struct {
+	max, anon, current, oomKills int64
+}
+
+// readKeyed reads one key of a cgroup file of key and value lines, -1 when it does not read
+func readKeyed(path, key string) int64 {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return -1
+	}
+	for line := range strings.SplitSeq(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, key+" "); ok {
+			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err == nil {
+				return n
+			}
+		}
+	}
+	return -1
+}
+
+// TestBuilderOfTheLargestSizeFitsItsCap builds the largest size in a builder capped at its charge
+func TestBuilderOfTheLargestSizeFitsItsCap(t *testing.T) {
+	l := theRig(t)
+	largest := l.cfg.Sizes[0]
+	for _, s := range l.cfg.Sizes {
+		if s.MemoryMiB > largest.MemoryMiB {
+			largest = s
+		}
+	}
+	pattern := cgroup.VMScope("*", cgroup.Limits{}).Group().Path
+	seen := map[string]*scopeUse{}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			scopes, _ := filepath.Glob(pattern)
+			for _, sc := range scopes {
+				u := seen[sc]
+				if u == nil {
+					u = &scopeUse{}
+					seen[sc] = u
+				}
+				if b, err := os.ReadFile(filepath.Join(sc, "memory.max")); err == nil {
+					if n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10,
+						64); err == nil {
+						u.max = n
+					}
+				}
+				if b, err := os.ReadFile(filepath.Join(sc, "memory.current")); err == nil {
+					if n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10,
+						64); err == nil {
+						u.current = max(u.current, n)
+					}
+				}
+				u.anon = max(u.anon, readKeyed(filepath.Join(sc, "memory.stat"), "anon"))
+				u.oomKills = max(u.oomKills, readKeyed(filepath.Join(sc, "memory.events"),
+					"oom_kill"))
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}()
+	built := l.build(t, largest.Name)
+	close(stop)
+	<-done
+	guest := int64(largest.MemoryMiB) << 20
+	var builder *scopeUse
+	for sc, u := range seen {
+		t.Logf("%s: memory.max %d MiB, at most %d MiB anon and %d MiB in all, %d OOM kills",
+			filepath.Base(sc), u.max>>20, u.anon>>20, u.current>>20, u.oomKills)
+		if u.max > 0 && u.max < guest {
+			builder = u
+		}
+	}
+	if builder == nil {
+		t.Fatalf("no builder scope capped under its %d MiB guest was seen", largest.MemoryMiB)
+	}
+	if builder.oomKills != 0 || builder.anon <= 0 || builder.anon >= builder.max {
+		t.Errorf("the %s builder used %d of %d bytes anon with %d OOM kills", largest.Name,
+			builder.anon, builder.max, builder.oomKills)
+	}
+	t.Logf("built %s %s in a builder capped at %d MiB: the guest of %d MiB touched %d MiB, "+
+		"%d of %d bytes non-zero", liveVersion, largest.Name, builder.max>>20, largest.MemoryMiB,
+		builder.anon>>20, built.NonZeroBytes, built.MemBytes)
 }

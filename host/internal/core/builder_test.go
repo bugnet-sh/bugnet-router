@@ -26,8 +26,7 @@ func size4x8(t *testing.T, r *rig) hostcfg.Size {
 	return s
 }
 
-// TestBuilderSlotIsCutHeldAndCharged builds a template's slot as the core builds a VM's, its
-// network cut, its number held from VMs and its memory charged until it closes
+// TestBuilderSlotIsCutHeldAndCharged cuts a builder's network, holds its number and charges it
 func TestBuilderSlotIsCutHeldAndCharged(t *testing.T) {
 	r := newRig(t)
 	c := r.core
@@ -44,8 +43,8 @@ func TestBuilderSlotIsCutHeldAndCharged(t *testing.T) {
 	c.mu.Lock()
 	held, charge := c.held[n], c.inflight[bl.charge]
 	c.mu.Unlock()
-	want := int64(size.MemoryMiB) + r.cfg.Admission.OverheadFor(size.MemoryMiB) +
-		builderHeadroomMiB
+	// the guest's part is what a cold boot may touch, 1 GiB of the 4x8's 8 GiB
+	want := builderGuestMiB + r.cfg.Admission.OverheadFor(size.MemoryMiB) + builderHeadroomMiB
 	if !held || charge != want {
 		t.Errorf("slot %d held %v with %d MiB in flight, want %d", n, held, charge, want)
 	}
@@ -54,9 +53,9 @@ func TestBuilderSlotIsCutHeldAndCharged(t *testing.T) {
 	if rec.Slot == n {
 		t.Errorf("a VM took the builder's slot %d", n)
 	}
-	// the scope holds the builder's headroom for the snapshot's page cache
+	// the scope caps the builder at its charge, the snapshot's page cache in its headroom
 	if got := bl.sl.scope.Limits.MemoryMax; got != (want << 20) {
-		t.Errorf("the builder's memory.max is %d, want %d", got, want<<20)
+		t.Errorf("the builder's memory.max is %d, want its charge %d", got, want<<20)
 	}
 	if b.UID() != r.cfg.Firecracker.JailUIDBase+n || b.Jail() == nil {
 		t.Errorf("uid %d jail %v", b.UID(), b.Jail())
@@ -110,10 +109,10 @@ func TestBuilderBootsUnderKVMLock(t *testing.T) {
 func TestBuilderRefusals(t *testing.T) {
 	r := newRig(t)
 	size := size4x8(t, r)
-	// no room for the size's memory
+	// no room for the builder's charge
 	r.host.set(3000, 0)
 	if _, err := r.core.NewBuilder(context.Background(), size); err == nil ||
-		!strings.Contains(err.Error(), "no room") {
+		!strings.Contains(err.Error(), "no room") || strings.Contains(err.Error(), "nil") {
 		t.Errorf("a builder with no room gave %v", err)
 	}
 	r.host.set(12000, 0)
@@ -135,6 +134,34 @@ func TestBuilderRefusals(t *testing.T) {
 	r.core.mu.Unlock()
 	if held != 0 || inflight != 0 {
 		t.Errorf("a failed builder left %d numbers and %d charges", held, inflight)
+	}
+}
+
+// TestBuilderOfEverySizeOnTheServer admits a builder of each shipped size on the idle server
+func TestBuilderOfEverySizeOnTheServer(t *testing.T) {
+	r := newRig(t)
+	// free -m on 62.210.129.131 with nothing running, 2026-12-07
+	r.host.mu.Lock()
+	r.host.total, r.host.avail = 15963, 15392
+	r.host.mu.Unlock()
+	r.core.Sweep()
+	for _, s := range r.cfg.Sizes {
+		charge := builderChargeMiB(r.cfg, s)
+		if charge > int64(s.MemoryMiB)+r.cfg.Admission.OverheadFor(s.MemoryMiB)+builderHeadroomMiB {
+			t.Errorf("a %s builder is charged %d MiB, over its whole guest", s.Name, charge)
+		}
+		b, err := r.core.NewBuilder(context.Background(), s)
+		if err != nil {
+			t.Errorf("size %s, charge %d MiB: %v", s.Name, charge, err)
+			continue
+		}
+		t.Logf("size %s: a builder of %d MiB", s.Name, charge)
+		if err := b.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := r.cfg.SizeNamed("4x12"); !ok {
+		t.Error("host.toml has no 4x12, the size the old charge could never admit")
 	}
 }
 

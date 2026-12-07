@@ -661,8 +661,7 @@ func ServerTLSFiles(dir string) TLSFiles {
 	}
 }
 
-// Listen binds the API address for TLS 1.3, RequireAndVerifyClientCert and 1,000 HTTP/2 streams
-// The caller serves it with ServeTLS(ln, "", "") and owns that call's error (R40)
+// Listen binds the API for TLS 1.3, client certificates and 1,000 streams, the caller serves it
 func Listen(cfg hostcfg.Config, h http.Handler, f TLSFiles) (*http.Server, net.Listener, error) {
 	if err := cfg.CheckPins(); err != nil {
 		return nil, nil, err

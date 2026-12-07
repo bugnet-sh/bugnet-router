@@ -10,6 +10,6 @@ import (
 )
 
 // pullAs fails off Linux, which alone starts a process into a cgroup as another user
-func pullAs(context.Context, string, string, images.Record, string, int, int) error {
+func pullAs(context.Context, string, string, images.Record, string, pullCred) error {
 	return errors.New("a pull as bnimage needs Linux")
 }

@@ -132,8 +132,7 @@ func TestHeartbeatAndReleaseUnits(t *testing.T) {
 	}
 }
 
-// TestCoreUnitKeepsTheHostsView holds the core's unit to the host's own mounts, users and
-// namespaces, as the jailer, the waiters and the scopes need them (R32, Task 10, Task 12)
+// TestCoreUnitKeepsTheHostsView keeps the host's mounts, users and namespaces in its unit (R32)
 func TestCoreUnitKeepsTheHostsView(t *testing.T) {
 	lines := unitLines(t, "systemd/bugnet-host.service")
 	wantLines(t, "bugnet-host.service", lines,

@@ -65,31 +65,61 @@ func pullMain(ctx context.Context, args []string, stderr io.Writer, c *http.Clie
 	return 0
 }
 
-// pullIDs looks the pull user up, a missing user failing the pull
-func pullIDs() (int, int, error) {
-	u, err := user.Lookup(pullUser)
-	if err != nil {
-		return 0, 0, err
-	}
-	uid, err := strconv.Atoi(u.Uid)
-	if err != nil {
-		return 0, 0, err
-	}
-	gid, err := strconv.Atoi(u.Gid)
-	if err != nil {
-		return 0, 0, err
-	}
-	if uid == 0 || gid == 0 {
-		return 0, 0, errors.New("the pull user is root")
-	}
-	return uid, gid, nil
+// pullCred is who a pull runs as, the pull user with its own groups, bugnet-host among them
+type pullCred struct {
+	uid, gid int
+	groups   []uint32
 }
 
-// pullImage pulls a version's base as the pull user, hands it to root and attaches it (R13)
+// pullIDs looks the pull user and its groups up, a missing user failing the pull
+func pullIDs() (pullCred, error) {
+	u, err := user.Lookup(pullUser)
+	if err != nil {
+		return pullCred{}, err
+	}
+	gids, err := u.GroupIds()
+	if err != nil {
+		return pullCred{}, err
+	}
+	return credOf(u.Uid, u.Gid, gids)
+}
+
+// credOf reads the pull user's ids, refusing root's user or any of root's group
+func credOf(uid, gid string, gids []string) (pullCred, error) {
+	var c pullCred
+	var err error
+	if c.uid, err = strconv.Atoi(uid); err != nil {
+		return pullCred{}, err
+	}
+	if c.gid, err = strconv.Atoi(gid); err != nil {
+		return pullCred{}, err
+	}
+	if c.uid == 0 || c.gid == 0 {
+		return pullCred{}, errors.New("the pull user is root")
+	}
+	for _, g := range gids {
+		n, err := strconv.ParseUint(g, 10, 32)
+		if err != nil {
+			return pullCred{}, fmt.Errorf("the pull user's group %q: %w", g, err)
+		}
+		if n == 0 {
+			return pullCred{}, errors.New("the pull user is in root's group")
+		}
+		c.groups = append(c.groups, uint32(n))
+	}
+	return c, nil
+}
+
+// pullImage pulls a version's base as the pull user, copies it as root's and attaches it (R13)
 func (a *app) pullImage(ctx context.Context, rec images.Record) (string, error) {
 	if err := rec.Check(); err != nil {
 		return "", err
 	}
+	// one pull at a time, so no process of the pull user lives while another pull installs
+	if !a.pullMu.TryLock() {
+		return "", errors.New("another image pull runs, pull again once it ends")
+	}
+	defer a.pullMu.Unlock()
 	if had, base, err := images.Read(a.images, rec.Version); err == nil {
 		// the same record pulls nothing again, so a build that failed after its pull goes on
 		if had != rec {
@@ -99,20 +129,20 @@ func (a *app) pullImage(ctx context.Context, rec images.Record) (string, error) 
 		_, err := a.pool.AttachOrigin(base)
 		return base, err
 	}
-	uid, gid, err := pullIDs()
+	cred, err := pullIDs()
 	if err != nil {
 		return "", err
 	}
-	stage, err := images.Stage(a.images, uid, gid)
+	stage, err := images.Stage(a.images, cred.uid, cred.gid)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = os.RemoveAll(stage) }()
 	staged := filepath.Join(stage, images.BaseFile)
-	if err := a.pull(ctx, a.exe, a.helpers, rec, staged, uid, gid); err != nil {
+	if err := a.pull(ctx, a.exe, a.helpers, rec, staged, cred); err != nil {
 		return "", err
 	}
-	base, err := images.Install(staged, a.images, rec, uid)
+	base, err := images.Install(staged, a.images, rec, cred.uid)
 	if err != nil {
 		return "", err
 	}

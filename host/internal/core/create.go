@@ -284,7 +284,6 @@ func (c *Core) load(ctx context.Context, sl *slot, p memory.Prepared) error {
 }
 
 // withKVM runs f alone under kvmMu, then moves the KVM threads f made into the slot's leaf
-// A load and a template's boot each make a VM, so a diff of KVM's threads names that one's own
 func (c *Core) withKVM(sl *slot, f func() error) error {
 	c.kvmMu.Lock()
 	before, err := c.d.Cgroups.KVMThreads()

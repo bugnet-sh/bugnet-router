@@ -24,6 +24,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/host/internal/core"
 	"github.com/bugnet-sh/bugnet-router/host/internal/ctl"
 	"github.com/bugnet-sh/bugnet-router/host/internal/hostcfg"
+	"github.com/bugnet-sh/bugnet-router/host/internal/images"
 	"github.com/bugnet-sh/bugnet-router/host/internal/records"
 )
 
@@ -73,8 +74,7 @@ func throwawayPair(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-// stubBind makes bindAPI give a TLS server on a loopback listener wrapped by wrap, the address
-// it bound sent once on the channel
+// stubBind makes bindAPI serve TLS on a wrapped loopback listener, its address sent once
 func stubBind(t *testing.T, wrap func(net.Listener) net.Listener) <-chan string {
 	t.Helper()
 	bound := make(chan string, 1)
@@ -150,6 +150,34 @@ func TestServeAPIJoinsATimedOutShutdown(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("serveAPI never cut the open call")
+	}
+}
+
+// TestPullCredKeepsTheUsersGroups gives a pull the pull user's own groups, never root's
+func TestPullCredKeepsTheUsersGroups(t *testing.T) {
+	c, err := credOf("996", "996", []string{"996", "999"})
+	if err != nil || c.uid != 996 || c.gid != 996 || !slices.Equal(c.groups, []uint32{996, 999}) {
+		t.Errorf("credOf gave %+v %v", c, err)
+	}
+	for _, bad := range [][3]any{{"0", "996", []string{"996"}}, {"996", "0", []string{"996"}},
+		{"996", "996", []string{"996", "0"}}, {"996", "996", []string{"x"}}} {
+		if _, err := credOf(bad[0].(string), bad[1].(string), bad[2].([]string)); err == nil {
+			t.Errorf("credOf%v answered no error", bad)
+		}
+	}
+}
+
+// TestOnePullAtATime refuses a pull while another holds the pull user's processes
+func TestOnePullAtATime(t *testing.T) {
+	a := &app{images: t.TempDir()}
+	a.pullMu.Lock()
+	defer a.pullMu.Unlock()
+	rec := images.Record{Version: "2026.12.1", BaseSHA256: strings.Repeat("1a", 32),
+		BlobSHA256: strings.Repeat("2b", 32), KernelSHA256: strings.Repeat("3c", 32)}
+	rec.Digest = "sha256:" + rec.BlobSHA256
+	if _, err := a.pullImage(context.Background(), rec); err == nil ||
+		!strings.Contains(err.Error(), "another image pull runs") {
+		t.Errorf("a second pull gave %v", err)
 	}
 }
 

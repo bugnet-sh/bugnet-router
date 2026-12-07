@@ -1,5 +1,4 @@
-// Package images pulls an image version's self base disk by its digest and keeps it read-only
-// The pull runs as bnimage and writes one file, Install hands it to root (spec 4.2, R32)
+// Package images pulls an image version's self base disk as bnimage and keeps a root copy of it
 package images
 
 import (
@@ -90,8 +89,7 @@ func (r Record) Check() error {
 	return nil
 }
 
-// Pull runs as bnimage, fetches the blob by digest, gunzips it, checks both SHA-256, stores it
-// read-only
+// Pull runs as bnimage, fetches the blob by digest, gunzips it, checks both sums, keeps it 0444
 func Pull(ctx context.Context, rec Record, dst string, c *http.Client, token string) error {
 	if err := rec.Check(); err != nil {
 		return err
@@ -99,8 +97,11 @@ func Pull(ctx context.Context, rec Record, dst string, c *http.Client, token str
 	if !filepath.IsAbs(dst) || filepath.Clean(dst) != dst {
 		return fmt.Errorf("images: %q is not a clean absolute path", dst)
 	}
-	if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("images: %s exists already, a base is pulled once: %v", dst, err)
+	switch _, err := os.Lstat(dst); {
+	case err == nil:
+		return fmt.Errorf("images: %s exists already, a base is pulled once", dst)
+	case !errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("images: cannot read %s: %w", dst, err)
 	}
 	body, err := fetch(ctx, c, rec.Digest, token)
 	if err != nil {
@@ -298,50 +299,115 @@ func tempBeside(path string) (*os.File, error) {
 	return os.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_EXCL|noFollow, 0o600)
 }
 
-// Install hands a staged base the pull user made to root, checked again, 0444, in its folder
+// Install hashes a staged base as it copies it into a root folder, so no later write reaches it
 func Install(staged, dir string, rec Record, owner int) (string, error) {
 	if err := rec.Check(); err != nil {
 		return "", err
 	}
-	f, err := os.OpenFile(staged, os.O_RDONLY|noFollow, 0)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-	if err := ownedBy(f, owner); err != nil {
-		return "", err
-	}
-	// root's from here, so the pull user can no longer write what is checked next
-	if err := takeFile(f); err != nil {
-		return "", err
-	}
-	sum := sha256.New()
-	n, err := io.Copy(sum, f)
-	if err != nil {
-		return "", err
-	}
-	if n == 0 || n%sector != 0 || hexOf(sum) != rec.BaseSHA256 {
-		return "", fmt.Errorf("images: the staged base is %s of %d bytes, the record %s",
-			hexOf(sum), n, rec.BaseSHA256)
-	}
 	vdir := filepath.Join(dir, rec.Version)
-	if err := os.Mkdir(vdir, 0o755); err != nil {
-		return "", fmt.Errorf("images: %s is pulled already or its folder fails: %w", rec.Version,
+	if _, err := os.Lstat(vdir); !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("images: %s is pulled already or its folder fails: %v", rec.Version,
 			err)
 	}
-	base := filepath.Join(vdir, BaseFile)
-	err = writeRecord(filepath.Join(vdir, RecordFile), rec)
-	if err == nil {
-		err = noReplace(staged, base)
-	}
-	if err == nil {
-		err = syncDir(vdir)
-	}
+	// nonblocking, so a FIFO the pull user left at the name never stalls the core
+	in, err := os.OpenFile(staged, os.O_RDONLY|noFollow|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return "", errors.Join(err, os.RemoveAll(vdir))
+		return "", err
 	}
-	// the core read the base to check it, so its pages leave before the cache group reads it
+	defer func() { _ = in.Close() }()
+	if err := ownedBy(in, owner); err != nil {
+		return "", err
+	}
+	// the version folder is built under a dot name and moved into place whole
+	tmp, err := os.MkdirTemp(dir, installPrefix)
+	if err != nil {
+		return "", err
+	}
+	if err := fill(tmp, in, rec); err != nil {
+		return "", errors.Join(err, os.RemoveAll(tmp))
+	}
+	if err := renameNoReplace(tmp, vdir); err != nil {
+		return "", errors.Join(fmt.Errorf("images: %s is pulled already or its folder fails: %w",
+			rec.Version, err), os.RemoveAll(tmp))
+	}
+	base := filepath.Join(vdir, BaseFile)
+	// the core wrote the base outside the cache group, so its pages leave before that group reads
 	return base, errors.Join(syncDir(dir), DropCache(base))
+}
+
+// installPrefix names a version folder Install has not finished, which ClearStages removes
+const installPrefix = ".install-"
+
+// fill copies in to the folder's base while hashing it, then writes the record beside it
+func fill(tmp string, in *os.File, rec Record) error {
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(filepath.Join(tmp, BaseFile), os.O_WRONLY|os.O_CREATE|os.O_EXCL|
+		noFollow, 0o600)
+	if err != nil {
+		return err
+	}
+	sum := sha256.New()
+	n, err := copySparse(out, io.TeeReader(&capped{r: in, left: maxBaseBytes, what: "the base"},
+		sum))
+	if err == nil && (n == 0 || n%sector != 0 || hexOf(sum) != rec.BaseSHA256) {
+		err = fmt.Errorf("images: the staged base is %s of %d bytes, the record %s", hexOf(sum),
+			n, rec.BaseSHA256)
+	}
+	if err == nil {
+		err = out.Chmod(0o444)
+	}
+	if err == nil {
+		err = out.Sync()
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = writeRecord(filepath.Join(tmp, RecordFile), rec)
+	}
+	if err == nil {
+		err = syncDir(tmp)
+	}
+	return err
+}
+
+// copyChunk is the unit copySparse reads, an all-zero chunk left a hole
+const copyChunk = 1 << 20
+
+// copySparse copies r to a new file f, leaving holes for all-zero chunks, and sets its size
+func copySparse(f *os.File, r io.Reader) (int64, error) {
+	buf := make([]byte, copyChunk)
+	var n int64
+	for {
+		k, err := io.ReadFull(r, buf)
+		if k > 0 {
+			if allZero(buf[:k]) {
+				if _, serr := f.Seek(int64(k), io.SeekCurrent); serr != nil {
+					return n, serr
+				}
+			} else if _, werr := f.Write(buf[:k]); werr != nil {
+				return n, werr
+			}
+			n += int64(k)
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return n, f.Truncate(n)
+		}
+		if err != nil {
+			return n, err
+		}
+	}
+}
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func writeRecord(path string, rec Record) error {
@@ -425,7 +491,7 @@ func Stage(dir string, uid, gid int) (string, error) {
 	return p, nil
 }
 
-// ClearStages removes the stage folders a pull left, none of which a live pull holds at start
+// ClearStages removes the stages a pull left and the folders an Install did not finish
 func ClearStages(dir string) error {
 	es, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -436,7 +502,7 @@ func ClearStages(dir string) error {
 	}
 	var errs []error
 	for _, e := range es {
-		if strings.HasPrefix(e.Name(), ".pull-") {
+		if strings.HasPrefix(e.Name(), ".pull-") || strings.HasPrefix(e.Name(), installPrefix) {
 			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
 		}
 	}
@@ -481,12 +547,4 @@ func ownedBy(f *os.File, owner int) error {
 		return fmt.Errorf("images: %s has %d names", f.Name(), st.Nlink)
 	}
 	return nil
-}
-
-// takeFile makes the file the core's own and read-only, root's in production
-func takeFile(f *os.File) error {
-	if err := f.Chown(os.Geteuid(), os.Getegid()); err != nil {
-		return err
-	}
-	return f.Chmod(0o444)
 }

@@ -6,8 +6,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// DropCache writes the file back and drops its pages, so a reader in the cache group reads it
-// The pull and Install read and wrote the base outside that group, which would keep the charge
+// DropCache writes the file back and drops its pages, so the cache group's reader is charged
 func DropCache(path string) error {
 	f, err := os.OpenFile(path, os.O_RDONLY|noFollow, 0)
 	if err != nil {

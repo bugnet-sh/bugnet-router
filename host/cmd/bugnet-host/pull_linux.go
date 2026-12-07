@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,10 +16,9 @@ import (
 	"github.com/bugnet-sh/bugnet-router/host/internal/images"
 )
 
-// pullAs runs exe's pull kind as the pull user in a group of its own under parent
-// The group is killed after, so no process of the pull user outlives it with the file open
+// pullAs runs exe's pull kind as the pull user in a group of its own, killed and gone after
 func pullAs(ctx context.Context, exe, parent string, rec images.Record, dst string,
-	uid, gid int) error {
+	cred pullCred) (err error) {
 	b := make([]byte, 8)
 	if _, err := io.ReadFull(rand.Reader, b); err != nil {
 		return err
@@ -29,7 +29,8 @@ func pullAs(ctx context.Context, exe, parent string, rec images.Record, dst stri
 	if err != nil {
 		return err
 	}
-	defer func() { _ = g.Kill(); _ = g.Remove() }()
+	// a pull process that outlives the kill fails the pull, so no install runs beside it
+	defer func() { err = errors.Join(err, g.Kill(), g.Remove()) }()
 	ctx, cancel := context.WithTimeout(ctx, pullWait)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, pullKind, "-version", rec.Version,
@@ -40,7 +41,8 @@ func pullAs(ctx context.Context, exe, parent string, rec images.Record, dst stri
 	var out capBuffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL,
-		Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{}}}
+		Credential: &syscall.Credential{Uid: uint32(cred.uid), Gid: uint32(cred.gid),
+			Groups: cred.groups}}
 	if err := g.Run(cmd); err != nil {
 		return fmt.Errorf("the pull as %s: %v: %s", pullUser, err,
 			strings.TrimSpace(out.String()))

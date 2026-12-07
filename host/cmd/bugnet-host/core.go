@@ -43,8 +43,7 @@ const coreKind = "core"
 // shutdownWait is how long open calls get to end once the core stops
 var shutdownWait = 10 * time.Second
 
-// HelpersCgroup is the helpers' parent group, at the root so outside bugnet-host.service (R32)
-// It holds no process itself, each helper and each pull starts in a group of its own below it
+// HelpersCgroup is the processless parent of each helper's and pull's group, outside the unit (R32)
 const HelpersCgroup = cgroup.Root + "/bugnet-host-helpers"
 
 // logsUser is the user the log drain runs as, the log socket's only peer
@@ -145,7 +144,9 @@ func runCore(ctx context.Context, cfg hostcfg.Config, p paths, logger *log.Logge
 	if err := os.MkdirAll(p.helpers, 0o755); err != nil {
 		return fmt.Errorf("the helpers' group: %w", err)
 	}
-	tpls := templates.NewStore(cfg.Firecracker.TemplatesDir, pool.PreRead)
+	// the store takes only templates of the Firecracker the core runs (spec 4.3)
+	tpls := templates.NewStore(cfg.Firecracker.TemplatesDir, window.CleanVersion(fcVersion),
+		pool.PreRead)
 	agents := core.NewAgents(cfg, p.exe, p.helpers)
 	policy, err := netslot.NewPolicy(cfg.Network)
 	if err != nil {
@@ -202,8 +203,7 @@ func runCore(ctx context.Context, cfg hostcfg.Config, p paths, logger *log.Logge
 	return serveCore(ctx, cfg, p, c, a, kmsg, logger)
 }
 
-// serveCore serves the control, route and log sockets, the API and the sweeps until ctx ends
-// The control socket is the operator's only way in, so its failure ends the core
+// serveCore serves the sockets, the API and the sweeps until ctx ends or the control socket fails
 func serveCore(ctx context.Context, cfg hostcfg.Config, p paths, c *core.Core, a *app,
 	kmsg *disk.KmsgWatcher, logger *log.Logger) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -317,8 +317,7 @@ func userID(name string) (int, error) {
 // bindAPI binds the API, core.Listen unless a test sets it
 var bindAPI = core.Listen
 
-// serveAPI serves h on the API address until ctx ends, refusing to start while a pin is empty
-// It owns the ServeTLS call, so a server that stops on its own returns why (R40)
+// serveAPI owns the API's ServeTLS until ctx ends, refusing an empty pin and returning why (R40)
 func serveAPI(ctx context.Context, cfg hostcfg.Config, h http.Handler, f core.TLSFiles) error {
 	srv, ln, err := bindAPI(cfg, h, f)
 	if err != nil {

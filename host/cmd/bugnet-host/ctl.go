@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -44,8 +45,10 @@ type app struct {
 	helpers string
 	pool    interface{ AttachOrigin(string) (string, error) }
 	pull    func(ctx context.Context, exe, parent string, rec images.Record, dst string,
-		uid, gid int) error
-	now func() time.Time
+		cred pullCred) error
+	// pullMu lets one image pull run at a time
+	pullMu sync.Mutex
+	now    func() time.Time
 }
 
 // handler answers one parsed command

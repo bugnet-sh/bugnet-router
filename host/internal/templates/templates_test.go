@@ -25,8 +25,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/host/internal/vmm"
 )
 
-// globalBootArgs is the Global Constraints' line as R6 (no init_on_free, kvm-clock) and R28
-// (ipv6.disable=1) amend it, with the slot's fixed guest address
+// globalBootArgs is the Global Constraints' line as R6 and R28 amend it, the guest address fixed
 const globalBootArgs = "reboot=k panic=1 pci=off quiet loglevel=1 8250.nr_uarts=0 " +
 	"clocksource=kvm-clock ipv6.disable=1 init=/sbin/bugnet-init " +
 	"ip=169.254.0.21::169.254.0.22:255.255.255.252::eth0:off"
@@ -177,8 +176,46 @@ func TestBootArgs(t *testing.T) {
 	if _, ok := byPath["/entropy"]; !ok {
 		t.Error("the builder boots with no entropy device (R11)")
 	}
-	if bl := byPath["/balloon"]; bl["amount_mib"] != 0 || bl["deflate_on_oom"] != true {
-		t.Errorf("balloon %v", bl)
+	if bl := byPath["/balloon"]; bl["amount_mib"] != 0 || bl["deflate_on_oom"] != true ||
+		bl["free_page_reporting"] != true {
+		t.Errorf("balloon %v, want R6's at 0 MiB with deflate_on_oom and free page reporting", bl)
+	}
+}
+
+// TestRoutineStepsAreBounded ends a build whose guest hangs in a step, its builder freed
+func TestRoutineStepsAreBounded(t *testing.T) {
+	old := guestWait
+	t.Cleanup(func() { guestWait = old })
+	guestWait = 50 * time.Millisecond
+	for _, hung := range []string{"head", "sync", "sh"} {
+		t.Run(hung, func(t *testing.T) {
+			dir := t.TempDir()
+			g := &guest{tmp: "1777\n"}
+			agent := func(ctx context.Context, req agentwire.Request,
+				out func(envelope.Envelope) error) (envelope.End, error) {
+				if len(req.Argv) > 0 && req.Argv[0] == hung {
+					<-ctx.Done()
+					return envelope.End{}, ctx.Err()
+				}
+				return g.agent(ctx, req, out)
+			}
+			b := Boot{ID: "2026.12.1/2x2", Size: size2x2(), VMM: &fakeBooter{stage: dir},
+				Agent: agent, Jail: os.Stdin, UID: 200511, Kernel: "/k/vmlinux",
+				Dir: filepath.Join(dir, "t"), Stage: dir}
+			done := make(chan error, 1)
+			go func() {
+				_, err := bootAndSnapshot(context.Background(), b, &fakeFiles{})
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("a guest hung in %s gave %v", hung, err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("a guest hung in %s held the build", hung)
+			}
+		})
 	}
 }
 
@@ -227,6 +264,8 @@ type fakeDisks struct {
 	calls     []string
 	newErr    error
 	busyTimes int
+	// onDelete sees each volume a delete takes
+	onDelete func(id uint32)
 }
 
 func (d *fakeDisks) note(s string) {
@@ -267,6 +306,9 @@ func (d *fakeDisks) Delete(id uint32) error {
 	if d.busyTimes > 0 {
 		d.busyTimes--
 		return disk.ErrBusy
+	}
+	if d.onDelete != nil {
+		d.onDelete(id)
 	}
 	delete(d.live, id)
 	d.calls = append(d.calls, fmt.Sprintf("delete %d", id))
@@ -354,7 +396,7 @@ func newRig(t *testing.T, share bool) *rig {
 	pullFor(t, imgs, r.version, sha(kernel))
 	r.builds = &fakeBuilders{vms: map[string][2]int{}, guest: &guest{tmp: "1777\n"}, stage: tpls}
 	var mu sync.Mutex
-	store := NewStore(tpls, func(p string) error {
+	store := NewStore(tpls, "1.18.0", func(p string) error {
 		mu.Lock()
 		defer mu.Unlock()
 		r.reads = append(r.reads, filepath.Base(p))
@@ -605,7 +647,7 @@ func TestStoreReload(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tplDir, memory.CopyPrefix+"aa"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fresh := NewStore(root, func(string) error { return nil })
+	fresh := NewStore(root, "1.18.0", func(string) error { return nil })
 	if fresh.Ready(r.version, "2x2") {
 		t.Fatal("a store reads ready before its reload")
 	}
@@ -624,19 +666,30 @@ func TestStoreReload(t *testing.T) {
 			t.Errorf("the reload left %s", d)
 		}
 	}
-	// a folder that does not read fails both, as recovery's contract wants
-	if err := os.MkdirAll(filepath.Join(root, "2026.12.9", "2x2"), 0o755); err != nil {
+	// a folder with no record is what a crashed retire left, no template, its volume no one's
+	left := filepath.Join(root, "2026.12.9", "2x2")
+	if err := os.MkdirAll(left, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "2026.12.9", "2x2", memory.MemFile), nil,
-		0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(left, memory.MemFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if vols, err := fresh.Volumes(); err != nil || !slices.Equal(vols, []uint32{40}) {
+		t.Errorf("Volumes with a retire's leftovers %v %v", vols, err)
+	}
+	if err := fresh.Reload(); err != nil || fresh.Ready("2026.12.9", "2x2") {
+		t.Errorf("Reload with a retire's leftovers %v, ready %v", err,
+			fresh.Ready("2026.12.9", "2x2"))
+	}
+	// a record that does not read fails both, as recovery's contract wants
+	if err := os.WriteFile(filepath.Join(left, RecordFile), []byte("{"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fresh.Volumes(); err == nil {
-		t.Error("Volumes read past a template folder with no record")
+		t.Error("Volumes read past a template record that does not read")
 	}
 	if err := fresh.Reload(); err == nil {
-		t.Error("Reload read past a template folder with no record")
+		t.Error("Reload read past a template record that does not read")
 	}
 	if err := os.RemoveAll(filepath.Join(root, "2026.12.9")); err != nil {
 		t.Fatal(err)
@@ -666,4 +719,146 @@ func TestGetNeverBuildsAPathFromABadVersion(t *testing.T) {
 	if _, _, ok := r.d.Store.Get(r.version, "../2x2"); ok {
 		t.Error("Get answered a size that is a path")
 	}
+}
+
+// TestStoreTakesOnlyItsFirecracker never answers a template another Firecracker took (spec 4.3)
+func TestStoreTakesOnlyItsFirecracker(t *testing.T) {
+	r := newRig(t, true)
+	if _, err := Build(context.Background(), r.d, r.version, "2x2"); err != nil {
+		t.Fatal(err)
+	}
+	_, thin, _ := r.d.Store.Get(r.version, "2x2")
+	for _, fc := range []string{"1.19.0", ""} {
+		var reads []string
+		other := NewStore(r.d.Store.dir, fc, func(p string) error {
+			reads = append(reads, p)
+			return nil
+		})
+		if err := other.Reload(); err != nil {
+			t.Fatal(err)
+		}
+		if other.Ready(r.version, "2x2") || other.NonZeroMiB(r.version, "2x2") != 0 {
+			t.Errorf("a template of 1.18.0 reads ready under Firecracker %q", fc)
+		}
+		if l := other.List(); len(l) != 1 || l[0].Ready || l[0].FCVersion != "1.18.0" {
+			t.Errorf("the list under Firecracker %q is %+v", fc, l)
+		}
+		if len(reads) != 0 {
+			t.Errorf("a template no create loads was read in: %v", reads)
+		}
+		// its volume is still the template's, so recovery never takes it for an orphan
+		if vols, err := other.Volumes(); err != nil || !slices.Equal(vols, []uint32{thin}) {
+			t.Errorf("Volumes %v %v", vols, err)
+		}
+	}
+	// a rebuild under the new Firecracker says why it waits for a retire
+	d := r.d
+	d.Store = NewStore(r.d.Store.dir, "1.19.0", func(string) error { return nil })
+	d.FCVersion = "1.19.0"
+	if err := d.Store.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Build(context.Background(), d, r.version, "2x2")
+	if err == nil || !strings.Contains(err.Error(), "exists from Firecracker 1.18.0") {
+		t.Errorf("a build over a template of another Firecracker gave %v", err)
+	}
+	// a build whose Firecracker is not the store's would make a template it never answers
+	d.FCVersion = "1.18.0"
+	if _, err := Build(context.Background(), d, r.version, "canary"); err == nil {
+		t.Error("a build ran for a Firecracker the store does not take")
+	}
+}
+
+// TestRetireTakesTheRecordBeforeTheVolume leaves no record naming a deleted volume
+func TestRetireTakesTheRecordBeforeTheVolume(t *testing.T) {
+	r := newRig(t, true)
+	if _, err := Build(context.Background(), r.d, r.version, "2x2"); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(r.d.Store.dir, r.version, "2x2")
+	r.disks.onDelete = func(id uint32) {
+		if _, err := os.Stat(filepath.Join(dir, RecordFile)); err == nil {
+			t.Errorf("volume %d was deleted while its record stayed", id)
+		}
+	}
+	if os.Geteuid() != 0 {
+		// an unlink that fails keeps the volume, so the record names a live one
+		_, thin, _ := r.d.Store.Get(r.version, "2x2")
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		err := Retire(r.d, r.version)
+		if cerr := os.Chmod(dir, 0o755); cerr != nil {
+			t.Fatal(cerr)
+		}
+		if err == nil {
+			t.Fatal("a retire whose unlink failed answered nil")
+		}
+		fresh := NewStore(r.d.Store.dir, "1.18.0", func(string) error { return nil })
+		if err := fresh.Reload(); err != nil {
+			t.Fatal(err)
+		}
+		if _, got, ok := fresh.Get(r.version, "2x2"); !ok || !r.disks.live[got] || got != thin {
+			t.Errorf("after the failed retire the template reads %v on volume %d, live %v", ok,
+				got, r.disks.live)
+		}
+	}
+	if err := Retire(r.d, r.version); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.disks.live) != 0 {
+		t.Errorf("volumes left %v", r.disks.live)
+	}
+}
+
+// TestRetireClearsWhatACrashLeft removes a template folder with no record and a half pulled base
+func TestRetireClearsWhatACrashLeft(t *testing.T) {
+	r := newRig(t, true)
+	if _, err := Build(context.Background(), r.d, r.version, "canary"); err != nil {
+		t.Fatal(err)
+	}
+	// a retire that took the record and the volume, then stopped
+	left := filepath.Join(r.d.Store.dir, r.version, "2x2")
+	if err := os.MkdirAll(left, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{memory.MemFile, memory.StateFile} {
+		if err := os.WriteFile(filepath.Join(left, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Build(context.Background(), r.d, r.version, "2x2"); err == nil {
+		t.Fatal("a build ran over a retire's leftovers")
+	}
+	if err := Retire(r.d, r.version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(r.d.Store.dir, r.version)); err == nil {
+		t.Error("the leftovers stayed")
+	}
+	// a version folder whose base never landed reads as not pulled, and the retire removes it
+	vdir := filepath.Join(r.d.Images, r.version)
+	if err := os.MkdirAll(vdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec := images.Record{Version: r.version, BaseSHA256: strings.Repeat("1a", 32),
+		BlobSHA256: strings.Repeat("2b", 32), KernelSHA256: strings.Repeat("3c", 32)}
+	rec.Digest = "sha256:" + rec.BlobSHA256
+	b, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vdir, images.RecordFile), b, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := Retire(r.d, r.version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(vdir); err == nil {
+		t.Fatal("the retire left a version folder that does not read")
+	}
+	if err := os.RemoveAll(filepath.Join(r.d.Images, ".pull-"+r.version)); err != nil {
+		t.Fatal(err)
+	}
+	pullFor(t, r.d.Images, r.version, sha([]byte("the guest kernel")))
 }

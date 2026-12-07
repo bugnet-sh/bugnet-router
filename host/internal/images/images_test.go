@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -395,5 +396,166 @@ func TestInstallKeepsTheBaseRootsAndRead(t *testing.T) {
 	}
 	if _, _, err := Read(images, rec.Version); err == nil {
 		t.Error("a removed version reads")
+	}
+}
+
+// TestPullSaysItCannotReadItsTarget names a stage the pull user cannot reach as unread, not taken
+func TestPullSaysItCannotReadItsTarget(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads through any folder mode")
+	}
+	raw := base(64)
+	blob := gz(t, raw)
+	reg, c := serve(t, blob)
+	state := filepath.Join(t.TempDir(), "state")
+	stage := filepath.Join(state, "images", ".pull-x")
+	if err := os.MkdirAll(stage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// as /var/lib/bugnet-host is to a pull with none of bnimage's groups
+	if err := os.Chmod(state, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(state, 0o755) })
+	err := Pull(context.Background(), recordOf(raw, blob), filepath.Join(stage, BaseFile), c, "")
+	if err == nil || !strings.Contains(err.Error(), "cannot read") ||
+		strings.Contains(err.Error(), "exists already") {
+		t.Errorf("a pull behind a folder it cannot enter gave %v", err)
+	}
+	if reg.gets.Load() != 0 {
+		t.Errorf("the pull asked the registry %d times first", reg.gets.Load())
+	}
+}
+
+// stageBase writes raw as a pull leaves it and answers its path
+func stageBase(t *testing.T, images string, raw []byte) string {
+	t.Helper()
+	stage := filepath.Join(images, ".pull-test")
+	if err := os.MkdirAll(stage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(stage, BaseFile)
+	if err := os.WriteFile(staged, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return staged
+}
+
+// TestInstallCopiesWhatItHashed keeps the installed base whole while a pull process still writes
+func TestInstallCopiesWhatItHashed(t *testing.T) {
+	raw := base(8)
+	rec := recordOf(raw, gz(t, raw))
+	images := t.TempDir()
+	staged := stageBase(t, images, raw)
+	// a descriptor a second pull of the same user opened before the install
+	w, err := os.OpenFile(staged, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	path, err := Install(staged, images, rec, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteAt(bytes.Repeat([]byte{0xee}, 512), 0); err != nil {
+		t.Fatal(err)
+	}
+	// and a name swapped after the install
+	if err := os.Remove(staged); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staged, base(9), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum(got) != rec.BaseSHA256 {
+		t.Error("a write to the staged file reached the installed base")
+	}
+	var st unixStat
+	if err := statOf(path, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.nlink != 1 {
+		t.Errorf("the installed base has %d names, the staged file one of them", st.nlink)
+	}
+}
+
+// TestInstallLeavesHolesForZeros copies a mostly empty disk sparse, its bytes and size kept
+func TestInstallLeavesHolesForZeros(t *testing.T) {
+	raw := make([]byte, 8<<20)
+	copy(raw[3<<20:], base(16))
+	copy(raw[len(raw)-512:], base(1))
+	rec := recordOf(raw, gz(t, raw))
+	images := t.TempDir()
+	path, err := Install(stageBase(t, images, raw), images, rec, os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Fatalf("the installed base differs from the staged one, %d of %d bytes", len(got),
+			len(raw))
+	}
+	var st unixStat
+	if err := statOf(path, &st); err != nil {
+		t.Fatal(err)
+	}
+	switch held := st.blocks * 512; {
+	case runtime.GOOS != "linux":
+		t.Logf("off Linux the base holds %d bytes on disk, ext4's holes are checked on Linux", held)
+	case held >= int64(len(raw)):
+		t.Errorf("the base holds %d bytes on disk for %d of data in %d", held, 2*copyChunk,
+			len(raw))
+	}
+}
+
+// TestInstallIsWholeOrAbsent never leaves a version folder half made, and a start clears both dots
+func TestInstallIsWholeOrAbsent(t *testing.T) {
+	raw := base(8)
+	images := t.TempDir()
+	bad := recordOf(raw, gz(t, raw))
+	bad.BaseSHA256 = sum([]byte("another base"))
+	if _, err := Install(stageBase(t, images, raw), images, bad, os.Getuid()); err == nil {
+		t.Fatal("a base of another sum installed")
+	}
+	for name := range entries(t, images) {
+		if name != ".pull-test" {
+			t.Errorf("the refused install left %s", name)
+		}
+	}
+	// a FIFO at the staged name is refused at once, never waited on
+	fifo := filepath.Join(images, ".pull-fifo")
+	if err := os.Mkdir(fifo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := mkfifo(filepath.Join(fifo, BaseFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Install(filepath.Join(fifo, BaseFile), images, recordOf(raw, gz(t, raw)),
+		os.Getuid()); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("a FIFO at the staged name gave %v", err)
+	}
+	// what a crash in a pull or an install left goes at the next start, a pulled version stays
+	if _, err := Install(stageBase(t, images, raw), images, recordOf(raw, gz(t, raw)),
+		os.Getuid()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(images, installPrefix+"crashed", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ClearStages(images); err != nil {
+		t.Fatal(err)
+	}
+	if got := entries(t, images); len(got) != 1 || got["2026.12.1"] != fs.ModeDir {
+		t.Errorf("after ClearStages the images folder holds %v", got)
+	}
+	if _, _, err := Read(images, "2026.12.1"); err != nil {
+		t.Errorf("the pulled version no longer reads: %v", err)
 	}
 }

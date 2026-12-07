@@ -45,8 +45,7 @@ func (l *lockedBuffer) String() string {
 	return l.b.String()
 }
 
-// scratchConfig is host.toml with the shipped binaries, the templates and the relay's folder
-// moved into work, its API pins still empty so it binds no port
+// scratchConfig is host.toml with its binaries and folders in work, its empty pins binding no port
 func scratchConfig(t *testing.T, work, bin string) string {
 	t.Helper()
 	var src []byte
@@ -82,8 +81,7 @@ func scratchConfig(t *testing.T, work, bin string) string {
 	return p
 }
 
-// TestCoreStartsOnAScratchStateDir starts bugnet-host core on a scratch pool and state, which
-// recovers an empty host, serves every socket and answers bugnet-hostctl, then stops (S21)
+// TestCoreStartsOnAScratchStateDir recovers, serves and answers on a scratch host, then stops (S21)
 func TestCoreStartsOnAScratchStateDir(t *testing.T) {
 	if os.Getenv("BUGNET_HOST_LIVE") != "1" || os.Geteuid() != 0 {
 		t.Skip("live test, run through scripts/host-test.sh")
