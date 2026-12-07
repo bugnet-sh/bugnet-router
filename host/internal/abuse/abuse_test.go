@@ -169,7 +169,7 @@ func TestScanDistinct(t *testing.T) {
 	for _, tc := range []struct {
 		distinct int
 		fire     bool
-	}{{300, false}, {301, true}} {
+	}{{2000, false}, {2001, true}} {
 		t.Run(fmt.Sprint(tc.distinct), func(t *testing.T) {
 			f := newFeed(t)
 			// the destination set fills over 5 minutes of readings
@@ -404,7 +404,7 @@ func TestEvidenceShape(t *testing.T) {
 	cTop := []netip.Addr{netip.MustParseAddr("192.0.2.7"), netip.MustParseAddr("192.0.2.9")}
 	read := netslot.Counters{
 		Forged: 11, Mail: 1, Deny: 2, Mining: 3, SynOut: 40, SynAckIn: 30, PktsOut: 500,
-		BytesOut: 60000, PktsIn: 400, BytesIn: 50000, NewConns: 320, Distinct5m: 301, NonIP: 4,
+		BytesOut: 60000, PktsIn: 400, BytesIn: 50000, NewConns: 320, Distinct5m: 2001, NonIP: 4,
 		Limited: 5, Invalid: 6, Refused: 7, Top: cTop,
 	}
 	fireOnce := func(t *testing.T, top []netip.Addr) shape {
@@ -441,10 +441,10 @@ func TestEvidenceShape(t *testing.T) {
 			t.Fatalf("at %s is not in UTC", ev.At)
 		}
 		want := []ruleShape{
-			{"distinct", "abuse_scan", 301, 300, at.Add(-5 * time.Minute), true},
+			{"distinct", "abuse_scan", 2001, 2000, at.Add(-5 * time.Minute), true},
 			{"unanswered", "abuse_scan", 10, 200, t0, false},
 			{"drops", "abuse_scan", 3, 50, t0, false},
-			{"cap", "abuse_flood", 0, 300, at, false},
+			{"cap", "abuse_flood", 0, 1800, at, false},
 			{"mining", "abuse_mining", 3, 20, t0, false},
 			{"forged", "abuse_spoof", 11, 10, t0, true},
 		}

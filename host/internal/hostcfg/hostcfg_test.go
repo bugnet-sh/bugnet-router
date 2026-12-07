@@ -90,11 +90,11 @@ func TestLoadProductionHostToml(t *testing.T) {
 		t.Errorf("sizes %+v", c.Sizes)
 	}
 	adm := Admission{
-		Memory: "touched", ShareTemplate: true, StartLinePercent: 85, StartChargeMiB: 64,
+		Memory: "touched", ShareTemplate: true, StartLinePercent: 85, StartChargeMiB: 128,
 		ReclaimBelowMiB: 1024, CPUBusyPercent: 40, CPUClearPercent: 25,
 		CPUHold: 30 * time.Second, IdleAfter: 60 * time.Second, IdleTick: 30 * time.Second,
 		IdleTickRun: 2 * time.Second, BalloonWait: 3 * time.Second, MaxVMs: 512,
-		HostFloorMiB: 2048, TemplateBudgetMiB: 1280, OriginCacheMiB: 2048,
+		HostFloorMiB: 2048, TemplateBudgetMiB: 1408, OriginCacheMiB: 2048,
 		OverheadBaseMiB: 40, OverheadDivisor: 256,
 	}
 	if c.Admission != adm {
@@ -129,17 +129,17 @@ func TestLoadProductionHostToml(t *testing.T) {
 	if !reflect.DeepEqual(c.Network, nw) {
 		t.Errorf("network\n got %+v\nwant %+v", c.Network, nw)
 	}
-	io := IO{Device: "sdb", ReadBps: 50000000, WriteBps: 50000000, ReadIOPS: 200,
-		WriteIOPS: 200, Weight: 100}
+	io := IO{Device: "sdb", ReadBps: 50000000, WriteBps: 50000000, ReadIOPS: 4000,
+		WriteIOPS: 4000, Weight: 100}
 	if c.IO != io {
 		t.Errorf("io %+v", c.IO)
 	}
 	det := Detector{
 		Tick:         10 * time.Second,
-		ScanDistinct: 300, ScanDistinctWindow: 5 * time.Minute,
+		ScanDistinct: 2000, ScanDistinctWindow: 5 * time.Minute,
 		ScanUnanswered: 200, ScanUnansweredWindow: time.Minute,
 		ScanDrops: 50, ScanDropsWindow: 10 * time.Minute,
-		FloodFor: 5 * time.Minute, FloodAddresses: 4,
+		FloodFor: 30 * time.Minute, FloodAddresses: 4,
 		MiningDrops: 20, MiningWindow: 10 * time.Minute,
 		SpoofDrops: 10, SpoofWindow: time.Minute,
 	}
