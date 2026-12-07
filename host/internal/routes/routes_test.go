@@ -82,10 +82,12 @@ func serveFor(t *testing.T, f *fakeCore, uid int) string {
 	return path
 }
 
+// waitSocket waits for a dial to connect, since the socket's file is there before it listens
 func waitSocket(t *testing.T, path string) {
 	t.Helper()
 	for i := 0; i < 500; i++ {
-		if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
+		if c, err := net.Dial("unix", path); err == nil {
+			_ = c.Close()
 			return
 		}
 		time.Sleep(2 * time.Millisecond)
