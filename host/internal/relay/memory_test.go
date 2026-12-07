@@ -765,7 +765,8 @@ func TestHandlerHasABackstop(t *testing.T) {
 	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
 	t.Cleanup(func() { logf = func(string, ...any) {} })
 	h, ok := Handler(&fakeRoutes{b: &book{}}, nil).(*handler)
-	if !ok || h.held.mem == nil || h.held.total != heldBudget || h.held.perVM != vmBudget {
+	if !ok || h.held.mem == nil || h.held.total != heldBudget || h.held.perVM != vmBudget ||
+		h.held.idleMax != 32<<20 {
 		t.Fatalf("Handler made %#v, want the budget's sizes and a backstop", h)
 	}
 	_, line, from := newMemorySource(selfCgroup, cgroupRoot).read()

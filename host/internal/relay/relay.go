@@ -414,11 +414,11 @@ func (t *target) streaming() bool {
 
 // free gives back what the request holds, once Go's server has let go of it
 func (t *target) free() {
-	t.idle(0)
+	_, _ = t.held.keep(t, 0)
 }
 
-// idle gives back what the request holds but up to k, which stays charged to the relay alone
-func (t *target) idle(k int64) int64 {
+// idle gives back all the request holds but k, or all of it past the bound on idle connections
+func (t *target) idle(k int64) (int64, bool) {
 	return t.held.keep(t, k)
 }
 
@@ -848,6 +848,8 @@ type budget struct {
 	perVM int64
 	// endMax bounds ending, what the requests the relay ended for room still hold
 	endMax int64
+	// idleMax bounds idle, past it a connection closes as it goes idle instead of holding a charge
+	idleMax int64
 	// mem refuses every charge while the relay's memory is past its line, nil for no backstop
 	mem *backstop
 	now func() time.Time
@@ -858,11 +860,15 @@ type budget struct {
 	used   int64
 	byVM   map[string]int64
 	ending int64
+	// idle is what the relay alone holds for connections between requests, outside every share
+	idle int64
 	// live is each VM's requests whose handlers run, which a VM under its fair share may end
 	live map[string]map[*target]struct{}
 	seq  uint64
 	// ends is the line due for each VM whose requests the relay ended
 	ends map[string]*endLine
+	// shut is the line due for the connections closed as they went idle past idleMax
+	shut endLine
 }
 
 // endLine is a VM's ended requests no line has counted yet, and when its last line was written
@@ -874,9 +880,10 @@ type endLine struct {
 }
 
 func newBudget(total, perVM int64) *budget {
-	return &budget{total: total, perVM: perVM, endMax: endingBudget, now: time.Now,
-		after: endWait, byVM: map[string]int64{}, live: map[string]map[*target]struct{}{},
-		ends: map[string]*endLine{}}
+	// a quarter of the budget may sit in idle connections, so the shares can reach the rest
+	return &budget{total: total, perVM: perVM, endMax: endingBudget, idleMax: total / 4,
+		now: time.Now, after: endWait, byVM: map[string]int64{},
+		live: map[string]map[*target]struct{}{}, ends: map[string]*endLine{}}
 }
 
 // take charges n bytes to request t, or to the relay alone for nil, or answers why it will not
@@ -976,13 +983,13 @@ func (b *budget) room(id string, n int64) ([]*target, bool) {
 	return plan, true
 }
 
-// fair is the relay's budget split between the VMs holding charges and VM id
+// fair splits the relay's budget, less what idle connections hold, between the VMs and VM id
 func (b *budget) fair(held map[string]int64, id string) int64 {
 	vms := int64(len(held))
 	if _, ok := held[id]; !ok {
 		vms++
 	}
-	return b.total / vms
+	return (b.total - b.idle) / vms
 }
 
 // oldest is the first live request of the VM furthest past fair, ties to the lower id, or nil
@@ -1031,30 +1038,44 @@ func (b *budget) end(ended []*target) []string {
 	return b.endLines()
 }
 
-// endLines answers one line a minute for each VM with ends due, and forgets a VM with none
+// endLines answers a line a minute for each VM with ends due and for idle closes, forgets the rest
 func (b *budget) endLines() []string {
 	now := b.now()
 	var lines []string
 	for vm, e := range b.ends {
-		if !e.at.IsZero() && now.Sub(e.at) < endLineEvery {
-			// a count due inside the minute is written as it closes, though no later end comes
-			if e.n > 0 && !e.timed {
-				e.timed = true
-				b.after(e.at.Add(endLineEvery).Sub(now), b.flushEnds)
-			}
-			continue
-		}
-		// the minute closed, so a wait still to come finds nothing due of it
-		e.timed = false
-		if e.n == 0 {
+		n, closed := b.due(e, now)
+		if closed && n == 0 {
 			delete(b.ends, vm)
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("relay: ended %d requests of %s to make room for "+
-			"sandboxes under their fair share", e.n, vm))
-		e.at, e.n = now, 0
+		if n > 0 {
+			lines = append(lines, fmt.Sprintf("relay: ended %d requests of %s to make room for "+
+				"sandboxes under their fair share", n, vm))
+		}
+	}
+	if n, _ := b.due(&b.shut, now); n > 0 {
+		lines = append(lines, fmt.Sprintf("relay: closed %d connections from the edge as they "+
+			"went idle, past the %d MiB idle connections may hold", n, b.idleMax>>20))
 	}
 	return lines
+}
+
+// due answers e's count to write now and whether its minute closed, else arms one wait for it
+func (b *budget) due(e *endLine, now time.Time) (int, bool) {
+	if !e.at.IsZero() && now.Sub(e.at) < endLineEvery {
+		if e.n > 0 && !e.timed {
+			e.timed = true
+			b.after(e.at.Add(endLineEvery).Sub(now), b.flushEnds)
+		}
+		return 0, false
+	}
+	// the minute closed, so a wait still to come finds nothing due of it
+	e.timed = false
+	n := e.n
+	if n > 0 {
+		e.at, e.n = now, 0
+	}
+	return n, true
 }
 
 // flushEnds writes the lines due once a VM's minute closed, outside the budget's lock
@@ -1097,15 +1118,34 @@ func (b *budget) give(t *target, n int64) {
 	}
 }
 
-// keep gives back what request t holds but up to k, which stays charged to the relay alone
-func (b *budget) keep(t *target, k int64) int64 {
+// keep gives back all t holds but k, kept for the relay alone unless idle would pass idleMax
+func (b *budget) keep(t *target, k int64) (int64, bool) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	k = min(k, t.charged)
+	ok := b.idle+k <= b.idleMax
+	var lines []string
+	if !ok {
+		k = 0
+		b.shut.n++
+		lines = b.endLines()
+	}
 	b.used -= t.charged - k
+	b.idle += k
 	b.release(t, t.charged)
 	t.charged = 0
-	return k
+	b.mu.Unlock()
+	for _, l := range lines {
+		logf("%s", l)
+	}
+	return k, ok
+}
+
+// unidle gives back n a connection held between requests for the relay alone
+func (b *budget) unidle(n int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.used -= n
+	b.idle -= n
 }
 
 // release takes n that t gave back off its VM's share, or off ending once the relay ended t
@@ -1369,7 +1409,7 @@ func (c *gatedConn) settle(s http.ConnState) {
 	c.hijacked = c.hijacked || s == http.StateHijacked
 	c.mu.Unlock()
 	if idle > 0 {
-		held.give(nil, idle)
+		held.unidle(idle)
 	}
 	if req == nil {
 		return
@@ -1379,11 +1419,16 @@ func (c *gatedConn) settle(s http.ConnState) {
 		return
 	}
 	// Go keeps the connection and its last line while it idles, and the kernel its last answer
-	k := req.idle(idleCost)
+	k, ok := req.idle(idleCost)
+	if !ok {
+		// no share holds an idle charge, so past the bound the connection closes with its answer
+		_ = c.Close()
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.gone {
-		held.give(nil, k)
+		held.unidle(k)
 		return
 	}
 	c.idle = k
@@ -1515,7 +1560,7 @@ func (c *gatedConn) Close() error {
 	c.req, c.idle = nil, 0
 	c.mu.Unlock()
 	if idle > 0 {
-		held.give(nil, idle)
+		held.unidle(idle)
 	}
 	if req != nil {
 		req.free()

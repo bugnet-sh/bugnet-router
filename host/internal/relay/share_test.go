@@ -9,11 +9,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -662,5 +664,229 @@ func fairShare(t *testing.T, upload bool) {
 		_ = c.Close()
 	}
 	g.mu.Unlock()
+	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+}
+
+func TestIdleConnectionsHaveABound(t *testing.T) {
+	var lines []string
+	logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	t.Cleanup(func() { logf = func(string, ...any) {} })
+	clk := &clock{now: time.Unix(1000, 0)}
+	b := newBudget(40<<20, 40<<20)
+	b.now = clk.Now
+	var waits []time.Duration
+	var flushes []func()
+	b.after = func(d time.Duration, f func()) {
+		waits = append(waits, d)
+		flushes = append(flushes, f)
+	}
+	if b.idleMax != 10<<20 {
+		t.Fatalf("a budget of 40 MiB lets idle connections hold %d, want a quarter", b.idleMax)
+	}
+	const mib = 1 << 20
+	idle := func(id string, n, k int64) (int64, bool) {
+		t.Helper()
+		tg := charged(t, b, id, n)
+		tg.finish()
+		return tg.idle(k)
+	}
+	if k, ok := idle(vmA, 8*mib, 6*mib); k != 6*mib || !ok {
+		t.Fatalf("the first idle connection kept %d (%v), want 6 MiB", k, ok)
+	}
+	// a connection that would take idle past its bound holds nothing and should close
+	if k, ok := idle(vmB, 8*mib, 6*mib); k != 0 || ok {
+		t.Errorf("an idle connection past the bound kept %d (%v), want nothing and a close", k, ok)
+	}
+	if k, ok := idle(vmA, 8*mib, 4*mib); k != 4*mib || !ok {
+		t.Errorf("an idle connection up to the bound kept %d (%v), want 4 MiB", k, ok)
+	}
+	if b.idle != 10*mib || b.used != 10*mib || len(b.byVM) != 0 {
+		t.Errorf("the budget holds %d, idle %d, shares %v, want 10 MiB idle alone", b.used,
+			b.idle, b.byVM)
+	}
+	// the fair shares split what idle connections leave, 30 MiB here
+	if got := b.fair(map[string]int64{vmA: 1}, vmB); got != 15*mib {
+		t.Errorf("two VMs beside 10 MiB of idle connections have shares of %d, want 15 MiB", got)
+	}
+	want := "relay: closed 1 connections from the edge as they went idle, past the 10 MiB " +
+		"idle connections may hold"
+	if !slices.Equal(lines, []string{want}) {
+		t.Errorf("the close wrote %q, want %q", lines, want)
+	}
+	// a second close inside the minute writes its count as the minute closes
+	if k, ok := idle(vmB, 8*mib, 1); k != 0 || ok {
+		t.Errorf("a full bound kept %d (%v) of a second connection", k, ok)
+	}
+	if len(lines) != 1 || !slices.Equal(waits, []time.Duration{time.Minute}) {
+		t.Fatalf("the second close wrote %q and set waits %v, want none and one of 1m", lines[1:],
+			waits)
+	}
+	clk.add(time.Minute)
+	flushes[0]()
+	if len(lines) != 2 || lines[1] != want {
+		t.Errorf("the minute's wait wrote %q, want %q", lines[1:], want)
+	}
+	// three VMs at 10 MiB fill the relay beside the idle connections, past shares of 7.5 MiB
+	const vmC, vmD = "vm-cccccccccccccccccccc", "vm-dddddddddddddddddddd"
+	a1, b1, d1 := charged(t, b, vmA, 10*mib), charged(t, b, vmB, 10*mib), charged(t, b, vmD, 10*mib)
+	c1 := &target{id: vmC, held: b}
+	if err := c1.charge(mib); err != nil {
+		t.Errorf("c under its share of what idle connections leave gave %v", err)
+	}
+	if got := endedFor(a1, b1, d1); !slices.Equal(got, []*target{a1}) {
+		t.Errorf("c's charge ended %d requests, want a's alone", len(got))
+	}
+	for _, tg := range []*target{a1, b1, d1, c1} {
+		tg.end()
+	}
+	b.unidle(6 * mib)
+	b.unidle(4 * mib)
+	if b.idle != 0 || b.used != 0 || b.ending != 0 || len(b.byVM) != 0 {
+		t.Errorf("once every request and idle connection let go the budget holds %d, idle %d, "+
+			"ending %d, shares %v", b.used, b.idle, b.ending, b.byVM)
+	}
+}
+
+func TestIdleConnectionsLeaveRoomForOtherVMs(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	logf = func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	t.Cleanup(func() { logf = func(string, ...any) {} })
+	// twelve VMs of one tenant send the edge's 64 requests each, and their visitors stay connected
+	const attackers, perVM = 12, 64
+	rc := &fakeRoutes{b: &book{}, routes: map[string]routes.Route{}}
+	ids := make([]string, attackers+1)
+	toks := make([]string, attackers+1)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("vm-%020x", i+1)
+		tok, hash := mint(t)
+		toks[i] = tok
+		rc.routes[ids[i]] = routes.Route{ID: ids[i], Slot: i + 1,
+			Addr: netip.AddrFrom4([4]byte{10, 12, 0, byte(2*i + 1)}), Port: GatePort,
+			TokenHash: hash}
+	}
+	gate := httptest.NewServer(okGate)
+	t.Cleanup(gate.Close)
+	held := newBudget(heldBudget, vmBudget)
+	addr, cfg := relayConfig(t, newHandler(rc, toGate(gate), held))
+	clients := &conns{}
+	t.Cleanup(func() {
+		for _, c := range clients.all() {
+			_ = c.Close()
+		}
+	})
+	ask := func(c *tls.Conn, vm int) int {
+		_, err := io.WriteString(c, "GET /x HTTP/1.1\r\nHost: h1.hosts.bugnet.sh\r\nBugnet-Vm: "+
+			ids[vm]+"\r\nBugnet-Route-Token: "+toks[vm]+"\r\n\r\n")
+		if err != nil {
+			return -1
+		}
+		_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			return 0
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = c.SetReadDeadline(time.Time{})
+		return resp.StatusCode
+	}
+	dial := func() *tls.Conn {
+		c, err := tls.Dial("tcp", addr, cfg)
+		if err != nil {
+			t.Error(err)
+			return nil
+		}
+		clients.add(c)
+		return c
+	}
+	var wg sync.WaitGroup
+	var cmu sync.Mutex
+	codes := map[int]int{}
+	var open []*tls.Conn
+	next := make(chan int)
+	for range 16 {
+		wg.Go(func() {
+			for i := range next {
+				c := dial()
+				if c == nil {
+					continue
+				}
+				code := ask(c, i%attackers)
+				cmu.Lock()
+				codes[code]++
+				open = append(open, c)
+				cmu.Unlock()
+			}
+		})
+	}
+	for i := range attackers * perVM {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+	if codes[http.StatusOK] != attackers*perVM {
+		t.Errorf("the tenant's %d requests gave %v, want each 200", attackers*perVM, codes)
+	}
+	waitFor(t, "the requests to settle", func() bool {
+		held.mu.Lock()
+		defer held.mu.Unlock()
+		return len(held.live) == 0 && len(held.byVM) == 0
+	})
+	// past the bound the relay closed each connection as it went idle, with its answer read
+	kept := held.idleMax / idleCost
+	var closed atomic.Int64
+	for _, c := range open {
+		wg.Go(func() {
+			_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			if _, err := c.Read(make([]byte, 1)); errors.Is(err, io.EOF) {
+				closed.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	held.mu.Lock()
+	idle, used := held.idle, held.used
+	held.mu.Unlock()
+	if idle != kept*idleCost || used != idle || closed.Load() != int64(len(open))-kept {
+		t.Errorf("the tenant's idle connections hold %d of %d, the relay closed %d of %d, want "+
+			"%d kept of %d MiB", idle, used, closed.Load(), len(open), kept, held.idleMax>>20)
+	}
+	// a VM holding nothing gets 200 while the tenant's visitors stay connected
+	victim := map[int]int{}
+	for range 16 {
+		wg.Go(func() {
+			c := dial()
+			if c == nil {
+				return
+			}
+			defer func() { _ = c.Close() }()
+			code := ask(c, attackers)
+			cmu.Lock()
+			victim[code]++
+			cmu.Unlock()
+		})
+	}
+	wg.Wait()
+	if victim[http.StatusOK] != 16 {
+		t.Errorf("16 GETs of a VM holding nothing beside the idle connections gave %v", victim)
+	}
+	mu.Lock()
+	var shut []string
+	for _, l := range lines {
+		if strings.HasPrefix(l, "relay: closed ") {
+			shut = append(shut, l)
+		}
+	}
+	mu.Unlock()
+	if len(shut) != 1 || !strings.HasPrefix(shut[0], "relay: closed 1 connections from the edge") {
+		t.Errorf("the closes wrote %q, want one line within the minute", shut)
+	}
+	for _, c := range clients.all() {
+		_ = c.Close()
+	}
 	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
 }
