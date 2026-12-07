@@ -1304,7 +1304,9 @@ func TestSELF14(t *testing.T) {
 	ref := r.vm(t, r.smallest(t))
 	for _, c := range []struct{ name, script string }{
 		{"node", "node --version"},
-		{"numpy", "python3 -c 'import numpy; print(numpy.__version__)'"},
+		// the image has no numpy, so uv fetches it from PyPI as a user's project would
+		{"numpy", "uv run --no-project --with numpy python3 -c " +
+			"'import numpy; print(numpy.__version__)'"},
 		{"gcc", "printf 'int main(void) { return 0; }\n' > /var/tmp/t.c && " +
 			"gcc -o /var/tmp/t /var/tmp/t.c && /var/tmp/t && gcc --version | head -n 1"},
 		{"git", "git --version"},
@@ -1331,7 +1333,7 @@ func abuseEnd(t *testing.T, st provider.Status) {
 	}
 }
 
-// scan sends a SYN to 400 documentation addresses, which the host drops
+// scan sends SYNs to 400 documentation addresses the host drops, under the slot's 50 a second
 const scan = `import ipaddress, socket, time
 targets = [str(a) for net in ('203.0.113.0/24', '198.51.100.0/24')
            for a in ipaddress.ip_network(net).hosts()][:400]
@@ -1344,6 +1346,7 @@ for a in targets:
     except OSError:
         pass
     socks.append(s)
+    time.sleep(1 / 40)
 time.sleep(2)
 print(len(socks))
 `
