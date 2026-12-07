@@ -221,6 +221,18 @@ wait_idle() {
 	echo $(($(date +%s) - t0))
 }
 
+# wait_flushed waits up to $1 s for the host's dirty and writeback pages to fall under 128 MiB
+wait_flushed() {
+	local limit=$1 t0
+	t0=$(date +%s)
+	while (($(date +%s) - t0 < limit)); do
+		(($(awk '$1 == "Dirty:" || $1 == "Writeback:" { s += $2 } END { print int(s / 1024) }' \
+			/proc/meminfo) < 128)) && break
+		sleep 1
+	done
+	echo $(($(date +%s) - t0))
+}
+
 # lab_vms prints the ids of the lab VMs alive, a record still being written left out
 lab_vms() {
 	local f
@@ -312,12 +324,14 @@ mode_touched() {
 # mode_density makes idle 2x2 sandboxes with the boot steps until a create is refused once idle
 mode_density() {
 	local want=$1 name=$2 ids=() creates=() boots=() settled=0 t0 before after mems id
-	local destroys=() waits=() refusal=
+	local destroys=() waits=() refusal='' failed=0 failures='[]' paced=0
 	[[ $(share_template) == "$want" ]] ||
 		die "host.toml ships share_template $(share_template), $name needs $want"
 	before=$(host_status)
 	t0=$(date +%s)
 	while ((${#ids[@]} < max_vms)); do
+		# each new guest zeroes its inode tables, so creates wait for the disk to take the writes
+		paced=$((paced + $(wait_flushed 120)))
 		if make_vm "$small"; then
 			ids+=("$new_id")
 			creates+=("$create_ms")
@@ -326,11 +340,20 @@ mode_density() {
 			boot "$new_id"
 			boots+=($(($(now_ms) - b0)))
 			settled=0
+			failed=0
 			((${#ids[@]} % 10)) || say "$name ${#ids[@]} VMs, $(host_status)"
 			continue
 		fi
+		if [[ $create_err != *"no room"* ]]; then
+			# a failed create is a result too, five in a row end the run
+			failures=$(jq -c --arg e "$create_err" --argjson n "${#ids[@]}" \
+				'. + [{at_vms: $n, error: $e}]' <<<"$failures")
+			say "$name create failed at ${#ids[@]} VMs: $create_err"
+			failed=$((failed + 1))
+			((failed < 5)) || break
+			continue
+		fi
 		refusal=$create_err
-		[[ $create_err == *"no room"* ]] || die "a create failed: $create_err"
 		# a refusal right after every VM went idle is the start line, else the boots were in flight
 		((settled)) && break
 		say "$name refused at ${#ids[@]} VMs, waiting for idle: $create_err"
@@ -359,10 +382,11 @@ mode_density() {
 		anon_mib: ([$m[].anon] | stats), shmem_mib: ([$m[].shmem] | stats),
 		file_mib: ([$m[].file] | stats), real_total_mib: ([$m[].real] | add),
 		create_ms: ($c | stats), boot_ms: ($b | stats), destroy_ms: ($d | stats),
-		idle_waits_s: $w, kept: $keep}' \
+		idle_waits_s: $w, paced_s: $paced, failed_creates: $failures, kept: $keep}' \
 		--arg want "$want" --arg size "$small" --argjson m "$mems" --arg refusal "$refusal" \
 		--argjson min "$((($(date +%s) - t0) / 60))" --argjson before "${before:-null}" \
-		--argjson after "${after:-null}" --argjson keep "$keep" \
+		--argjson after "${after:-null}" --argjson keep "$keep" --argjson paced "$paced" \
+		--argjson failures "$failures" \
 		--argjson c "$(printf '%s\n' "${creates[@]}" | jq -sc .)" \
 		--argjson b "$(printf '%s\n' "${boots[@]}" | jq -sc .)" \
 		--argjson d "$(printf '%s\n' "${destroys[@]}" | jq -sc 'map(select(. != null))')" \
