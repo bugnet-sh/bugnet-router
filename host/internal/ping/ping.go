@@ -1,7 +1,7 @@
 // Package ping sends the self host's outside heartbeat, one per run of the ping timer (12.12 a)
 // A missed ping or a fail ping pages a person, so the addresses are secrets never printed
 // A service pages as its check goes down, so a new line first sends an ok ping, then the fail
-// A line's key folds its VM ids, times and lone numbers, and a key absent an hour is forgotten
+// A key folds VM ids, times, lone and long numbers, and a key absent an hour is forgotten
 package ping
 
 import (
@@ -44,6 +44,9 @@ const tempAge = time.Minute
 
 // emptyKey is the key of an empty line, which a line of its own can never read as
 const emptyKey = "\x00empty"
+
+// longRun is the fewest digits a key folds wherever they stand, past every size, version or device
+const longRun = 5
 
 // The tokens a line's key folds, a VM's id and an RFC 3339 time, each one variable value
 var (
@@ -129,7 +132,7 @@ func (s Seen) now() time.Time {
 	return time.Now()
 }
 
-// key folds a line's VM ids, times and lone numbers to #, a number inside a name kept as it is
+// key folds a line's VM ids, times, lone and long numbers to #, a short one in a name kept
 func key(line string) string {
 	if line == "" {
 		return emptyKey
@@ -148,7 +151,8 @@ func key(line string) string {
 			// a size, a version or a device such as 2x2, 1.18.1 or nvme0n1 pages on its own
 			lone := (i == 0 || !inName(rs[i-1])) && (j == len(rs) || !inName(rs[j]) &&
 				!(rs[j] == '.' && j+1 < len(rs) && isDigit(rs[j+1])))
-			if lone {
+			// a long run is a temp file's random number, a stamp or an inode, never a name
+			if lone || j-i >= longRun {
 				b.WriteByte('#')
 			} else {
 				b.WriteString(string(rs[i:j]))

@@ -115,8 +115,7 @@ func TestHeartbeatAndReleaseUnits(t *testing.T) {
 	wantLines(t, "bugnet-host-window.service",
 		unitLines(t, "systemd/bugnet-host-window.service"),
 		"InaccessiblePaths=-/var/lib/bugnet-host")
-	// fcwatch sees of the state folder its release folder alone, bound in with no - prefix, so
-	// a missing folder fails the unit rather than letting fcwatch make it or a link there
+	// fcwatch sees only its release folder, bound with no - prefix, so a missing one fails the unit
 	wantLines(t, "bugnet-host-fcwatch.service", watch,
 		"TemporaryFileSystem=/var/lib/bugnet-host:ro", "BindPaths=/var/lib/bugnet-host/release")
 	for _, l := range watch {

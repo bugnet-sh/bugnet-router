@@ -92,6 +92,8 @@ type Builders interface {
 	Using(version string) (vms, creating int)
 	// DeleteVolume deletes a volume, retrying while its device is open, a sweep then retrying it
 	DeleteVolume(id uint32) error
+	// Recovered answers an error until recovery ended, whose orphan step deletes unnamed volumes
+	Recovered() error
 }
 
 // Disks is the thin pool a template's disk lives in, disk.Pool in production
@@ -168,6 +170,10 @@ func Build(ctx context.Context, d Deps, version, sizeName string) (_ Built, err 
 	if kernel != rec.KernelSHA256 {
 		return Built{}, fmt.Errorf("templates: the base of %s is for kernel %s, the host ships %s",
 			version, rec.KernelSHA256, kernel)
+	}
+	// a sweep's orphan step would delete a volume no template names yet, so it runs first
+	if err := d.Builders.Recovered(); err != nil {
+		return Built{}, fmt.Errorf("templates: %w", err)
 	}
 	k := key{version, size.Name}
 	if err := d.Store.begin(k); err != nil {

@@ -50,7 +50,7 @@ func (c *Core) window() window.Window {
 	return window.Window{Day: c.cfg.Window.Day, At: c.cfg.Window.At}
 }
 
-// pending says whether a fix waits for the window, a fact it cannot read counting as one
+// pending reads afresh whether a fix waits for the window, an unread fact counting as one
 func (c *Core) pending() bool {
 	if c.d.Facts == nil {
 		return false
@@ -77,11 +77,6 @@ func (c *Core) liveFC() []string {
 		}
 	}
 	return live
-}
-
-// windowPending reads afresh whether a fix pends, as window run reads it, a core with no facts yes
-func (c *Core) windowPending() bool {
-	return c.d.Facts == nil || c.pending()
 }
 
 // windowDueLocked holds the window's cordon once it came, on the pending read window run takes
@@ -247,7 +242,7 @@ func (c *Core) awaitProduction(ctx context.Context, gen int) (int, error) {
 		// an uncordon moves the generation on, so a run it called off never reboots
 		if c.winGen != gen || !on {
 			if c.winGen == gen {
-				// a called-off run leaves the backstop the window it was started for
+				// no path today drops a run's cordon and keeps its generation, so this is a guard
 				c.windowRuns, c.winStarted = false, time.Time{}
 			}
 			c.mu.Unlock()

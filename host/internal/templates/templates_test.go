@@ -340,6 +340,14 @@ type fakeBuilders struct {
 	// disks is the rig's pool, pending the volumes a delete left for the sweep
 	disks   *fakeDisks
 	pending []uint32
+	// recovering is what Recovered answers, nil once the core's recovery has finished
+	recovering error
+}
+
+func (f *fakeBuilders) Recovered() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.recovering
 }
 
 func (f *fakeBuilders) NewBuilder(_ context.Context, s hostcfg.Size) (Builder, error) {
@@ -945,5 +953,26 @@ func TestBuildOverLeftoversNamesNoNilError(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "<nil>") ||
 		!strings.Contains(err.Error(), "retire the version first") {
 		t.Errorf("a build over a crashed retire's leftovers gave %v", err)
+	}
+}
+
+// TestNoBuildBeforeRecoveryFinished makes no volume while a sweep's orphan step may still run
+func TestNoBuildBeforeRecoveryFinished(t *testing.T) {
+	r := newRig(t, true)
+	r.builds.recovering = errors.New("recovery has not finished")
+	_, err := Build(context.Background(), r.d, r.version, "2x2")
+	if err == nil || !strings.Contains(err.Error(), "recovery has not finished") {
+		t.Errorf("a build before recovery finished gave %v", err)
+	}
+	r.disks.mu.Lock()
+	calls := slices.Clone(r.disks.calls)
+	r.disks.mu.Unlock()
+	if len(calls) != 0 || len(r.builds.built) != 0 {
+		t.Errorf("a build before recovery finished made %v and builders %v", calls,
+			r.builds.built)
+	}
+	r.builds.recovering = nil
+	if _, err := Build(context.Background(), r.d, r.version, "2x2"); err != nil {
+		t.Errorf("a build once recovery finished: %v", err)
 	}
 }

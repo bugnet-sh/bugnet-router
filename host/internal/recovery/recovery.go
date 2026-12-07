@@ -741,6 +741,10 @@ func (r *recov) later(rec records.Record) {
 		}
 		now := l.d.Now()
 		f := l.fateOf(got, now)
+		if errors.Is(f.unread, errBudget) {
+			// a status the shared wait cut short may still name an end before the expiry
+			return f.unread
+		}
 		switch ended, err := l.overdue(got, f, now); {
 		case ended:
 			return err

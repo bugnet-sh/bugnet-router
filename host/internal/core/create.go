@@ -74,7 +74,7 @@ type admitted struct {
 // admit runs steps 1 and 2 of spec 3.3 under the lock that also adds the charge in flight
 func (c *Core) admit(cl Caller, id string, req *hostv1.CreateVMRequest) (admitted, error) {
 	now := c.now()
-	pending := c.windowPending()
+	pending := c.pending()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if v := c.vms[id]; v != nil {

@@ -907,3 +907,28 @@ func TestARunningWindowReadsAsRunningEverywhere(t *testing.T) {
 		t.Errorf("window run during the run gave %v, %v", lines, second)
 	}
 }
+
+// TestNoFactsReadsTheSameEverywhere reads no fix pending in Host and window run with no facts
+func TestNoFactsReadsTheSameEverywhere(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t)
+	r.core.Close()
+	r.deps.Facts = nil
+	r.core = r.newCore()
+	// a window now whose reboot fails leaves the window's cordon standing
+	r.fail = "reboot"
+	if _, err := r.core.RunWindow(ctx, true); err == nil || !strings.Contains(err.Error(),
+		"reboot") {
+		t.Fatalf("a failed reboot gave %v", err)
+	}
+	r.fail = ""
+	h := r.core.Host(r.prod(), testVersion)
+	lines, err := r.core.RunWindow(ctx, false)
+	if h.Cordoned || err != nil || !hasLine(lines, "nothing is pending") {
+		t.Errorf("with no facts Host reads cordoned %v %q, window run %v %v", h.Cordoned,
+			h.CordonReason, lines, err)
+	}
+	if _, err := r.core.Create(ctx, r.prod(), req("after", "canary", time.Hour)); err != nil {
+		t.Errorf("with no facts a create answered %v", err)
+	}
+}

@@ -263,6 +263,9 @@ func TestPingWithNoSeenFileNeverFlaps(t *testing.T) {
 	if !strings.Contains(got[1].body, "clock unsynced\nheartbeat state unwritable: ") {
 		t.Errorf("the fail ping does not say the seen file failed: %q", got[1].body)
 	}
+	if os.Geteuid() == 0 {
+		t.Skip("root writes through any folder mode, so the rest needs another user")
+	}
 	// a seen file that reads but cannot be written again sends no ok ping either
 	dir := t.TempDir()
 	seen = Seen{Path: filepath.Join(dir, "sent")}
@@ -367,6 +370,28 @@ func TestAnEmptyLineNeverFlaps(t *testing.T) {
 	}
 }
 
+// TestATempNameNeverFlaps keeps one key for a write the disk refuses each run under a new name
+func TestATempNameNeverFlaps(t *testing.T) {
+	s := newService(t)
+	seen := Seen{Path: filepath.Join(t.TempDir(), "sent")}
+	gone := filepath.Join(t.TempDir(), "vms.tmp")
+	for i := range 4 {
+		_, err := os.CreateTemp(gone, "vm-0123456789abcdef0123.*")
+		if err == nil {
+			t.Fatalf("a temp file in a missing folder %s was made", gone)
+		}
+		line := "core tombstone vm-0123456789abcdef0123: " + err.Error()
+		from := len(s.seen())
+		if err := seen.Run(context.Background(), reads(true, []string{line}, nil), s.ok, s.fail,
+			s.client); err != nil {
+			t.Fatal(err)
+		}
+		if got := methods(s.seen(), from); got != "POST" {
+			t.Errorf("run %d with %q sent %s, want POST", i, line, got)
+		}
+	}
+}
+
 // TestKeysFoldOnlyIDsAndNumbers folds VM ids, counts, percentages and times, never a name
 func TestKeysFoldOnlyIDsAndNumbers(t *testing.T) {
 	same := [][2]string{
@@ -387,6 +412,26 @@ func TestKeysFoldOnlyIDsAndNumbers(t *testing.T) {
 		{"core helper groups: 3 left", "core helper groups: 12 left"},
 		{"cordoned: hold vm vm-0123456789abcdef0123: VMM 5001 of vm-0123456789abcdef0123 unread",
 			"cordoned: hold vm vm-fedcba9876543210fedc: VMM 77 of vm-fedcba9876543210fedc unread"},
+		{"core tombstone vm-0123456789abcdef0123: open /var/lib/bugnet-host/vms.tmp/" +
+			"vm-0123456789abcdef0123.3062239067: no space left on device",
+			"core tombstone vm-0123456789abcdef0123: open /var/lib/bugnet-host/vms.tmp/" +
+				"vm-0123456789abcdef0123.41737495: no space left on device"},
+		{"window: open /run/bugnet-host/.window.json.tmp-1956313991: read-only file system",
+			"window: open /run/bugnet-host/.window.json.tmp-301122: read-only file system"},
+		{"heartbeat stamp 1796659200 unread", "heartbeat stamp 1796659260 unread"},
+	}
+	// a failed write prints its temp file's name, a random number each time
+	gone := filepath.Join(t.TempDir(), "gone")
+	for _, pattern := range []string{"vm-0123456789abcdef0123.*", ".thin.json.*", ".gate-*"} {
+		var lines [2]string
+		for i := range lines {
+			_, err := os.CreateTemp(gone, pattern)
+			if err == nil {
+				t.Fatalf("a temp file in a missing folder %s was made", gone)
+			}
+			lines[i] = "core record: " + err.Error()
+		}
+		same = append(same, lines)
 	}
 	for _, p := range same {
 		if key(p[0]) != key(p[1]) {
@@ -402,6 +447,8 @@ func TestKeysFoldOnlyIDsAndNumbers(t *testing.T) {
 		{"Firecracker v1.19.0 is out, v1.18.0 is shipped",
 			"Firecracker v1.20.0 is out, v1.18.0 is shipped"},
 		{"core teardown bn3-0a1b2c3d: busy", "core teardown bn4-0a1b2c3d: busy"},
+		{"disk error: dm-3: I/O error", "disk error: dm-4: I/O error"},
+		{"memory 12288 MiB for 4x12", "memory 12288 MiB for 4x8"},
 		{"", "reboot required"},
 	}
 	for _, p := range apart {

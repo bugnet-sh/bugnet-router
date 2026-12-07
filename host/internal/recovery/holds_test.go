@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -111,7 +112,7 @@ func TestAnEndWhoseRecordDoesNotReadIsHeld(t *testing.T) {
 		r.advance(10 * time.Second)
 		r.core.Sweep()
 		gone(t, r, over.ID, records.EndLifetime, r.clock())
-		if running(r, over) || !admits(r) {
+		if running(r, over) || !admits(r) || hasLine(r.core.Problems(), "recovery end "+over.ID) {
 			t.Errorf("once the record read: VMM running %v, admits %v, lines %v",
 				running(r, over), admits(r), r.core.Problems())
 		}
@@ -145,8 +146,89 @@ func TestAnEndWhoseRecordDoesNotReadIsHeld(t *testing.T) {
 		mendRecord(r, old.ID)
 		r.core.Sweep()
 		gone(t, r, old.ID, records.EndHostReboot, t0)
-		if !admits(r) {
-			t.Errorf("admission stays closed once the end ran: %v", r.core.Problems())
+		if !admits(r) || hasLine(r.core.Problems(), "recovery end "+old.ID) {
+			t.Errorf("admission or a line stays once the end ran: %v", r.core.Problems())
+		}
+	})
+	t.Run("a dead VM of this boot ends by why it ended once its record reads", func(t *testing.T) {
+		r := newRig(t)
+		dead := r.vm(spec{key: "dead", slot: 0})
+		r.vm(spec{key: "live", slot: 1, alive: true})
+		at := t0.Add(-time.Minute)
+		r.waiters.end(dead, &waiter.Status{PID: dead.PID, At: at})
+		r.start()
+		d := r.deps()
+		// the dead VM's record breaks at step 4's ping, after its fate read and before its end
+		d.Agents = onCall{r.agents, sync.OnceFunc(func() { breakRecord(r, dead.ID) })}
+		rep, err := Run(context.Background(), d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rep.Cordoned {
+			t.Fatalf("the report reads %+v, want the end held", rep)
+		}
+		r.core.Sweep()
+		if admits(r) {
+			t.Errorf("a sweep with the record unread admits")
+		}
+		mendRecord(r, dead.ID)
+		r.core.Sweep()
+		gone(t, r, dead.ID, records.EndGuestExit, at)
+		if !admits(r) || hasLine(r.core.Problems(), "recovery end "+dead.ID) {
+			t.Errorf("admission or a line stays once the end ran: %v", r.core.Problems())
+		}
+	})
+	t.Run("a create the earlier core never finished ends once its record reads",
+		func(t *testing.T) {
+			r := newRig(t)
+			cr := r.vm(spec{key: "cr", state: records.StateCreating})
+			live := r.vm(spec{key: "live", slot: 1, alive: true})
+			r.start()
+			d := r.deps()
+			d.Cgroups = &breakOnPop{fakeCgroups: r.cgroups, unit: unitOf(live),
+				hook: func() { breakRecord(r, cr.ID) }}
+			rep, err := Run(context.Background(), d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !rep.Cordoned {
+				t.Fatalf("the report reads %+v, want the create held", rep)
+			}
+			mendRecord(r, cr.ID)
+			r.core.Sweep()
+			r.core.Sweep()
+			gone(t, r, cr.ID, records.EndCreateFailed, time.Time{})
+			if !admits(r) || hasLine(r.core.Problems(), "recovery end "+cr.ID) {
+				t.Errorf("admission or a line stays once the end ran: %v", r.core.Problems())
+			}
+		})
+	t.Run("an unfreed tombstone's VMM is killed once its record reads", func(t *testing.T) {
+		r := newRig(t)
+		tomb := r.vm(spec{key: "tomb", slot: 0, alive: true})
+		// the earlier core saved the tombstone, then stopped before the kill
+		tomb.State, tomb.EndReason, tomb.EndedAt = records.StateGone, records.EndDestroyed, t0
+		if err := r.store.Put(tomb); err != nil {
+			t.Fatal(err)
+		}
+		live := r.vm(spec{key: "live", slot: 1, alive: true})
+		r.start()
+		d := r.deps()
+		d.Cgroups = &breakOnPop{fakeCgroups: r.cgroups, unit: unitOf(live),
+			hook: func() { breakRecord(r, tomb.ID) }}
+		rep, err := Run(context.Background(), d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rep.Cordoned || !running(r, tomb) {
+			t.Fatalf("the report reads %+v, VMM running %v, want the tombstone held", rep,
+				running(r, tomb))
+		}
+		mendRecord(r, tomb.ID)
+		r.core.Sweep()
+		r.core.Sweep()
+		if running(r, tomb) || !admits(r) || hasLine(r.core.Problems(), "recovery end "+tomb.ID) {
+			t.Errorf("once the record read: VMM running %v, admits %v, lines %v",
+				running(r, tomb), admits(r), r.core.Problems())
 		}
 	})
 }
@@ -186,6 +268,18 @@ func TestAFailedOrphanReadHoldsUntilASweepRunsTheStep(t *testing.T) {
 	if admits(r) || !hasLine(r.core.Problems(), "orphans unread") {
 		t.Errorf("no line for the held orphan step: %v", r.core.Problems())
 	}
+	// a builder slot has no record, so the sweep's orphan step would take its parts
+	canary, _ := r.cfg.SizeNamed("canary")
+	if b, err := r.core.NewBuilder(context.Background(), canary); err == nil ||
+		!strings.Contains(err.Error(), "recovery has not finished") {
+		if b != nil {
+			_ = b.Close()
+		}
+		t.Errorf("a builder while the orphan step is held answered %v", err)
+	}
+	if err := r.core.Recovered(); err == nil {
+		t.Error("a template build may make a volume while the orphan step is held")
+	}
 	mendRecord(r, old.ID)
 	r.core.Sweep()
 	if slices.Contains(r.parts.list("netns"), "bn0") ||
@@ -205,6 +299,16 @@ func TestAFailedOrphanReadHoldsUntilASweepRunsTheStep(t *testing.T) {
 			req("n"+string(rune('a'+i)), "canary", time.Hour)); err != nil {
 			t.Errorf("a create after the held orphan step: %v", err)
 		}
+	}
+	if err := r.core.Recovered(); err != nil {
+		t.Errorf("once the orphan step ran recovery reads %v", err)
+	}
+	b, err := r.core.NewBuilder(context.Background(), canary)
+	if err != nil {
+		t.Fatalf("a builder once the orphan step ran: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -341,6 +445,47 @@ func TestHeldVMsShareOneStatusWaitASweep(t *testing.T) {
 	r.core.Sweep()
 	gone(t, r, a.ID, records.EndVMMCrash, time.Time{})
 	gone(t, r, b.ID, records.EndVMMCrash, time.Time{})
+	if !admits(r) {
+		t.Errorf("admission stays closed once both VMs ended: %v", r.core.Problems())
+	}
+}
+
+// TestACutWaitIsNeverReadAsOverdue waits again for a status the sweep's shared wait cut short
+func TestACutWaitIsNeverReadAsOverdue(t *testing.T) {
+	r := newRig(t)
+	// the holds run in id order, so the silent waiter is the one that takes the whole wait
+	aKey := "a"
+	id := func(k string) string { return records.VMID(core.SelfClient, core.MainDeployment, k) }
+	for i := 0; id(aKey) > id("b"); i++ {
+		aKey = "a" + strconv.Itoa(i)
+	}
+	a := r.vm(spec{key: aKey, slot: 0, alive: true})
+	b := r.vm(spec{key: "b", slot: 1, alive: true, life: 70 * time.Minute})
+	r.start()
+	d := r.deps()
+	start := &flaky{n: -1}
+	d.Waiters = &flakyWaiters{Waiters: r.waiters, start: start, late: 2}
+	rep, err := Run(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Cordoned || rep.Adopted != 0 {
+		t.Fatalf("the report reads %+v, want both VMs held", rep)
+	}
+	// a's waiter holds its scope and writes nothing, b's guest powered off before its expiry
+	r.waiters.end(a, nil)
+	at := b.ExpiresAt.Add(-time.Minute)
+	r.waiters.end(b, &waiter.Status{PID: b.PID, At: at})
+	start.set(0)
+	r.advance(b.ExpiresAt.Sub(r.clock()) + 5*time.Minute)
+	r.core.Sweep()
+	if got := r.record(b.ID); got.State == records.StateGone {
+		t.Errorf("a cut wait ended b %s at %v, want it held for the next sweep's wait",
+			got.EndReason, got.EndedAt)
+	}
+	r.core.Sweep()
+	gone(t, r, a.ID, records.EndVMMCrash, time.Time{})
+	gone(t, r, b.ID, records.EndGuestExit, at)
 	if !admits(r) {
 		t.Errorf("admission stays closed once both VMs ended: %v", r.core.Problems())
 	}

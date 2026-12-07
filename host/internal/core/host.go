@@ -22,7 +22,7 @@ import (
 func (c *Core) Host(cl Caller, imageVersion string) *hostv1.HostResponse {
 	now := c.now()
 	// the window's cordon follows the pending read window run would take now
-	pending := c.windowPending()
+	pending := c.pending()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if cl.Production() && imageVersion != "" {

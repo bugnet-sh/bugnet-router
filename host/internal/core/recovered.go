@@ -234,6 +234,16 @@ func (c *Core) Sweeps() uint64 {
 	return c.sweeps.Load()
 }
 
+// Recovered answers an error until EndRecovery, the orphan step then done for good
+func (c *Core) Recovered() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, waits := c.cordons[cordonRecovery]; waits {
+		return errors.New("recovery has not finished, its orphan step may still run")
+	}
+	return nil
+}
+
 // EndRecovery lets admission and the slot pool start, recovery's last act (R38)
 func (c *Core) EndRecovery() {
 	c.mu.Lock()
