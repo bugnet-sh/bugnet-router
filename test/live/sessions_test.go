@@ -288,7 +288,7 @@ func (s *stack) pg(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-// jobStreams counts the Valkey keys of a job's streams
+// jobStreams counts the Valkey output streams of a job
 func (s *stack) jobStreams(t *testing.T, jobID string) int {
 	t.Helper()
 	cfg, err := config.Load(s.settings, s.lookup)
@@ -303,7 +303,8 @@ func (s *stack) jobStreams(t *testing.T, jobID string) int {
 	var n int
 	var cursor uint64
 	for {
-		cmd := vk.B().Scan().Cursor(cursor).Match(cfg.ValkeyPrefix + "job:" + jobID + ":*").
+		// the output stream is job:<id>:s, the lease's epoch key holding no output
+		cmd := vk.B().Scan().Cursor(cursor).Match(cfg.ValkeyPrefix + "job:" + jobID + ":s").
 			Count(1000).Build()
 		entry, err := vk.Do(t.Context(), cmd).AsScanEntry()
 		if err != nil {
