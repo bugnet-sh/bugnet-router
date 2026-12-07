@@ -100,8 +100,10 @@ In order, a ship:
    which remounts it when it changes.
 6. Reads the running core's problem lines and cordon, cordons it, and waits while a VM record
    reads `creating`, at most 60 s (the router's `ready_timeout`). Of the old cordon it keeps
-   the parts a restart forgets, an operator's reason and a suspected escape. The parts the core
-   sets itself (recovery, disk, host table, Firecracker, the window) it sets again on its own.
+   the parts a restart may forget: an operator's reason, a suspected escape and a failed disk
+   (a new core finds a kernel I/O line only while the kernel's ring still holds it). A person
+   uncordons a kept disk part once the disk is replaced. The parts the core sets itself
+   (recovery, a full pool, host table, Firecracker, the window) it sets again on its own.
 7. Restarts the core, the relay and the log drain, and the relay's socket too when its unit
    changed. VMs keep running. A core forgets its cordons as it restarts, so the new core is
    cordoned at once, with the kept reason if there is one, as soon as it answers (up to

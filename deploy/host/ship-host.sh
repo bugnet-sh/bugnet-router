@@ -687,9 +687,10 @@ own_part() {
 
 # auto_part answers whether the core sets a cordon part itself, so a restarted core reads it anew
 auto_part() {
+	# a failed disk is carried, since a new core misses its kernel line once the ring wraps (adv I1)
 	case $1 in
 	'recovery has not finished' | 'the Firecracker version is unread'* | \
-		'the thin pool is full' | 'disk failed: '* | 'host table missing or changed: '* | window)
+		'the thin pool is full' | 'host table missing or changed: '* | window)
 		return 0
 		;;
 	esac
@@ -707,11 +708,11 @@ has_part() {
 	return 1
 }
 
-# kept_cordon prints the old core's cordon parts a restart forgets, an operator's and an escape's
+# kept_cordon prints the cordon parts a restart may forget, an operator's, an escape's, a disk's
 kept_cordon() {
 	local p out=''
 	while IFS= read -r p; do
-		if [[ -n $p ]] && ! own_part "$p" && ! auto_part "$p"; then
+		if [[ -n $p ]] && ! own_part "$p" && ! auto_part "$p" && ! has_part "$out" "$p"; then
 			out=${out:+$out; }$p
 		fi
 	done < <(cordon_parts "$1")

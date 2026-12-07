@@ -2160,7 +2160,12 @@ func TestShipHostStatusLines(t *testing.T) {
 		"window":              "",
 		"maintenance; window": "maintenance",
 		// review Minor 2 and adv M3, a part the core sets itself is never made sticky
-		"disk failed: io; escape suspected; ship-host status not ok; window": "escape suspected",
+		// r2 adv I1, but a failed disk is, a new core missing the kernel's line once it wrapped
+		"disk failed: io; escape suspected; ship-host status not ok; window": "disk failed: io; " +
+			"escape suspected",
+		// a part the core holds twice, its own and the one a ship carried, is kept once
+		"disk failed: io; disk failed: io; escape suspected; escape suspected": "disk failed: " +
+			"io; escape suspected",
 		`the Firecracker version is unread, firecracker --version gave ""; recovery has not ` +
 			`finished`: "",
 		"the thin pool is full; host table missing or changed: x; maintenance": "maintenance",
@@ -2195,14 +2200,14 @@ func TestShipHostStatusLines(t *testing.T) {
 }
 
 // fakeCore is a bugnet-hostctl that keeps its cordon holders in files of its folder
-// It joins them by key as the core does, escape, auto (a part the core sets), operator, window
+// It joins them by key as the core does, disk, escape, auto, operator, window, and keeps disk
 const fakeCore = `#!/bin/sh
 d=$(dirname "$0")
 echo "$*" >> "$d/calls"
 case "$1" in
 status)
 	r=''
-	for h in escape auto operator window; do
+	for h in disk escape auto operator window; do
 		[ -f "$d/$h" ] && r="${r:+$r; }$(cat "$d/$h")"
 	done
 	echo "version v1 boot b"
@@ -2275,6 +2280,22 @@ echo "after the rollback: $(cordon_of "$("$current/bugnet-hostctl" status)")"
 	// the escape cordon goes onto the old core and the restarted one before anything else
 	if !strings.HasPrefix(calls, "status\ncordon --reason escape suspected\n") {
 		t.Errorf("the old core was not cordoned with the kept reason first:\n%s", calls)
+	}
+
+	// r2 adv I1, a failed disk's cordon is carried though the new core lost the kernel's line
+	line := "blk_update_request: I/O error, dev sdb2, sector 123456 op 0x0:(READ)"
+	out, calls = shipCore(t, map[string]string{"disk": "disk failed: " + line,
+		"problem": "disk error: " + line}, `
+systemctl() { rm -f "$current/escape" "$current/operator" "$current/disk"; }
+read_core
+restart_core
+wait_status >/dev/null
+open_sales
+echo "after the ship: $(cordon_of "$("$current/bugnet-hostctl" status)")"
+`)
+	if !strings.Contains(out, "after the ship: disk failed: "+line+"\n") ||
+		strings.Contains(calls, "uncordon") {
+		t.Errorf("a ship reopened sales on a failed disk:\n%s\n%s", out, calls)
 	}
 
 	// with nothing held the ship opens sales and reads them open
