@@ -143,13 +143,21 @@ func TestSELF1(t *testing.T) {
 	}
 }
 
-// region is one mapping of /proc/<pid>/smaps, its sizes in KiB
+// region is a guest's memory in its VMM in KiB, its file mapped in parts the balloon left
 type region struct {
-	head, dev, inode, path                             string
-	size, sharedClean, sharedDirty, privateDirty, anon int64
+	dev, inode, path string
+	// maps and size count the mappings of the memory file
+	maps, size int64
+	// sharedClean and sharedDirty are the memory file's pages another process maps too
+	sharedClean, sharedDirty int64
+	// privateDirty is every page the VMM alone wrote, the guest's anonymous parts included
+	privateDirty int64
 }
 
 var mapHead = regexp.MustCompile(`^[0-9a-f]+-[0-9a-f]+$`)
+
+// memPath is where a jail shows its VM's memory file, the template's or its private copy
+const memPath = "/mem"
 
 // vmmPID is the record's VMM, failing the row unless that process is a Firecracker
 func (h host) vmmPID(ctx context.Context, t *testing.T, rec hostRecord) int {
@@ -164,23 +172,33 @@ func (h host) vmmPID(ctx context.Context, t *testing.T, rec hostRecord) int {
 	return rec.PID
 }
 
-// guestRegion is the VMM's one mapping as large as the guest's memory
-func (h host) guestRegion(ctx context.Context, t *testing.T, rec hostRecord, memMiB int) region {
+// guestRegion sums the VMM's mappings of its memory file and the pages the VMM alone wrote
+func (h host) guestRegion(ctx context.Context, t *testing.T, rec hostRecord) region {
 	t.Helper()
 	pid := h.vmmPID(ctx, t, rec)
-	out := h.must(ctx, t, fmt.Sprintf("sudo -n cat /proc/%d/smaps", pid))
-	var all []region
-	var cur *region
-	for _, line := range strings.Split(out, "\n") {
+	out := h.must(ctx, t, fmt.Sprintf("sudo -n cat /proc/%d/smaps; echo ROLLUP; "+
+		"sudo -n cat /proc/%d/smaps_rollup", pid, pid))
+	smaps, rollup, ok := strings.Cut(out, "ROLLUP\n")
+	if !ok {
+		t.Fatalf("the smaps of %s's VMM read %q", rec.ID, out)
+	}
+	var g region
+	mem := false
+	for _, line := range strings.Split(smaps, "\n") {
 		f := strings.Fields(line)
 		if len(f) >= 5 && mapHead.MatchString(f[0]) {
-			if cur != nil {
-				all = append(all, *cur)
+			mem = len(f) == 6 && f[5] == memPath
+			if mem {
+				if g.maps > 0 && (g.dev != f[3] || g.inode != f[4]) {
+					t.Fatalf("%s's VMM maps two files at %s, %s %s and %s %s", rec.ID, memPath,
+						g.dev, g.inode, f[3], f[4])
+				}
+				g.dev, g.inode, g.path = f[3], f[4], f[5]
+				g.maps++
 			}
-			cur = &region{head: f[0], dev: f[3], inode: f[4], path: strings.Join(f[5:], " ")}
 			continue
 		}
-		if cur == nil || len(f) < 2 {
+		if !mem || len(f) < 2 {
 			continue
 		}
 		v, err := strconv.ParseInt(f[1], 10, 64)
@@ -189,32 +207,22 @@ func (h host) guestRegion(ctx context.Context, t *testing.T, rec hostRecord, mem
 		}
 		switch strings.TrimSuffix(f[0], ":") {
 		case "Size":
-			cur.size = v
+			g.size += v
 		case "Shared_Clean":
-			cur.sharedClean = v
+			g.sharedClean += v
 		case "Shared_Dirty":
-			cur.sharedDirty = v
-		case "Private_Dirty":
-			cur.privateDirty = v
-		case "Anonymous":
-			cur.anon = v
+			g.sharedDirty += v
 		}
 	}
-	if cur != nil {
-		all = append(all, *cur)
+	if g.maps == 0 {
+		t.Fatalf("%s's VMM maps no %s, its memory file", rec.ID, memPath)
 	}
-	want := int64(memMiB) << 10
-	var found []region
-	for _, m := range all {
-		if m.size == want {
-			found = append(found, m)
+	for _, line := range strings.Split(rollup, "\n") {
+		if f := strings.Fields(line); len(f) >= 2 && f[0] == "Private_Dirty:" {
+			g.privateDirty = atoi64(t, f[1])
 		}
 	}
-	if len(found) != 1 {
-		t.Fatalf("%s's VMM has %d mappings of %d KiB, want its one guest memory region",
-			rec.ID, len(found), want)
-	}
-	return found[0]
+	return g
 }
 
 // touchMiB dirties argv[1] MiB of fresh memory and keeps it
@@ -239,7 +247,13 @@ func TestSELF2(t *testing.T) {
 		t.Errorf("KSM reads run and pages_sharing %v, want it off with nothing merged", ksm)
 	}
 	ra, rb := r.record(ctx, t, a), r.record(ctx, t, b)
-	ma, mb := r.h.guestRegion(ctx, t, ra, mem), r.h.guestRegion(ctx, t, rb, mem)
+	ma, mb := r.h.guestRegion(ctx, t, ra), r.h.guestRegion(ctx, t, rb)
+	for _, g := range []region{ma, mb} {
+		if g.size > int64(mem)<<10 {
+			t.Errorf("a VMM maps %d KiB of its memory file, past the guest's %d MiB", g.size,
+				mem)
+		}
+	}
 	share := cfg.Admission.ShareTemplate
 	t.Logf("share_template %v, %s %+v, %s %+v", share, a.ID, ma, b.ID, mb)
 	if !share {
@@ -266,7 +280,7 @@ func TestSELF2(t *testing.T) {
 	deadline := time.Now().Add(time.Minute)
 	var na region
 	for {
-		na = r.h.guestRegion(ctx, t, ra, mem)
+		na = r.h.guestRegion(ctx, t, ra)
 		if na.privateDirty-ma.privateDirty >= (wrote-4)<<10 {
 			break
 		}
@@ -276,7 +290,7 @@ func TestSELF2(t *testing.T) {
 		}
 		pause(ctx, t, 2*time.Second)
 	}
-	nb := r.h.guestRegion(ctx, t, rb, mem)
+	nb := r.h.guestRegion(ctx, t, rb)
 	t.Logf("after %s wrote %d MiB, its private pages grew %d KiB and %s's %d KiB", a.ID,
 		wrote, na.privateDirty-ma.privateDirty, b.ID, nb.privateDirty-mb.privateDirty)
 	if grew := nb.privateDirty - mb.privateDirty; grew > 8<<10 {
@@ -359,6 +373,9 @@ const agentPID = `for d in /proc/[0-9]*; do
   then echo "${d#/proc/}"; fi
 done`
 
+// powerOff is the reboot call poweroff -f makes, RB_POWER_OFF, as the image has no poweroff
+const powerOff = `python3 -c 'import ctypes, os; os.sync(); ctypes.CDLL(None).reboot(0x4321FEDC)'`
+
 // jobLoop counts a second at a time into /var/tmp/job, as a job's output grows
 const jobLoop = `i=0; while [ $i -lt 7200 ]; do i=$((i+1)); echo $i > /var/tmp/job; sleep 1; done`
 
@@ -425,7 +442,7 @@ func TestSELF5(t *testing.T) {
 	// c's agent goes on, so the adopted VM was kept and serves again
 	r.state(ctx, t, c, provider.StateRunning, 3*time.Minute)
 	t.Run("PowerOffAfterRestart", func(t *testing.T) {
-		_, _, _ = r.exec(ctx, a, "poweroff", "-f")
+		_, _, _ = r.exec(ctx, a, "sh", "-c", powerOff)
 		st := r.endsWith(ctx, t, a, "guest_exit", time.Minute)
 		if st.KillReason == "daemon_lost" {
 			t.Errorf("%s ended daemon_lost", a.ID)
@@ -562,7 +579,7 @@ func TestSELF6(t *testing.T) {
 		}
 	})
 	for _, c := range []struct{ name, script string }{
-		{"PowerOff", "poweroff -f"},
+		{"PowerOff", powerOff},
 		{"SysrqCrash", "echo 1 > /proc/sys/kernel/sysrq; echo c > /proc/sysrq-trigger"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
