@@ -11,6 +11,8 @@
 #   sudo ./deploy.sh x402-index <index.json>      the reviewed index to Payments, then SIGHUP
 #   sudo ./deploy.sh x402-index --router <index.json>
 #                                                 allowed_shared_hosts from it, then roll router-api
+#   sudo ./deploy.sh drop-keys                    removes from router.env the keys of providers no
+#                                                 router reads, never part of a deploy (stage 5)
 #
 # Every step is idempotent and never prints a secret, and RUNBOOK.md is the order of operations
 set -euo pipefail
@@ -23,7 +25,7 @@ certs_root=/var/lib/bugnet-certs
 # The deployed file, whose providers line keeps each provider a router may still reach
 deployed=$etc/deployed
 usage="usage: deploy.sh <version> <binaries dir> | keys <binaries dir> | mtls <dir> |
-       mtls-host <vps dir> | x402-index [--router] <index.json>"
+       mtls-host <vps dir> | x402-index [--router] <index.json> | drop-keys"
 
 # Each templated unit, the /opt/bugnet directory its binary sits in, and its /readyz port
 units=(router-api bugnet-edge bugnet-secrets bugnet-sessions bugnet-ssh bugnet-egress)
@@ -912,7 +914,7 @@ cmd_deploy() {
 }
 
 cmd_keys() {
-	local bin_dir f n pub tmp
+	local bin_dir f n p pub tmp listed
 	bin_dir=$(cd "$1" && pwd)
 	check_bin_dir "$bin_dir"
 	install -d -o root -g root -m 0755 "$etc"
@@ -965,10 +967,19 @@ Public values for the hand-offs (DP 15.5, Task 39 step 7):
 
 Still to add by hand, with sudoedit (names only, README.md "Secrets"):
 EOF
-	for n in E2B_API_KEY BOAT_API_KEY BOXD_API_KEY LIUM_API_KEY BUGNET_GITHUB_TOKEN \
-		SELF_HEARTBEAT_URL; do
-		has_name "$etc/router.env" "$n" || printf '  %s in %s/router.env\n' "$n" "$etc"
-	done
+	# Only the providers the bundle lists, which preflight asks the keys of
+	if listed=$(providers_of "$here/config/router.toml"); then
+		for p in $listed; do
+			for n in ${provider_env[$p]:-} ${provider_seed[$p]:-}; do
+				has_name "$etc/router.env" "$n" || printf '  %s in %s/router.env\n' "$n" "$etc"
+			done
+		done
+	else
+		printf '  %s %s\n' "config/router.toml has no providers list on one line, so the summary" \
+			"names no provider key"
+	fi
+	has_name "$etc/router.env" BUGNET_GITHUB_TOKEN ||
+		printf '  %s in %s/router.env\n' BUGNET_GITHUB_TOKEN "$etc"
 	has_name "$etc/certs.env" CF_DNS_API_TOKEN ||
 		printf '  CF_DNS_API_TOKEN in %s/certs.env (DP 15.8 step 3)\n' "$etc"
 	echo
@@ -1071,6 +1082,92 @@ cmd_x402_index() {
 	"$opt/check.sh" || die "check.sh failed after the router took the index"
 }
 
+# env_line prints the pattern of an env file line that sets one of the names $@, spaces allowed
+env_line() {
+	local IFS='|'
+	printf '^[[:space:]]*(%s)[[:space:]]*=' "$*"
+}
+
+# cmd_drop_keys removes the router.env keys of providers no router reads and prints names only
+cmd_drop_keys() {
+	local env=$etc/router.env installed line p n at copy tmp
+	local present=() names=() dropped=() nums=()
+	# psql and runuser start in the working directory, which a service user may not enter
+	cd /
+	[[ -f $env ]] || die "$env is missing, so nothing was changed"
+	[[ -f $etc/router.toml ]] ||
+		die "$etc/router.toml is missing, so no router's providers are known and nothing was" \
+			"changed"
+	installed=$(providers_of "$etc/router.toml" | paste -sd' ' -) ||
+		die "$etc/router.toml has no providers list on one line, so nothing was changed"
+	line=$(last_providers | paste -sd' ' -) ||
+		die "cannot read providers in $deployed, so nothing was changed"
+	while read -r p; do
+		present=()
+		for n in ${provider_env[$p]:-} ${provider_seed[$p]:-}; do
+			if LC_ALL=C grep -qE "$(env_line "$n")" "$env"; then
+				present+=("$n")
+			fi
+		done
+		if ((${#present[@]} == 0)) || [[ " $installed " == *" $p "* ]]; then
+			continue
+		fi
+		# A deploy keeps a provider on the line while its placements may still be live
+		if [[ " $line " == *" $p "* ]]; then
+			say "keeps $(and_list "${present[@]}"), since provider $p is on the providers= line" \
+				"of $deployed, which a deploy clears once $p has no live placement"
+			continue
+		fi
+		dropped+=("$p")
+		names+=("${present[@]}")
+	done < <(printf '%s\n' "${!provider_env[@]}" "${!provider_seed[@]}" | sort -u)
+	if ((${#names[@]} == 0)); then
+		say "$env holds no key of a provider out of providers, so nothing was changed"
+		return 0
+	fi
+	for p in "${dropped[@]}"; do
+		n=$(live_placements "$p") ||
+			die "provider $p has live placements that cannot be counted, so nothing was changed"
+		((n == 0)) ||
+			die "provider $p still has live placements: $n. Nothing was changed. Drain $p first" \
+				"or fix forward (RUNBOOK 10.1)"
+		say "provider $p has no live placement"
+	done
+
+	install -d -m 0700 "$etc/previous"
+	copy=$etc/previous/router.env.$(date -u +%Y%m%dT%H%M%SZ)
+	[[ ! -e $copy ]] || die "$copy already exists, so nothing was changed; run drop-keys again"
+	if ! (umask 077 && cp "$env" "$copy") || ! chown root:root "$copy" ||
+		! chmod 0600 "$copy"; then
+		rm -f "$copy"
+		die "cannot copy $env to $copy, so nothing was changed"
+	fi
+	# The new file is moved into place whole, so a stop midway leaves the old file
+	tmp=$(mktemp "$env.XXXXXX") || die "cannot write next to $env, so router.env was not changed"
+	if ! LC_ALL=C sed -E "/$(env_line "${names[@]}")/d" "$env" >"$tmp" ||
+		! chown root:root "$tmp" || ! chmod 0600 "$tmp" || ! mv -f "$tmp" "$env"; then
+		rm -f "$tmp"
+		die "cannot write $env, so router.env was not changed; its copy is $copy"
+	fi
+	say "removed $(and_list "${names[@]}") from $env, whose copy is $copy, mode 0600"
+	say "restarted nothing: the installed router.toml lists none of $(and_list "${dropped[@]}")," \
+		"and the running router-api and router-worker keep the old values until they next start"
+	# A comment may hold a value that no unit reads, so its line number is named, never its text
+	for n in "${names[@]}"; do
+		at=$(LC_ALL=C grep -nE "^[[:space:]]*[#;].*$n" "$env" | cut -d: -f1 | paste -sd' ' -) ||
+			at=""
+		[[ -n $at ]] || continue
+		read -ra nums <<<"$at"
+		if ((${#nums[@]} == 1)); then
+			at="a comment at line $at"
+		else
+			at="comments at lines $(and_list "${nums[@]}")"
+		fi
+		say "warning: $env names $n in $at. drop-keys keeps every comment, so look there with" \
+			"sudoedit for a value to remove"
+	done
+}
+
 main() {
 	need_root
 	case ${1:-} in
@@ -1089,6 +1186,10 @@ main() {
 	x402-index)
 		shift
 		cmd_x402_index "$@"
+		;;
+	drop-keys)
+		[[ $# -eq 1 ]] || die "$usage"
+		cmd_drop_keys
 		;;
 	*)
 		[[ $# -eq 2 ]] || die "$usage"
