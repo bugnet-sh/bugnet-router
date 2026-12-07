@@ -186,7 +186,7 @@ type callerKey struct{}
 // Handler serves HostService behind the identity check every call passes first
 func (s *Server) Handler() http.Handler {
 	path, h := hostv1connect.NewHostServiceHandler(s, connect.WithReadMaxBytes(MaxMessage),
-		connect.WithSendMaxBytes(MaxMessage))
+		connect.WithSendMaxBytes(MaxMessage), connect.WithInterceptors(scrub{}))
 	mux := http.NewServeMux()
 	mux.Handle(path, h)
 	errs := connect.NewErrorWriter()
@@ -203,6 +203,45 @@ func (s *Server) Handler() http.Handler {
 		}
 		mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerKey{}, c)))
 	})
+}
+
+// errInternal is the one text a caller other than the production router reads for a fault
+var errInternal = errors.New("the host failed the call")
+
+// scrub gives a caller other than the production router a fixed internal text, its detail kept
+type scrub struct{}
+
+func (scrub) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
+	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+		res, err := next(ctx, req)
+		return res, scrubbed(ctx, err)
+	}
+}
+
+func (scrub) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
+	return next
+}
+
+func (scrub) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		return scrubbed(ctx, next(ctx, conn))
+	}
+}
+
+// scrubbed is err as the caller on ctx may read it, an internal fault's text only for production
+func scrubbed(ctx context.Context, err error) error {
+	c, ok := ctx.Value(callerKey{}).(Caller)
+	if code := connect.CodeOf(err); err == nil || ok && c.Production() ||
+		code != connect.CodeInternal && code != connect.CodeUnknown {
+		return err
+	}
+	out := connect.NewError(connect.CodeInternal, errInternal)
+	if ce := new(connect.Error); errors.As(err, &ce) {
+		for _, d := range ce.Details() {
+			out.AddDetail(d)
+		}
+	}
+	return out
 }
 
 func (s *Server) callerOf(r *http.Request) (Caller, error) {

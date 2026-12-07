@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -31,6 +32,9 @@ var callWait = time.Hour
 
 // rootUID is the only uid the socket answers and Call runs as, a test sets its own
 var rootUID = 0
+
+// accept takes the socket's next connection, a test failing it as a full fd table would
+var accept = func(ln *net.UnixListener) (*net.UnixConn, error) { return ln.AcceptUnix() }
 
 // Request is one bugnet-hostctl command, its words and the arguments after them
 type Request struct {
@@ -70,16 +74,39 @@ func serve(ctx context.Context, path string, h func(context.Context, Request) Re
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer func() { _ = ln.Close() }()
+	var delay time.Duration
 	for {
-		c, err := ln.AcceptUnix()
+		c, err := accept(ln)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
-			return err
+			if !temporary(err) {
+				return err
+			}
+			// a full fd table passes, the socket waits 5 ms doubling to 1 s, as http.Server does
+			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(delay):
+			}
+			continue
 		}
+		delay = 0
 		wg.Go(func() { handle(ctx, c, h, peer) })
 	}
+}
+
+// temporary is an accept error that passes, a full fd table, no buffers or a peer gone early
+func temporary(err error) bool {
+	for _, e := range []error{syscall.EMFILE, syscall.ENFILE, syscall.ECONNABORTED,
+		syscall.ENOBUFS, syscall.ENOMEM} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
 }
 
 // Listen makes the socket at path in mode and group gid, -1 keeping it, over a stale socket alone

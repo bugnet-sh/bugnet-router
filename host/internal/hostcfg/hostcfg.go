@@ -374,9 +374,11 @@ func (f file) config() (Config, error) {
 	c.Admission = k.admission(f.Admission)
 	c.Identities = k.identities(f.Identities, c.Admission.MaxVMs)
 	c.Network = k.network(f.Network, c.Admission.MaxVMs)
-	c.APIAddr = k.bind("api_addr", f.APIAddr, c.Network.HostAddr)
-	c.RelayAddr = k.bind("relay_addr", f.RelayAddr, c.Network.HostAddr)
-	if c.RelayAddr == c.APIAddr {
+	api := k.bind("api_addr", f.APIAddr, c.Network.HostAddr)
+	relay := k.bind("relay_addr", f.RelayAddr, c.Network.HostAddr)
+	c.APIAddr, c.RelayAddr = api.String(), relay.String()
+	// the values compare as address and port, so a port written with a leading zero is the same
+	if api.IsValid() && relay == api {
 		k.fail("relay_addr must differ from api_addr %s", c.APIAddr)
 	}
 	c.IO = k.io(f.IO)
@@ -462,12 +464,12 @@ func (k *check) prefixes4(key string, ss []string) []netip.Prefix {
 }
 
 // bind checks a listen address, the host's own IPv4 address and a port, never a bare port or IPv6
-func (k *check) bind(key, s string, host netip.Addr) string {
+func (k *check) bind(key, s string, host netip.Addr) netip.AddrPort {
 	ap, err := netip.ParseAddrPort(s)
 	if err != nil || !ap.Addr().Is4() || ap.Port() == 0 || ap.Addr() != host {
 		k.fail("%s must be network.host_addr %s and a port, not %q", key, host, s)
 	}
-	return s
+	return ap
 }
 
 func (k *check) sizes(fs []fileSize) []Size {

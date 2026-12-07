@@ -179,8 +179,11 @@ func (f *fakeVMs) Create(_ context.Context, c Caller, req *hostv1.CreateVMReques
 	records.Record, error,
 ) {
 	f.called("create", c.Identity.Name, req.GetDeployment(), req.GetKey())
-	if f.createErr != nil {
-		return records.Record{}, f.createErr
+	f.mu.Lock()
+	cerr := f.createErr
+	f.mu.Unlock()
+	if cerr != nil {
+		return records.Record{}, cerr
 	}
 	id := records.VMID(c.Identity.Name, req.GetDeployment(), req.GetKey())
 	if r, ok, err := f.store.Get(id); err != nil || ok {
@@ -289,7 +292,7 @@ func newHarnessWith(t *testing.T, vms Lifecycle, store *records.Store) *harness 
 	t.Helper()
 	h := &harness{pki: newPKI(t), certs: map[string]tls.Certificate{}}
 	pins := map[string]string{}
-	for _, name := range []string{"self-client", "dev-client", "stranger"} {
+	for _, name := range []string{"self-client", "dev-client", "stranger", "lab"} {
 		h.certs[name], pins[name] = h.pki.client(t, name)
 	}
 	h.certDir = filepath.Join(t.TempDir(), "relay")
@@ -299,7 +302,7 @@ func newHarnessWith(t *testing.T, vms Lifecycle, store *records.Store) *harness 
 	h.cfg = hostcfg.Config{
 		APIAddr:    "127.0.0.1:0",
 		MaxStreams: 1000,
-		Identities: identities(loop.String(), pins["self-client"], pins["dev-client"], ""),
+		Identities: identities(loop.String(), pins["self-client"], pins["dev-client"], pins["lab"]),
 		Relay:      hostcfg.Relay{CertDir: h.certDir},
 	}
 	if store == nil {
@@ -715,7 +718,9 @@ func TestRefusalCodes(t *testing.T) {
 			connect.CodeResourceExhausted, hostv1.RefusalCode_REFUSAL_CODE_NO_SPACE},
 		{errors.New("slot broke"), connect.CodeInternal, 0},
 	} {
+		h.vms.mu.Lock()
 		h.vms.createErr = tc.err
+		h.vms.mu.Unlock()
 		_, err := h.create(t, selfCl, "main", "k")
 		if code, rc := refusal(t, err); code != tc.code || rc != tc.rc {
 			t.Errorf("%v answers %v %v, want %v %v", tc.err, code, rc, tc.code, tc.rc)

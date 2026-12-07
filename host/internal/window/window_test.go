@@ -62,6 +62,9 @@ func TestNextWindow(t *testing.T) {
 	}
 }
 
+// maxIntDays is how many days after monday 7 December the next math.MaxInt weekday at 04:00 is
+var maxIntDays = (int(math.MaxInt%7)-int(time.Monday)+6)%7 + 1
+
 func TestNextWindowOutOfRange(t *testing.T) {
 	// Day counts modulo a week and At modulo a day, so Next always gives a time within a week
 	cases := []struct {
@@ -72,8 +75,8 @@ func TestNextWindowOutOfRange(t *testing.T) {
 		{Window{Day: time.Tuesday - 7, At: 4 * time.Hour}, at(8, 4, 0, 0)},
 		{Window{Day: time.Tuesday, At: 28 * time.Hour}, at(8, 4, 0, 0)},
 		{Window{Day: time.Tuesday, At: -20 * time.Hour}, at(8, 4, 0, 0)},
-		// math.MaxInt is a sunday, and only the modulo keeps its weekday sum from overflowing
-		{Window{Day: math.MaxInt, At: 4 * time.Hour}, at(13, 4, 0, 0)},
+		// only the modulo keeps math.MaxInt's weekday sum from overflowing, on 32 and 64 bits
+		{Window{Day: math.MaxInt, At: 4 * time.Hour}, at(7+maxIntDays, 4, 0, 0)},
 	}
 	now := at(7, 16, 0, 0)
 	for _, c := range cases {

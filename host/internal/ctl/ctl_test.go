@@ -377,3 +377,49 @@ func TestCommandsParse(t *testing.T) {
 		t.Errorf("certs put finds %q %q", c.Name, rest)
 	}
 }
+
+// TestServeRetriesATemporaryAcceptError serves on through a full fd table, ending on close
+func TestServeRetriesATemporaryAcceptError(t *testing.T) {
+	asUs(t)
+	var fails atomic.Int32
+	fails.Store(4)
+	old := accept
+	accept = func(ln *net.UnixListener) (*net.UnixConn, error) {
+		if fails.Add(-1) >= 0 {
+			return nil, &net.OpError{Op: "accept", Net: "unix",
+				Err: os.NewSyscallError("accept", syscall.EMFILE)}
+		}
+		return ln.AcceptUnix()
+	}
+	t.Cleanup(func() { accept = old })
+	path := filepath.Join(sockDir(t), "ctl.sock")
+	serving(t, path, rootUID, echo)
+	if resp, err := Call(path, Request{Cmd: "ping"}); err != nil || !resp.OK {
+		t.Fatalf("after four accept errors the socket answers %+v, %v", resp, err)
+	}
+	if n := fails.Load(); n >= 0 {
+		t.Errorf("%d accept errors were never met", n+1)
+	}
+}
+
+// TestServeEndsOnAnErrorThatStays returns an accept error no wait passes
+func TestServeEndsOnAnErrorThatStays(t *testing.T) {
+	asUs(t)
+	old := accept
+	accept = func(*net.UnixListener) (*net.UnixConn, error) {
+		return nil, &net.OpError{Op: "accept", Net: "unix",
+			Err: os.NewSyscallError("accept", syscall.EINVAL)}
+	}
+	t.Cleanup(func() { accept = old })
+	done := make(chan error, 1)
+	path := filepath.Join(sockDir(t), "c.sock")
+	go func() { done <- serve(context.Background(), path, echo, rootUID) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, syscall.EINVAL) {
+			t.Errorf("serve ended with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve retried an accept error that stays")
+	}
+}

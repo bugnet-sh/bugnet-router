@@ -223,6 +223,8 @@ func TestLoadRefusesBadValues(t *testing.T) {
 		{"mail_ports = [25, 465, 587]", "mail_ports = [25, 465, 25]", "network.mail_ports[2]"},
 		{`relay_addr = "62.210.129.131:443"`, `relay_addr = "62.210.129.131:7443"`,
 			"relay_addr must differ from api_addr"},
+		{`relay_addr = "62.210.129.131:443"`, `relay_addr = "62.210.129.131:07443"`,
+			"relay_addr must differ from api_addr"},
 	} {
 		_, err := Load(variant(t, c.old, c.new))
 		t.Logf("%q: %v", c.new, err)
