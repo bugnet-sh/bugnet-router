@@ -1154,8 +1154,8 @@ Payments, gateway, website:
 
 Self host, after a `ship-host.sh` run or a router ship that changes `[self]` (section 13):
 
-- [ ] `sudo bugnet-hostctl status` on the server prints `ok` first.
-- [ ] `check-host.sh` prints no `fail` line.
+- [ ] `sudo /opt/bugnet/host/current/bugnet-hostctl status` on the server prints `ok` first.
+- [ ] `sudo /opt/bugnet/host/current/deploy/host/check-host.sh` prints no `fail` line.
 - [ ] `/monitor` on the VPS shows no `self` line, and a `self` quote reads available.
 
 After:
@@ -1181,9 +1181,12 @@ Log in from the Mac. The admin user `bugnet` has sudo with no password, so `sudo
 ssh -i ~/.ssh/bugnet_sandbox bugnet@62.210.129.131
 ```
 
-Every `bugnet-hostctl` line below runs on the server, and every `bugnet-ops` line on the VPS.
-Placeholders: `<v>` a daemon version, `<image>` an image version such as `2026.12.1`, `<id>` a VM
-id (`vm-` and 20 hex).
+Every `bugnet-hostctl` line below runs on the server, and every `bugnet-ops` line on the VPS. The
+release keeps `bugnet-hostctl` at `/opt/bugnet/host/current/bugnet-hostctl`, and no script puts
+it on root's `PATH`, so the lines below give that full path. Placeholders: `<v>` a daemon version
+(`ship-host.sh` names it by the UTC minute and the router commit, such as
+`20261208-0412-0c5f667`), `<image>` an image version such as `2026.12.1`, `<id>` a VM id (`vm-`
+and 20 hex).
 
 | Part | Version |
 | --- | --- |
@@ -1207,12 +1210,14 @@ id (`vm-` and 20 hex).
 | `bugnet-watchdog.service` | | | Loads the board's watchdog driver at boot. `kernel.panic = 10` and `panic_on_oops = 1` reboot a hung or panicked host |
 | `chrony`, `smartd`, `unattended-upgrades` | | | Time, disk health into `/var/lib/bugnet-host/smart.log`, daily security updates |
 
-Each VM has its own systemd scope, `bugnet-vm-<...>.scope` in `bugnet-vms.slice`. It holds the
-VM's waiter (root only until it starts the jailer, then uid 202000 + N) and its Firecracker under
-the jailer (uid 200000 + N, chroot `/run/bugnet-host/jail/<id>/`). N is the VM's slot. The VM
-also has a network namespace `bn<N>` and a thin volume on `sdb`. Each agent call runs a short
-helper as uid 201000 + N in `/sys/fs/cgroup/bugnet-host-helpers`. Image pulls run as `bnimage`.
-List the scopes with `systemctl list-units 'bugnet-vm-*'`.
+Each VM runs in a slot N, whose build names it `bn<N>-<8 hex>` afresh before the VM exists. The
+slot's systemd scope, `bugnet-vm-<slot name>.scope` in `bugnet-vms.slice`, holds the VM's waiter
+(root only until it starts the jailer, then uid 202000 + N) and its Firecracker under the jailer
+(uid 200000 + N), chrooted in `/run/bugnet-host/jail/<slot name>/firecracker/<slot name>/root`.
+The VM's record names that folder in its `jail` field. The VM also has a network namespace
+`bn<N>` and a thin volume on `sdb`. Each agent call runs a short helper as uid 201000 + N in
+`/sys/fs/cgroup/bugnet-host-helpers`. Image pulls run as `bnimage`. List the scopes with
+`systemctl list-units 'bugnet-vm-*'`.
 
 From the internet the server answers TCP 22 (admin SSH, keys only), DHCP and rate-limited ping.
 TCP 7443 and 443 answer only `62.72.21.74` and live `dev_sources` entries (13.8). Every VM's
@@ -1220,7 +1225,7 @@ traffic leaves from `62.210.129.131`, each slot with a source port block of its 
 
 | Path | Holds |
 | --- | --- |
-| `/opt/bugnet/host/<v>/` | `bugnet-host`, `bugnet-hostctl`, `firecracker`, `jailer`, `vmlinux`, `SHA256SUMS`. `current` links the live version; the previous one stays for a rollback |
+| `/opt/bugnet/host/<v>/` | `bugnet-host`, `bugnet-hostctl`, `firecracker`, `jailer`, `vmlinux`, `SHA256SUMS`, `COMMITS`, and the release's own `deploy/host` and `deploy/vps/config/mining-pools.txt`. `current` links the live version and `previous` the one before, for a rollback |
 | `/etc/bugnet-host/host.toml` | Settings, installed from `deploy/host/host.toml` by `ship-host.sh`, never edited by hand |
 | `/etc/bugnet-host/host.env` | Secrets only, never printed: `BUGNET_HOST_PING_URL`, `BUGNET_HOST_FAIL_URL`, and `BUGNET_IMAGE_TOKEN` (a token that can only read packages) if the self base is a private package |
 | `/etc/bugnet-host/mining-pools.txt`, `/etc/bugnet-host/nftables/` | The mining-pool ranges every slot drops; the host table |
@@ -1237,7 +1242,7 @@ in `router.env`; the relay's public pair in `/var/lib/bugnet-certs/self-h1/`. Th
 Read the state of the server at any time:
 
 ```sh
-sudo bugnet-hostctl status
+sudo /opt/bugnet/host/current/bugnet-hostctl status
 ```
 
 It prints `ok` first when no problem line stands, then `version <v> boot <id>`, `taking creates`
@@ -1251,22 +1256,34 @@ each as `problem: <line>` instead of `ok`, and exits 1 (13.9).
 `deploy/host/ship-host.sh` ships the daemon, its settings and its pinned binaries. Like `ship.sh`,
 production ships run from `lanes/c1/router` on `deploy/prod`.
 
-1. **Before.** As 5.1: no filming freeze, a clean tree, `deploy/prod` pushed. On the server,
-   `sudo bugnet-hostctl status` should print `ok`. The ship waits for `ok` after its restart, so a
-   problem line that stands for days keeps it from finishing: a pending reboot (13.5), a newer
-   Firecracker release (13.4), a live dev entry (13.8) or a certificate line (13.7). Clear those
-   first, or ship in the hour after a patch window.
-2. **Dry run.** It prints each step and changes nothing:
+1. **Before.** As 5.1: no filming freeze, a clean tree, `deploy/prod` pushed. The script refuses
+   a router, proto or run checkout with uncommitted changes or untracked files that would ship,
+   and a router off `deploy/prod` unless `--allow-branch` is given. On the server,
+   `sudo /opt/bugnet/host/current/bugnet-hostctl status` should print `ok`. After its restart the
+   ship waits for `ok`, but a problem line the old core already had, such as `reboot required`
+   (13.5) or a newer Firecracker release (13.4), does not hold it. A line that is new does. Four
+   lines always hold it, even when the old core had them, so clear them first:
+   `certificate unreadable: ...`, `Firecracker release check unreadable: ...`,
+   `fc-shipped unreadable: ...` and `Firecracker v<a> runs, v<b> is shipped` (13.9).
+2. **Dry run.** It prints each step, reads the server over SSH as root and changes nothing:
 
    ```sh
    deploy/host/ship-host.sh --dry-run
    ```
 
-   The steps, in order: build `bugnet-host` and `bugnet-hostctl` for linux/amd64, copy over admin
-   SSH to `/opt/bugnet/host/<v>/` with Firecracker, the jailer and the guest kernel of
-   `deploy/host/pins.conf`, check `SHA256SUMS` there, switch `current`, cordon, wait for creates
-   in flight (at most `ready_timeout`, 60 s), restart the core, the relay and the log drain, wait
-   for `status` to read `ok`, uncordon.
+   The steps, in order: check the server (`current`, the core unit, the API's keys, the relay's
+   `gate.pem`, the two heartbeat lines of `host.env`, a release name not used yet) and say so
+   when the Firecracker version changes; build `bugnet-host` and `bugnet-hostctl` for
+   linux/amd64 with `CGO_ENABLED=0`; take Firecracker, the jailer and the guest kernel of
+   `deploy/host/pins.conf`, each checked against its pin; copy them with the committed
+   `deploy/host` and mining list over admin SSH to `/opt/bugnet/host/<v>/` and check
+   `SHA256SUMS` there; point `current` at it and `previous` at the old one; install `host.toml`,
+   the mining list and every unit of `deploy/host/systemd`; read the core's problem lines and
+   cordon, cordon it, and wait while a create is in flight (at most the router's
+   `ready_timeout`, 60 s); restart the core, the relay and the log drain; cordon the new core at
+   once, with the old cordon's reason if it had one; write `fc-shipped`; enable the patch window,
+   heartbeat and release check timers; wait up to 180 s for `status` to read `ok`; uncordon,
+   unless the old core was cordoned.
 3. **Ship.**
 
    ```sh
@@ -1274,16 +1291,29 @@ production ships run from `lanes/c1/router` on `deploy/prod`.
    ```
 
    VMs keep running through the restart. An Exec stream in flight breaks, and the router
-   reattaches to the job within about 30 s. The core writes the shipped Firecracker version to
-   `/var/lib/bugnet-host/fc-shipped` once it runs again. When that version differs from the one
-   before, the script says every template goes not ready: follow 13.4's Firecracker steps. The
-   printed lines and a ship's length: `<after Task 32b>`.
-4. **Check.** `sudo bugnet-hostctl status` prints `ok`, and `check-host.sh` prints no `fail`
-   (`<after Task 32a>`: where the ship puts `check-host.sh` on the server). On the VPS,
-   `curl -s http://127.0.0.1:8081/monitor` shows no `self` line.
+   reattaches to the job within about 30 s. The ship writes the shipped Firecracker version to
+   `/var/lib/bugnet-host/fc-shipped` after the core's restart. When that version differs from
+   the one before, the script says every template goes not ready: follow 13.4's Firecracker
+   steps. The ship does not wait on those `template missing` lines. It prints the status it
+   waited for and ends with
+   `ship-host.sh: /opt/bugnet/host/current names <v>, Firecracker <version>`. A ship's length:
+   `<after Task 32b>`.
+
+   If `status` does not read `ok` within 180 s, the script prints the lines that hold it and
+   stops, and the core stays cordoned `ship-host status not ok`. Fix those lines, check
+   `status`, then `sudo /opt/bugnet/host/current/bugnet-hostctl uncordon`, or roll back.
+4. **Check.** `status` prints `ok`, and the release's own check prints no `fail`:
+
+   ```sh
+   sudo /opt/bugnet/host/current/deploy/host/check-host.sh
+   ```
+
+   On the VPS, `curl -s http://127.0.0.1:8081/monitor` shows no `self` line.
 
 Roll back to the previous version the same way, with a cordon, a wait, the restart and the
-status check:
+status check. It builds and copies nothing: it checks the previous release's sums, swaps
+`current` and `previous`, and installs that release's settings and units. A unit only the newer
+release had stays installed:
 
 ```sh
 deploy/host/ship-host.sh --rollback
@@ -1296,11 +1326,15 @@ image version, if it is not retired yet, or a new build (13.4). So retire the ol
 only after a new Firecracker has served a day.
 
 Settings: a change to `deploy/host/host.toml` is a commit and a ship, never an edit on the
-server. The three `host.env` lines also go through `ship-host.sh` (`<after Task 32a>`: where the
-script reads them from). Router-side changes ship with `ship.sh` (section 5).
+server. The `host.env` lines also go through the ship: `--env FILE` names a private file on the
+Mac with `NAME=value` lines, which replace those names' lines in `/etc/bugnet-host/host.env` and
+keep the others. It takes `BUGNET_HOST_PING_URL`, `BUGNET_HOST_FAIL_URL` and
+`BUGNET_IMAGE_TOKEN` alone. The script never prints a value. Router-side changes ship with
+`ship.sh` (section 5).
 
-An operator cordon and an operator `drain-by` live in the core's memory alone. A ship or a core
-restart drops both, so set them again afterwards if they must hold.
+An operator cordon lives in the core's memory alone. A ship keeps it: the new core is cordoned
+again with the old reason and stays cordoned after the ship. A restart of the core by hand drops
+it. An operator `drain-by` is dropped by both, so set it again afterwards if it must hold.
 
 ### 13.3 Router rollbacks while `self` has sandboxes
 
@@ -1370,10 +1404,13 @@ then uploads the runner over the VPS link (about 10 MB), so rebuild soon after a
 4. Run the image rows: `scripts/live-test.sh --suite image self`, IMG1 to IMG10 (spec 4.4), with a
    dev entry for the Mac (13.8).
 5. In `config/router.toml` set `[images.self] version = "<image>"`. While `[images] accept` is set
-   (stages 1 to 3), put `<image>` at its front too, or `self` is kept out of every start. Commit
-   the settings and the record, and ship (5.3).
+   (stages 1 and 2), put `<image>` at its front too, or `self` is kept out of every start. From
+   stage 3 `accept` is empty and `exempt` is `["local"]`: leave both so, since a version added
+   to an empty `accept` keeps every other provider's image version out. Commit the settings and
+   the record, and ship (5.3).
 6. VMs of the old version keep mapping its templates until they end, up to 24 hours 7 minutes.
-   After that, retire it. The command refuses while a VM of the version lives:
+   Until it is retired, its templates' bytes also come off the sandbox budget (13.10). Retire
+   it once its VMs have ended. The command refuses while a VM of the version lives:
 
    ```sh
    scripts/image.sh retire self --version <old image>
@@ -1399,7 +1436,7 @@ new version's templates are built and the router names them. Keep that gap to mi
    (13.5) ends those VMs:
 
    ```sh
-   sudo bugnet-hostctl fc-security <version>   # such as 1.18.1
+   sudo /opt/bugnet/host/current/bugnet-hostctl fc-security <version>   # such as 1.18.1
    ```
 
    For a VM escape, end them at once with `window now` (13.5).
@@ -1419,18 +1456,21 @@ the window with no person needed (spec 8.5, decision 12.6 c):
    refuses a create that would outlive it. So in a week with a fix the windows on sale shrink
    through Monday.
 3. At 04:00 UTC `bugnet-host-window.service` runs `bugnet-hostctl window run`. The core cordons
-   with the reason `window`. The router's `self_window` job sees that reason and ends each ready
-   `self` placement as an `operator` end that refunds its unused time, 8 at a time each minute.
-   The core waits up to 10 minutes for production VMs to end, then reboots.
+   with the reason `window`. The router's `self_window` job, which runs each minute, sees that
+   reason and ends each ready `self` placement as an `operator` end that refunds its unused time.
+   One run ends them all, 8 at the same time, within its 150 s; what it cannot end, the next run
+   ends. The core waits up to 10 minutes for production VMs to end, then reboots.
 4. After the boot, recovery ends any VM still recorded as `host_reboot`, an outage refund. The
    templates load and admission opens. The cordon and `drain_by` are gone, since the window's
-   state lives on a tmpfs.
+   state lives on a tmpfs. The reboot stops both heartbeats (13.9) until the core reads well
+   again. Whether that pages depends on the outside check's grace, which is set to cover a
+   window's reboot: `<after Task 37>`.
 
 Check a window afterwards:
 
 ```sh
 journalctl -u bugnet-host-window -o cat -n 20
-sudo bugnet-hostctl status
+sudo /opt/bugnet/host/current/bugnet-hostctl status
 ```
 
 - If another cordon stands at the window (an operator's, an escape, the host table), the reason
@@ -1443,7 +1483,7 @@ sudo bugnet-hostctl status
   missed window from one minute past its time, as soon as the core runs. A window missed while
   the whole server was down never runs at boot (the timer has no `Persistent` line): that boot
   already ended every VM, as the window would have.
-- `sudo bugnet-hostctl uncordon` calls off a window that waits, and clears a `drain_by` that has
+- `uncordon` calls off a window that waits, and clears a `drain_by` that has
   passed. It also lifts the operator's, an escape's and a healed disk's cordons, so use it
   knowingly.
 
@@ -1451,7 +1491,7 @@ sudo bugnet-hostctl status
 pending or not, and live sandboxes end with refunds of their unused time:
 
 ```sh
-sudo bugnet-hostctl window now
+sudo /opt/bugnet/host/current/bugnet-hostctl window now
 ```
 
 It prints `cordoned for the window, waiting up to 10m0s for production VMs`, then
@@ -1462,8 +1502,8 @@ past it, then cordon at the time. A `drain_by` in the past is ignored, and a shi
 (13.2):
 
 ```sh
-sudo bugnet-hostctl drain-by 2026-12-15T09:00:00Z
-sudo bugnet-hostctl drain-by clear
+sudo /opt/bugnet/host/current/bugnet-hostctl drain-by 2026-12-15T09:00:00Z
+sudo /opt/bugnet/host/current/bugnet-hostctl drain-by clear
 ```
 
 ### 13.6 Rebuild from scratch
@@ -1471,13 +1511,15 @@ sudo bugnet-hostctl drain-by clear
 The server holds no money state and nothing a user keeps, so it has no backup. A dead disk
 (`disk_failed`, there is no RAID), a reinstall or a new server is rebuilt from git, the image
 record, the CA on the Mac and the `host.env` lines. Every VM is lost; the router reads each one
-gone and refunds it as Bugnet's own outage. The time a rebuild takes: `<after Task 32b>`.
+gone and refunds it as Bugnet's own outage.
 
 1. **Founder.** Reinstall Ubuntu 22.04 from OneProvider's panel, or have the disk replaced, with
    the admin user `bugnet`, the Mac's key `~/.ssh/bugnet_sandbox.pub` and passwordless sudo. A new
-   address also needs a new `h1.hosts.bugnet.sh` A record and a code change everywhere
-   `62.210.129.131` is written (`deploy/host/host.toml`, the relay socket unit,
-   `deploy/host/bugnet_host.nft`, `[self] addr` in `config/router.toml`).
+   address also needs a new `h1.hosts.bugnet.sh` A record and a code change at every place the
+   router names `62.210.129.131`. `git grep -n 62.210.129.131` in `router` lists them: the
+   daemon's `host.toml`, host table and units, `host/internal/netslot/rules.go`, the default SSH
+   destinations of `ship-host.sh`, `image.sh` and `host-test.sh`, `[self] addr` in
+   `config/router.toml`, and their tests.
 2. **Copy the setup scripts** from the Mac, in `lanes/c1/router`. `COPYFILE_DISABLE=1` and the two
    flags keep macOS's `._` files out (11.3):
 
@@ -1505,9 +1547,9 @@ gone and refunds it as Bugnet's own outage. The time a rebuild takes: `<after Ta
 
    When it prints `reboot then, linux-generic-hwe-22.04 is installed`, reboot
    (`sudo systemctl reboot`), log in again and run `sudo ./setup-host.sh` once more. Then
-   `sudo ./check-host.sh` prints `ok` for every item but `skip units` and `skip pool`.
-   `--lab` is never used on a production server. Install `jq` too, which 13.11 to 13.13 use:
-   `sudo apt-get install -y jq`.
+   `sudo ./check-host.sh` prints `ok` or `skip` for every item: the pool, the daemon's units and
+   folders and the blackhole route read `skip` until the first ship. `--lab` is never used on a
+   production server. Install `jq` too, which 13.11 to 13.13 use: `sudo apt-get install -y jq`.
 4. **New certificates**, on the Mac (13.7). The server's old key is gone with it:
 
    ```sh
@@ -1515,31 +1557,60 @@ gone and refunds it as Bugnet's own outage. The time a rebuild takes: `<after Ta
    ```
 
    Put the printed `cert_sha256.self-client=` and `cert_sha256.dev-client=` values into the
-   identities' `cert_sha256` in `deploy/host/host.toml`, and commit. The API serves no TCP while a
-   network identity has no pin.
-5. **First ship**, from the Mac. It copies the daemon, switches `current`, makes the thin pool on
-   `sdb` with `setup-host.sh --pool` before the core's first start, enables and starts the units,
-   and waits for `status` to read `ok`. It takes the `server/` folder of step 4
-   (`<after Task 32a>`: the argument that names it; `<after Task 32b>`: the pool's devices):
+   identities' `cert_sha256` in `deploy/host/host.toml`, and commit. A ship refuses a
+   `host.toml` with a TCP identity and no pin, whose core would serve no TCP.
+5. **The relay's pair and the `host.env` lines**, on the Mac, each in a private folder. The
+   relay's pair is the one `bugnet-certs` keeps on the VPS. Its key passes only through the pipe:
 
    ```sh
-   deploy/host/ship-host.sh --first
+   install -d -m 0700 ~/bugnet-host-<date> ~/bugnet-host-<date>/relay
+   ssh -p 2222 <admin>@62.72.21.74 \
+       'sudo tar -C /var/lib/bugnet-certs/self-h1 -cf - fullchain.pem key.pem' |
+       tar -C ~/bugnet-host-<date>/relay -xf -
    ```
 
-   `status` reads `ok` only once the relay has its certificate (step 6).
-6. **The relay's certificate.** Put the pair by hand (13.7), since the router does not reach the
-   new server yet.
-7. **The router's pair.** Install the `vps/` folder of step 4 with `deploy.sh mtls-host` and deploy
-   the current version again (13.7).
-8. **Templates**, for the version `[images.self] version` names:
+   Write `~/bugnet-host-<date>/host.env`, one `NAME=value` a line: `BUGNET_HOST_PING_URL` and
+   `BUGNET_HOST_FAIL_URL` from the outside heartbeat check (both needed), and
+   `BUGNET_IMAGE_TOKEN` only while the self base is a private package.
+6. **First ship**, from the Mac, in `lanes/c1/router` on `deploy/prod` with step 4's pins:
+
+   ```sh
+   deploy/host/ship-host.sh --dry-run --first --keys ~/bugnet-host-mtls-<date>/server \
+       --env ~/bugnet-host-<date>/host.env --relay ~/bugnet-host-<date>/relay
+   deploy/host/ship-host.sh --first --keys ~/bugnet-host-mtls-<date>/server \
+       --env ~/bugnet-host-<date>/host.env --relay ~/bugnet-host-<date>/relay
+   ```
+
+   It refuses before any change without the server pair, the relay's pair or the two heartbeat
+   lines. It copies the release, installs the API's pair, `host.env` and the units, and makes
+   the thin pool with the release's `setup-host.sh --pool`. That step lays two GPT partitions on
+   `sdb`, `bugnet-thin-meta` (1 GiB) and `bugnet-thin-data`, and refuses a disk that holds swap,
+   an LVM or RAID volume, or a mount with files in it. It then starts the units and timers,
+   reads Firecracker's newest release once, writes `fc-shipped`, gives the core the relay's pair
+   with `certs put`, and waits up to 180 s for `status` to read `ok`. On a first ship every
+   problem line holds it. If one stands,
+   such as `reboot required` or `clock unsynced`, the core stays cordoned
+   `ship-host status not ok`: fix the line, check `status`, then
+   `sudo /opt/bugnet/host/current/bugnet-hostctl uncordon`. A `--first` that stopped before the
+   core started runs again under a new version name. Once the core has started, `--first`
+   refuses, and later ships are plain ones.
+
+   Then delete the Mac's copies of `host-server-key.pem` and the relay's `key.pem`, as the script
+   says.
+7. **Templates**, for the version `[images.self] version` names (13.4):
 
    ```sh
    scripts/image.sh build self --channel prod --version <image>
    scripts/image.sh check self --channel prod --version <image>
    ```
 
-9. **Check.** `sudo bugnet-hostctl status` prints `ok`, `check-host.sh` prints no `fail`,
-   `/monitor` shows no `self` line, and a `self` quote reads available.
+8. **The router's pair.** Install the `vps/` folder of step 4 with `deploy.sh mtls-host` and deploy
+   the current version again (13.7 steps 3 and 5). The router reaches the server from then on.
+   Doing it after step 7 keeps the core from raising `template missing` for the router's version.
+9. **Check.** `sudo /opt/bugnet/host/current/bugnet-hostctl status` prints `ok`,
+   `sudo /opt/bugnet/host/current/deploy/host/check-host.sh` prints no `fail`, `/monitor` shows
+   no `self` line, and a `self` quote reads available. A rebuild from scratch takes
+   `<after Task 32b>`.
 
 ### 13.7 Certificates: push and rotation by pin
 
@@ -1549,8 +1620,13 @@ Let's Encrypt by DNS-01, as a `remote` name in `names.toml` (cert `self-h1`), in
 `self_cert_push` job sends `fullchain.pem` and `key.pem` to the daemon at its start and every 24
 hours. The core writes them as `/var/lib/bugnet-host/relay/gate.pem`, and the relay reloads it.
 
-- Read the dates on the server: `sudo bugnet-hostctl certs` prints a line for `api`, `client-ca`
-  and `relay`, each `until <time>`.
+- Read the dates on the server. It prints a line for `api`, `client-ca` and `relay`, each
+  `until <time>`:
+
+  ```sh
+  sudo /opt/bugnet/host/current/bugnet-hostctl certs
+  ```
+
 - Push now: `sudo systemctl restart router-worker` on the VPS. The job runs at the start.
 - Read what the relay serves, from the VPS, since 443 admits only it:
 
@@ -1559,11 +1635,11 @@ hours. The core writes them as `/var/lib/bugnet-host/relay/gate.pem`, and the re
       2>/dev/null | openssl x509 -noout -enddate
   ```
 
-- By hand, when the router does not call the server yet (a first install or a rebuild). From the
-  Mac, the key passes only through a pipe:
+- By hand, when the router cannot push. A first ship takes the pair with `--relay` instead
+  (13.6), and any ship can. From the Mac, the key passes only through a pipe:
 
   ```sh
-  ssh -p 2222 bugnet@62.72.21.74 \
+  ssh -p 2222 <admin>@62.72.21.74 \
       'sudo tar -C /var/lib/bugnet-certs/self-h1 -cf - fullchain.pem key.pem' |
       ssh -i ~/.ssh/bugnet_sandbox bugnet@62.210.129.131 'sudo install -d -m 0700 \
       /root/relay-pair && sudo tar --no-same-owner -C /root/relay-pair -xf -'
@@ -1572,7 +1648,8 @@ hours. The core writes them as `/var/lib/bugnet-host/relay/gate.pem`, and the re
   Then on the server. `certs put` reads only regular files that root owns:
 
   ```sh
-  sudo bugnet-hostctl certs put /root/relay-pair/fullchain.pem /root/relay-pair/key.pem
+  sudo /opt/bugnet/host/current/bugnet-hostctl certs put /root/relay-pair/fullchain.pem \
+      /root/relay-pair/key.pem
   sudo rm -rf /root/relay-pair
   ```
 
@@ -1596,10 +1673,15 @@ old pair, so `self` sells nothing between steps 4 and 5. Do them back to back:
 
 2. Put the new `self-client` and `dev-client` pins into `deploy/host/host.toml`, and commit.
 3. Copy the `vps/` folder to the VPS: `scp -P 2222 -r ~/bugnet-host-mtls-<date>/vps
-   bugnet@62.72.21.74:self-mtls`.
-4. Ship the daemon with the new pins and the `server/` folder (13.2; `<after Task 32a>`: the
-   argument that names the folder). The old `self-client` stops working now: quotes show `self`
-   unavailable, and `/monitor` shows `self host not reached for <n> s`.
+   <admin>@62.72.21.74:self-mtls`.
+4. Ship the daemon with the new pins and the `server/` folder (13.2), then delete the Mac's
+   `host-server-key.pem`, as the script says. The old `self-client` stops working now: quotes
+   show `self` unavailable, and `/monitor` shows `self host not reached for <n> s`.
+
+   ```sh
+   deploy/host/ship-host.sh --keys ~/bugnet-host-mtls-<date>/server
+   ```
+
 5. On the VPS, install the router's new pair and deploy the current version again, since
    `router-api` and `router-worker` read it at their start (deploy README "First deploy"):
 
@@ -1608,7 +1690,7 @@ old pair, so `self` sells nothing between steps 4 and 5. Do them back to back:
    cd ~/bugnet-deploy/<current> && sudo ./deploy.sh <current> ./bin
    ```
 
-6. Check: `/monitor` has no `self` line, `sudo bugnet-hostctl certs` shows the new `api` date.
+6. Check: `/monitor` has no `self` line, and `certs` on the server shows the new `api` date.
    Delete every file a `delete_once_copied=` line named. The `dev/` folder stays on the Mac for
    the live tests.
 
@@ -1619,7 +1701,7 @@ table admits 7443 and 443 only from the VPS and from `dev_sources` entries, each
 end. Open one for the Mac's public IPv4 address, for 1 minute to 24 hours:
 
 ```sh
-sudo bugnet-hostctl allow <the Mac's IPv4> --for 2h
+sudo /opt/bugnet/host/current/bugnet-hostctl allow <the Mac's IPv4> --for 2h
 ```
 
 It prints `dev_sources <address> until <time>`.
@@ -1627,7 +1709,6 @@ It prints `dev_sources <address> until <time>`.
 - While an entry lives, `status` shows `problem: dev_sources entries live: <n>` and the heartbeat
   pages. That page is the record that a dev door is open. Give an entry the shortest time that
   works: there is no command to end one early.
-- A ship waits for `status` to read `ok`, so let entries end before a ship.
 - A ship or a core restart forgets the entries the core knew, while the host table keeps them
   until their end. Run `allow` again after one.
 - The dev pair stays on the Mac (`dev/` of `mtls init --host`). `dev-up.sh`, `live-test.sh` and
@@ -1640,11 +1721,12 @@ It prints `dev_sources <address> until <time>`.
 
 The core keeps a list of problem lines. Three places show them:
 
-- `sudo bugnet-hostctl status` on the server, each as `problem: <line>`.
+- `status` on the server, each as `problem: <line>`.
 - The outside heartbeat. Each minute `bugnet-host-ping.timer` sends an ok ping when no line
   stands, else a fail ping that carries the lines (escaped, at most 10 KiB a ping). A new line
-  gets an ok ping just before its fail ping, so the change pages. A ping missed for 5 minutes
-  pages too, so a dead server pages. `router-worker` sends its own ping to `SELF_HEARTBEAT_URL`
+  gets an ok ping just before its fail ping, so the change pages. A ping missed for longer than
+  the outside check's grace pages too, so a dead server pages (the grace: `<after Task 37>`).
+  `router-worker` sends its own ping to `SELF_HEARTBEAT_URL`
   after each good reading of the daemon, so a daemon that is down, cordoned for anything but its
   window, or more than 2 s out of step with the VPS clock stops that ping and pages.
 - `/monitor` on the VPS (`curl -s http://127.0.0.1:8081/monitor`) shows each line as
@@ -1656,7 +1738,7 @@ The core keeps a list of problem lines. Three places show them:
 | --- | --- | --- |
 | `cordoned: <reasons>` | No create is taken. Reasons: an operator's text (`operator` when none was given), `window`, `recovery has not finished`, `host table missing or changed: ...`, `disk failed: ...`, `the thin pool is full`, `escape suspected`, `the Firecracker version is unread, ...`, or a recovery hold's error | Read the reason; the other lines name the cause. `uncordon` lifts only the operator's, the window's, an escape's and a healed disk's |
 | `escape suspected: VM <id>: <cause>` | A VM's socket peer was not its own Firecracker. The core ended that VM as `vmm_crash` and cordoned | Treat as an incident. Tell the founder, keep the cordon, read the VM's record and `logs/<id>`, and uncordon only once the cause is known |
-| `host table missing or changed` (in the cordon) | `inet bugnet_host` does not read back by its hash | `sudo ./check-host.sh host-table nftables`. Rules change only through `setup-host.sh` (ruling R4) |
+| `host table missing or changed` (in the cordon) | `inet bugnet_host` does not read back by its hash | `sudo /opt/bugnet/host/current/deploy/host/check-host.sh host-table nftables`. Rules change only through `setup-host.sh` (ruling R4) |
 | `disk error: ...`, `disk failed` (in the cordon) | The thin pool reads failed or read-only, or the kernel logged an I/O error on a pool disk. Every VM ended `disk_failed`, an outage refund | `sudo smartctl -a /dev/sdb`, then a disk swap and a rebuild (13.6) |
 | `thin pool over 80%: data <n>%, metadata <n>%` | The sandboxes' disk fills. At 100% the core cordons | Retire old image versions (13.4). Many large live VMs are the other cause |
 | `SMART warning: ...` | `smartd` saw a disk warning | Plan a disk swap with OneProvider before it fails |
@@ -1667,7 +1749,7 @@ The core keeps a list of problem lines. Three places show them:
 | `starts held for CPU pressure since <time>` | New starts have waited on CPU pressure (over 40% for 30 s, until under 25%) for more than 10 minutes | Nothing at once; the weekly look counts it |
 | `VM <id> cut by the detector: <reason>` | The abuse detector cut a VM's network and ended it (`abuse_scan`, `abuse_flood`, `abuse_mining`, `abuse_spoof`). The router struck its payers | Look it up as 13.12 does, in case a complaint follows |
 | `template missing: <image> <size>` | The version the router asks for has no ready template of that size | Build it (13.4). After a Firecracker ship, every size reads missing until then |
-| `certificate api expires <time>`, `certificate relay expires <time>`, `certificate unreadable: ...` | A pair ends within 30 days, or a file does not read | 13.7. The relay line before the first push is expected |
+| `certificate api expires <time>`, `certificate relay expires <time>`, `certificate unreadable: ...` | A pair ends within 30 days, or a file does not read. While one file does not read, no expiry line shows for the others | 13.7 |
 | `Firecracker v<new> is out, v<old> is shipped` | The weekly release check saw a newer Firecracker | Read its release notes. A security fix: 13.4's Firecracker steps |
 | `Firecracker v<a> runs, v<b> is shipped` | The core runs an older binary than the shipped one | Ship again (13.2) |
 | `Firecracker v<v> is a security fix, VMs live on an older one: <n>` | A `fc-security` mark holds a window pending | Nothing; the window ends them (13.5) |
@@ -1686,8 +1768,9 @@ decides whether a start fits. Its settings are `[admission]` in `deploy/host/hos
 | --- | --- | --- |
 | `memory` | `touched` | Memory counted as sandboxes use it |
 | `share_template` | `true` | VMs of a size share the template's untouched pages, copy on write (12.2 c). `false` gives each VM a private copy (12.2 b) |
-| `host_floor_mib`, `template_budget_mib` | 2048, 1280 | Kept back for the host and the templates. With 15,963 MiB of memory the sandbox budget is 12,635 MiB |
-| `start_line_percent` | 85 | New starts stop once real use plus the new VM's charge passes 85% of the budget, 10,739 MiB |
+| `host_floor_mib` | 2048 | Kept back for the host |
+| `template_budget_mib` | 1280 | The most of the templates' page cache that the cache cgroup keeps (`memory.min`) and that free memory leaves out |
+| `start_line_percent` | 85 | New starts stop once real use plus the new VM's charge passes 85% of the budget |
 | `start_charge_mib` | 64 | A new VM's charge until its first reading |
 | `overhead_base_mib`, `overhead_divisor` | 40, 256 | A VM's `memory.max` is its size plus 40 MiB plus 1 MiB per 256 MiB |
 | `reclaim_below_mib` | 1024 | Free memory under this starts a reclaim |
@@ -1696,8 +1779,12 @@ decides whether a start fits. Its settings are `[admission]` in `deploy/host/hos
 | `max_vms` | 512 | The count cap of slots, uids and source port blocks |
 | `origin_cache_mib` | 2048 | Base image cache the host keeps while memory allows |
 
-A VM's real use is its cgroup's memory less its clean page cache, plus pages still being written.
-Free memory, for the floor and the reclaim, is `MemAvailable` less the templates' protected cache.
+The sandbox budget is the server's memory, 15,963 MiB, less `host_floor_mib`, less the bytes of
+every template on disk, every image version not yet retired included. With 1,280 MiB of
+templates it is 12,635 MiB, and the start line 10,739 MiB. An image version kept past its use
+shrinks both, so retire it (13.4). A VM's real use is its cgroup's memory less its clean page
+cache, plus pages still being written. Free memory, for the floor and the reclaim, is
+`MemAvailable` less the templates' cache, at most `template_budget_mib`.
 Creates, `dev` and `lab` VMs, canaries and template builders all come from the same budget.
 
 **What a reclaim means.** When free memory falls under 1,024 MiB, the core ends one VM every 2 s,
@@ -1723,25 +1810,27 @@ The server is production and lab both (founder decision 3, 2026-12-01). Since st
   VM lives 1 hour. Lab creates need an uncordoned server, and `template check` shares the 2 VMs:
 
   ```sh
-  sudo bugnet-hostctl lab create --size 2x2              # prints the id, the version, the end
-  sudo bugnet-hostctl lab exec <id> -- uname -a          # stdout, then exit <code>
-  sudo bugnet-hostctl lab destroy <id>
+  sudo /opt/bugnet/host/current/bugnet-hostctl lab create --size 2x2
+  sudo /opt/bugnet/host/current/bugnet-hostctl lab exec <id> -- uname -a
+  sudo /opt/bugnet/host/current/bugnet-hostctl lab destroy <id>
   ```
 
-  `lab create` takes `--version <image>` for a version other than the newest ready one. `lab
-  exec` runs one argv with no shell, for at most 10 minutes, and prints at most 1 MiB.
+  `lab create` prints the id, the version and the end, and takes `--version <image>` for a
+  version other than the newest ready one. `lab exec` runs one argv with no shell, for at most 10
+  minutes, prints at most 1 MiB of stdout, then `exit <code>`.
 - Work that changes the whole host runs only while it is cordoned with no live production VM: a
   kernel or sysctl change, a manual restart of the core, any raw Firecracker run. Cordon, then wait
   for production VMs to end or end them through the router:
 
   ```sh
-  sudo bugnet-hostctl cordon --reason 'host work'
-  sudo sh -c "jq -s '[.[] | select(.deployment == \"main\" and .state != \"gone\")] | length' \
-      /var/lib/bugnet-host/vms/*.json"
+  sudo /opt/bugnet/host/current/bugnet-hostctl cordon --reason 'host work'
+  sudo find /var/lib/bugnet-host/vms -maxdepth 1 -name '*.json' -exec cat {} + |
+      jq -s '[.[] | select(.deployment == "main" and .state != "gone")] | length'
   ```
 
   A cordon other than the window stops `router-worker`'s heartbeat, so the outside check pages
-  after 5 minutes: that is expected. A ship drops the cordon (13.2).
+  once its grace passes (`<after Task 37>`): that is expected. A ship keeps the cordon, but a
+  restart of the core by hand drops it, so cordon again after one if the work goes on (13.2).
 - `bugnet` stays out of the `kvm` and `lxd` groups, and `/opt/lab/bin` stays removed
   (`setup-host.sh --after-lab` ran on 2026-12-04). `setup-host.sh --lab` is never run again: once
   the daemon is shipped, `check-host.sh` fails while the lab is open.
@@ -1756,14 +1845,18 @@ The server is production and lab both (founder decision 3, 2026-12-01). Since st
 Every VM leaves from `62.210.129.131`, so a complaint about a sandbox reaches OneProvider and then
 Bugnet. A complaint gives a time and a source port, and the port names the VM. Slot N owns the
 108 source ports from `10000 + 108 x N` (at `max_vms` 512). A port under 10000 is the host's own
-traffic, not a sandbox's.
+traffic, not a sandbox's. The host's own connections (updates, time, the heartbeat, image pulls)
+also take ports from 32768 to 60999, its ephemeral range, which lies inside the blocks of slots
+210 to 472. So for a port there, check the destination too: an Ubuntu mirror, a time server, the
+heartbeat service, GHCR or GitHub points at the host itself, and `whois` would still name the VM
+in that slot.
 
 1. **Read the complaint.** Note the time in UTC, the source port, the destination and what was
    seen. The source address must be `62.210.129.131`.
 2. **Name the VM**, on the server, with the time in RFC 3339:
 
    ```sh
-   sudo bugnet-hostctl whois <port> 2026-12-08T03:12:45Z
+   sudo /opt/bugnet/host/current/bugnet-hostctl whois <port> 2026-12-08T03:12:45Z
    ```
 
    It prints the VM id, or `no VM held port <port> at <time>`. A record stays 24 hours after its
@@ -1799,23 +1892,25 @@ traffic, not a sandbox's.
      `abuse_spoof`): the router classed it through `abuse.self_abuse`, `control_lost` today, so
      no refund and a strike on each payer. A second strike in 24 hours blocks the wallet for a
      week. Nothing more is needed unless the complaint shows abuse worth a block now.
-   - It still runs, or the complaint shows clear abuse: end it as `abuse`, which refunds nothing,
-     blocks every payer for `abuse_block_for` and, with `stop_live_on_abuse`, ends their other
-     live placements. On an ended placement it blocks the payers and keeps the money as it was:
+   - The complaint shows abuse, whether it still runs or has ended: end it as `abuse`, which
+     refunds nothing, blocks every payer for `abuse_block_for` and, with `stop_live_on_abuse`,
+     ends their other live placements. On an ended placement it blocks the payers and keeps the
+     money as it was:
 
      ```sh
      sudo bugnet-ops abuse end <placement id> --note '<complaint id>: <what was seen>'
      ```
 
-   - It looks like a mistake, such as honest traffic: end it with a refund of the unused time
-     only if it still runs, `sudo bugnet-ops placement end <placement id> --refund --note '...'`.
+   - It looks like a mistake, such as honest traffic, and still runs: end it with a refund of the
+     unused time, `sudo bugnet-ops placement end <placement id> --refund --note '...'`. One that
+     has ended needs nothing more.
 6. **Answer OneProvider** with what was done, in plain words, for example:
 
    > The traffic from 62.210.129.131, source port <port>, at <time> UTC came from one customer's
    > disposable sandbox. We ended that sandbox at <time> UTC and blocked the account that paid for
-   > it. Each sandbox on this server is cut off within 10 seconds when it scans, floods, mines or
-   > forges its source, and outbound mail ports, private ranges and known mining pools are
-   > dropped.
+   > it. Each sandbox on this server is watched every 10 seconds and cut off once it crosses a
+   > threshold for scanning, flooding, mining or forging its source, and outbound mail ports,
+   > private ranges and known mining pools are dropped.
 
    Leave out what the founder has not confirmed. The OneProvider account is the founder's.
 
@@ -1827,9 +1922,9 @@ or a second server is due.
 1. On the server, the state now, and how many live VMs are paused:
 
    ```sh
-   sudo bugnet-hostctl status
-   sudo sh -c "jq -s '[.[] | select(.state == \"running\" and .paused)] | length' \
-       /var/lib/bugnet-host/vms/*.json"
+   sudo /opt/bugnet/host/current/bugnet-hostctl status
+   sudo find /var/lib/bugnet-host/vms -maxdepth 1 -name '*.json' -exec cat {} + |
+       jq -s '[.[] | select(.state == "running" and .paused)] | length'
    ```
 
 2. On the VPS, the week's starts that found no room, and the `self` placements a memory reclaim

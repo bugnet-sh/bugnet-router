@@ -2356,7 +2356,9 @@ bugnet-run, the last two through `replace` lines to `../../proto` and `../../run
 `deploy/host/ship-host.sh`, never with `ship.sh`, and the RUNBOOK's section 13 is its order of
 operations.
 
-One binary runs as five kinds of process, and only the core is root:
+One binary runs as eight kinds of process: five that live on and three short helpers the core
+starts. Only the core, the waiter until it starts the jailer, and `preread` run as root, and none
+of them parses a byte a guest controls:
 
 | Process | Runs as | Does |
 | --- | --- | --- |
@@ -2365,10 +2367,14 @@ One binary runs as five kinds of process, and only the core is root:
 | `bugnet-host helper` | uid 201000 + N, one per agent call | Speaks the agent's frames over the VM's vsock socket and hands the core fixed envelopes |
 | `bugnet-host logs` | `bnlogs`, `bugnet-host-logs.service` | Drains each VM's Firecracker log and metrics pipes, capped per VM |
 | `bugnet-host waiter` | root until it starts the jailer, then uid 202000 + N | One per VM: reaps its Firecracker and writes the exit status, so a core restart never loses why a VM ended |
+| `bugnet-host preread` | root, in the templates' cache cgroup | Reads a base disk once, so its page cache is charged to that cgroup |
+| `bugnet-host memcopy` | nobody, in the VM's cgroup | Copies a template's memory for a VM that gets a private copy (`share_template = false`), so the copy's page cache is the VM's |
+| `bugnet-host pull` | `bnimage` | Fetches one version's self base for `image pull` |
 
-`bugnet-hostctl` is the operator's tool on the server, run as root. Each command goes to the
-core's socket `/run/bugnet-host/sock/ctl.sock`, except the three marked local, and every line it
-prints has control bytes escaped:
+`bugnet-hostctl` is the operator's tool on the server, run as root as
+`/opt/bugnet/host/current/bugnet-hostctl`, since no script puts it on `PATH`. Each command goes to
+the core's socket `/run/bugnet-host/sock/ctl.sock`, except the three marked local, and every line
+it prints has control bytes escaped:
 
 | Command | Does |
 | --- | --- |
@@ -2412,8 +2418,9 @@ removing what it sent afterwards. One run holds `/run/lock/bugnet-host-test.lock
 `BUGNET_HOST_LONG=1` adds the hour-long tests and `--dry-run` prints the steps.
 
 From the repository root, `GOWORK=off go test ./deploy/host/ ./deploy/kernel/` checks the scripts,
-the units and the kernel pins. The shell tests need bash 5, so on a Mac run them in a Linux
-container. `deploy/host/README.md` explains the scripts and `deploy/kernel/README.md` the kernel.
+the units and the kernel pins. The scripts are written for bash 3.2 as well, so the tests run on
+the Mac's bash and in a Linux container with bash 5. `deploy/host/README.md` explains the scripts
+and `deploy/kernel/README.md` the kernel.
 
 ### Limits and account standing
 
