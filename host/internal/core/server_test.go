@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -320,10 +321,11 @@ func newHarnessWith(t *testing.T, vms Lifecycle, store *records.Store) *harness 
 		vms = h.vms
 	}
 	s := NewServer(Deps{Cfg: h.cfg, Records: store, VMs: vms, DevSources: h.dev})
-	srv, err := Listen(h.cfg, s.Handler(), h.pki.files)
+	srv, ln, err := Listen(h.cfg, s.Handler(), h.pki.files)
 	if err != nil {
 		t.Fatal(err)
 	}
+	go func() { _ = srv.ServeTLS(ln, "", "") }()
 	h.srv = srv
 	t.Cleanup(func() { _ = srv.Close() })
 	return h
@@ -745,8 +747,8 @@ func TestListenRefusesUnpinned(t *testing.T) {
 	h := newHarness(t)
 	cfg := h.cfg
 	cfg.Identities = identities(loop.String(), h.cfg.Identities[0].CertSHA256, "", "")
-	if srv, err := Listen(cfg, http.NotFoundHandler(), h.pki.files); err == nil {
-		_ = srv.Close()
+	if _, ln, err := Listen(cfg, http.NotFoundHandler(), h.pki.files); err == nil {
+		_ = ln.Close()
 		t.Fatal("Listen serves TCP while dev-client has no pin")
 	}
 }
@@ -775,8 +777,8 @@ func TestListenTLS(t *testing.T) {
 	if err := os.Chmod(keyOpen.Key, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if srv, err := Listen(h.cfg, http.NotFoundHandler(), keyOpen); err == nil {
-		_ = srv.Close()
+	if _, ln, err := Listen(h.cfg, http.NotFoundHandler(), keyOpen); err == nil {
+		_ = ln.Close()
 		t.Error("Listen takes a server key others can read")
 	}
 }
@@ -870,4 +872,85 @@ func mustBlock(t *testing.T, b []byte) *pem.Block {
 		t.Fatal("no PEM block")
 	}
 	return blk
+}
+
+// TestBoundaryRefusesBadVersionsAndLabels holds R40's rule at CreateVM and Host before the core
+func TestBoundaryRefusesBadVersionsAndLabels(t *testing.T) {
+	h := newHarness(t)
+	cl := h.client(t, "self-client")
+	create := func(version string, labels map[string]string) error {
+		_, err := cl.CreateVM(context.Background(), connect.NewRequest(&hostv1.CreateVMRequest{
+			Key: "k-" + strconv.Itoa(len(h.vms.calls)), Deployment: "main", Size: "2x2",
+			ImageVersion: version, Lifetime: durationpb.New(time.Hour), Labels: labels}))
+		return err
+	}
+	many := map[string]string{}
+	for i := range 65 {
+		many["k"+strconv.Itoa(i)] = "v"
+	}
+	one := func(k, v string) map[string]string { return map[string]string{k: v} }
+	sixtyFour := map[string]string{}
+	for i := range 64 {
+		sixtyFour["k"+strconv.Itoa(i)] = "v"
+	}
+	// every label the router's self adapter sends, with the values it puts there
+	router := map[string]string{"bugnet": "1", "bugnet_deployment": "main-7f3a",
+		"placement": "0b9d2c3e-6f4b-4f53-9a3c-1d2e3f4a5b6c", "bugnet_pool": "2x2",
+		"pool_member": "1", "bugnet_probe": "canary", "bugnet_image_check": "1",
+		"bugnet_key": "0123456789abcdef0123456789abcdef"}
+	for name, tc := range map[string]struct {
+		version string
+		labels  map[string]string
+		ok      bool
+	}{
+		"the router's labels":   {"2026.12.1", router, true},
+		"64 labels":             {"2026.12.1", sixtyFour, true},
+		"a six-digit build":     {"2026.12.123456", nil, true},
+		"no version":            {"", nil, false},
+		"a path":                {"../../etc", nil, false},
+		"a version with a dash": {"2026.12.1-x", nil, false},
+		"a seven-digit build":   {"2026.12.1234567", nil, false},
+		"a short year":          {"26.12.1", nil, false},
+		"65 labels":             {"2026.12.1", many, false},
+		"an empty key":          {"2026.12.1", map[string]string{"": "v"}, false},
+		"a 64-byte key":         {"2026.12.1", one(strings.Repeat("k", 64), "v"), false},
+		"a key with a slash":    {"2026.12.1", map[string]string{"a/b": "v"}, false},
+		"a key with a space":    {"2026.12.1", map[string]string{"a b": "v"}, false},
+		"a 257-byte value":      {"2026.12.1", one("k", strings.Repeat("v", 257)), false},
+		"a value with a NUL":    {"2026.12.1", map[string]string{"k": "a\x00b"}, false},
+		"a value with a tab":    {"2026.12.1", map[string]string{"k": "a\tb"}, false},
+		"a value with DEL":      {"2026.12.1", map[string]string{"k": "a\x7fb"}, false},
+		"a 256-byte value":      {"2026.12.1", one("k", strings.Repeat("v", 256)), true},
+		"a 63-byte key":         {"2026.12.1", one(strings.Repeat("k", 63), "v"), true},
+	} {
+		before := len(h.vms.calls)
+		err := create(tc.version, tc.labels)
+		if tc.ok {
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+			continue
+		}
+		if code, rc := refusal(t, err); code != connect.CodeInvalidArgument ||
+			rc != hostv1.RefusalCode_REFUSAL_CODE_INVALID {
+			t.Errorf("%s: answered %v %v, want invalid", name, code, rc)
+		}
+		if len(h.vms.calls) != before {
+			t.Errorf("%s: the core saw a create the boundary refuses", name)
+		}
+	}
+	for version, ok := range map[string]bool{"2026.12.1": true, "": true, "2026.12": false,
+		"../2026.12.1": false, "2026.12.1\n": false} {
+		_, err := cl.Host(context.Background(),
+			connect.NewRequest(&hostv1.HostRequest{ImageVersion: version}))
+		if ok && err != nil {
+			t.Errorf("Host %q: %v", version, err)
+		}
+		if !ok {
+			if code, rc := refusal(t, err); code != connect.CodeInvalidArgument ||
+				rc != hostv1.RefusalCode_REFUSAL_CODE_INVALID {
+				t.Errorf("Host %q answered %v %v, want invalid", version, code, rc)
+			}
+		}
+	}
 }

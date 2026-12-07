@@ -145,9 +145,11 @@ func liveCore(t *testing.T, share bool, sizes ...string) (*Core, hostcfg.Config)
 		Detector: abuse.New(cfg.Detector), Facts: liveFacts{}, Policy: policy,
 		Heartbeat: records.NewHeartbeat(filepath.Join(dir, "heartbeat")),
 		LogsDir:   filepath.Join(dir, "logs"), HelpersCgroup: testvm.HelpersCgroup(t),
-		Version: "live",
+		Version: "live", FCVersion: testvm.FCVersion(t),
 	})
 	t.Cleanup(c.Close)
+	// a core on fresh state dirs has nothing to recover
+	c.EndRecovery()
 	// the first reading, as Run's first sweep takes it
 	c.refresh(time.Now())
 	return c, cfg

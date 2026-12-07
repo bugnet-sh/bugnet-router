@@ -1,10 +1,13 @@
 package core
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -18,6 +21,23 @@ import (
 )
 
 // The production parts of CoreDeps, each a thin face over its package (S21 wires them)
+
+// systemctl asks systemd for the reboot, rebootWait bounds the ask itself
+var (
+	systemctl  = "/usr/bin/systemctl"
+	rebootWait = 30 * time.Second
+)
+
+// SystemReboot asks systemd for a clean reboot, which returns once the reboot is queued
+func SystemReboot() error {
+	ctx, cancel := context.WithTimeout(context.Background(), rebootWait)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, systemctl, "reboot").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("systemctl reboot: %w: %s", err, bytes.TrimSpace(out))
+	}
+	return nil
+}
 
 // SystemMemory is memory.Prepare
 type SystemMemory struct{}

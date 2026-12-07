@@ -134,6 +134,11 @@ func newRigWith(t *testing.T, cfg hostcfg.Config) *rig {
 		Heartbeat: records.NewHeartbeat(filepath.Join(dir, "heartbeat")),
 		Now:       r.clock, Facts: r.facts, Policy: netslot.Policy{},
 		LogsDir: filepath.Join(dir, "logs"), HelpersCgroup: "/helpers", Version: "test",
+		// the first line of firecracker --version, which the core trims to 1.18.0
+		FCVersion: "Firecracker v1.18.0\n",
+		Reboot:    func() error { return r.step("reboot") },
+		// the window's value lives on tmpfs in production, here beside the records
+		WindowStore: window.SavedAt{Path: filepath.Join(dir, "window.json")},
 		Sleep: func(time.Duration) {
 			r.mu.Lock()
 			f := r.onSleep
@@ -147,12 +152,15 @@ func newRigWith(t *testing.T, cfg hostcfg.Config) *rig {
 	return r
 }
 
-// newCore makes a core over the rig's deps as Run starts one, its first reading taken
+// newCore makes a core over the rig's deps as recovery leaves one, its first reading taken
 func (r *rig) newCore() *Core {
 	c := NewCore(r.deps)
 	c.statusWait = 50 * time.Millisecond
 	c.readyWait = 100 * time.Millisecond
 	r.t.Cleanup(c.Close)
+	// the rig stands in for recovery, which adopts the live VMs and then opens admission
+	adoptAll(c)
+	c.EndRecovery()
 	c.refresh(r.clock())
 	return c
 }
@@ -772,15 +780,24 @@ type fakeFacts struct {
 	release  window.Release
 	shipped  string
 	security string
-	table    error
-	ioError  string
-	boot     string
+	// releaseErr and shippedErr fail the reads of fc-release.json and fc-shipped
+	releaseErr error
+	shippedErr error
+	// rebootErr and securityErr fail the reads of the reboot flag and the security mark
+	rebootErr   error
+	securityErr error
+	table       error
+	ioError     string
+	boot        string
 }
 
 func (f *fakeFacts) lock() func() { f.mu.Lock(); return f.mu.Unlock }
 
-func (f *fakeFacts) RebootRequired() (bool, error) { defer f.lock()(); return f.reboot, nil }
-func (f *fakeFacts) ClockSynced() (bool, error)    { defer f.lock()(); return !f.unsynced, nil }
+func (f *fakeFacts) RebootRequired() (bool, error) {
+	defer f.lock()()
+	return f.reboot, f.rebootErr
+}
+func (f *fakeFacts) ClockSynced() (bool, error) { defer f.lock()(); return !f.unsynced, nil }
 func (f *fakeFacts) SMARTWarnings() ([]string, error) {
 	defer f.lock()()
 	return slices.Clone(f.smart), nil
@@ -790,10 +807,19 @@ func (f *fakeFacts) CertExpiries() (map[string]time.Time, error) {
 	defer f.lock()()
 	return f.certs, nil
 }
-func (f *fakeFacts) FCRelease() (window.Release, error) { defer f.lock()(); return f.release, nil }
-func (f *fakeFacts) FCShipped() (string, error)         { defer f.lock()(); return f.shipped, nil }
-func (f *fakeFacts) SecurityFC() (string, error)        { defer f.lock()(); return f.security, nil }
-func (f *fakeFacts) HostTable() error                   { defer f.lock()(); return f.table }
+func (f *fakeFacts) FCRelease() (window.Release, error) {
+	defer f.lock()()
+	return f.release, f.releaseErr
+}
+func (f *fakeFacts) FCShipped() (string, error) {
+	defer f.lock()()
+	return f.shipped, f.shippedErr
+}
+func (f *fakeFacts) SecurityFC() (string, error) {
+	defer f.lock()()
+	return f.security, f.securityErr
+}
+func (f *fakeFacts) HostTable() error { defer f.lock()(); return f.table }
 func (f *fakeFacts) DiskIOError() (string, bool) {
 	defer f.lock()()
 	return f.ioError, f.ioError != ""

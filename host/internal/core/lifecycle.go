@@ -12,10 +12,10 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	hostv1 "github.com/bugnet-sh/bugnet-proto/gen/go/bugnet/host/v1"
@@ -29,6 +29,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/host/internal/records"
 	"github.com/bugnet-sh/bugnet-router/host/internal/routes"
 	"github.com/bugnet-sh/bugnet-router/host/internal/waiter"
+	"github.com/bugnet-sh/bugnet-router/host/internal/window"
 )
 
 // The core's own bounds and rates (spec 3.2, 3.3, 3.9, 3.10)
@@ -58,6 +59,8 @@ const (
 	heldLine = 10 * time.Minute
 	// certLine is how long before its end a certificate is a problem line
 	certLine = 30 * 24 * time.Hour
+	// releaseStale is how old the weekly release check's last run may be before it is a line
+	releaseStale = 15 * 24 * time.Hour
 	// pingsAtOnce caps the helpers the pings start together
 	pingsAtOnce = 16
 	// deleteTries and deleteGap retry a busy volume's delete once its VMM is gone
@@ -77,6 +80,10 @@ const (
 	cordonDisk      = "disk"
 	cordonHostTable = "host table"
 	cordonEscape    = "escape"
+	// cordonWindow is the patch window's, whose reason alone the router's self_window job reads
+	cordonWindow = "window"
+	// cordonFirecracker holds while the core read no Firecracker version at start (R39)
+	cordonFirecracker = "firecracker"
 )
 
 // slot is one jailed Firecracker at its API socket in its netns and scope, pooled or a VM's
@@ -94,12 +101,14 @@ type slot struct {
 	fifos [2]*os.File
 	// exited is closed once Firecracker ends, through its pidfd
 	exited <-chan struct{}
-	// fc is the Firecracker version the slot runs, the shipped one when it was built
-	fc string
 	// bound is true once a VM took the slot and its files carry the VM's id
 	bound bool
 	// made is what a build made so far, which a teardown removes
 	made struct{ netns, jail, files, scope bool }
+	// shared is an earlier VM's slot whose number a later VM holds, its netns that VM's
+	shared bool
+	// kept is a recorded VM's scope alone, its jail and netns held as no slot of this config
+	kept bool
 }
 
 // vmmLeaf is the group Firecracker runs in, which way C's copy and kvm-pit join (R27)
@@ -182,7 +191,13 @@ type Core struct {
 	// helperGroups are helpers' groups a Close left, each sweep removes them again
 	helperGroups map[string]bool
 	// tombs are ended VMs whose tombstone the disk has not taken yet, each sweep writes them
-	tombs        map[string]*vm
+	tombs map[string]*vm
+	// recordHolds names the record each number is held for until recovery adopts or ends it
+	recordHolds map[int]string
+	// holds are the checks that keep admission closed until they pass (spec 3.11)
+	holds map[string]func() error
+	// sweeps counts the sweeps begun, read with no lock
+	sweeps       atomic.Uint64
 	usedMiB      int64
 	useErr       error
 	templatesMiB int64
@@ -191,17 +206,29 @@ type Core struct {
 	cordons      map[string]string
 	opDrain      time.Time
 	winDrain     time.Time
-	devSources   map[netip.Addr]time.Time
-	problems     []string
-	heldSince    time.Time
-	escapes      []string
-	cuts         map[string]string
-	cutAt        map[string]time.Time
-	lastVersion  string
-	reclaiming   bool
-	lastReclaim  time.Time
-	bootID       string
+	// windowRuns is true from a window's cordon until its reboot or an uncordon, never a sweep
+	windowRuns bool
+	// winGen numbers each run of the window, an uncordon moving it on calls a waiting run off
+	winGen int
+	// winStarted is the drain_by a run last started for, so the sweep starts a missed one once
+	winStarted time.Time
+	// winSaved is the drain_by the window store last took, written again only once it changes
+	winSaved time.Time
+	// fcVersion is the Firecracker the core read at start, which every create records
+	fcVersion   string
+	devSources  map[netip.Addr]time.Time
+	problems    []string
+	heldSince   time.Time
+	escapes     []string
+	cuts        map[string]string
+	cutAt       map[string]time.Time
+	lastVersion string
+	reclaiming  bool
+	lastReclaim time.Time
+	bootID      string
 
+	// winSaveMu orders the window store's writes, so the last one holds the newest value
+	winSaveMu sync.Mutex
 	// kvmMu makes one load at a time, so a diff of KVM's threads names one VM's own
 	kvmMu sync.Mutex
 	// logMu guards the drain and every slot's pipes, which a teardown closes
@@ -219,7 +246,7 @@ type Core struct {
 	closed  sync.Once
 }
 
-// NewCore makes the core over d, arming nothing until Run or a sweep
+// NewCore makes the core over d, cordoned and holding every recorded slot until recovery ran
 func NewCore(d CoreDeps) *Core {
 	testSleep := d.Sleep
 	if d.Now == nil {
@@ -241,35 +268,28 @@ func NewCore(d CoreDeps) *Core {
 		pool: map[string][]*slot{}, building: map[string]int{}, cordons: map[string]string{},
 		devSources: map[netip.Addr]time.Time{}, cuts: map[string]string{},
 		cutAt: map[string]time.Time{}, tombs: map[string]*vm{}, closing: make(chan struct{}),
-		helperGroups: map[string]bool{},
+		helperGroups: map[string]bool{}, recordHolds: map[int]string{},
+		holds: map[string]func() error{},
 		// admission refuses until the first sweep read real use and the templates (R26)
 		useErr: errNotRead, templatesErr: errNotRead}
 	if d.Facts != nil {
 		c.bootID, _ = d.Facts.BootID()
 	}
-	c.adoptAll()
+	// a window announced earlier in this boot holds across the restart, its cordon due at once
+	c.restoreWindow()
+	// no create and no pooled slot until recovery adopted or ended every record (R38)
+	c.cordons[cordonRecovery] = "recovery has not finished"
+	// a VM with no Firecracker version would keep a shipped fix pending for good (R39)
+	if c.fcVersion = window.CleanVersion(d.FCVersion); !window.IsVersion(c.fcVersion) {
+		c.cordons[cordonFirecracker] = fmt.Sprintf("the Firecracker version is unread, "+
+			"firecracker --version gave %q", d.FCVersion)
+	}
+	c.holdRecorded()
 	return c
 }
 
 // errNotRead is a part of the host reading no sweep read yet
 var errNotRead = errors.New("not read since the core started")
-
-// adoptAll takes on this boot's running or degraded VMs whose VMM runs, recovery the rest (S26)
-func (c *Core) adoptAll() {
-	all, err := c.d.Records.All()
-	if err != nil {
-		c.note("adopt", err)
-		return
-	}
-	for _, r := range all {
-		if r.State != records.StateRunning && r.State != records.StateDegraded {
-			continue
-		}
-		if err := c.Adopt(r); err != nil {
-			c.note("adopt "+r.ID, err)
-		}
-	}
-}
 
 // Adopt takes on an earlier core's VM by pid and start time and arms it as a create does (3.11)
 func (c *Core) Adopt(r records.Record) error {
@@ -279,29 +299,19 @@ func (c *Core) Adopt(r records.Record) error {
 		return fmt.Errorf("VM %s has no size %q", r.ID, r.Size)
 	case c.bootID == "" || r.HostBootID != c.bootID:
 		return fmt.Errorf("VM %s is of boot %q, not this one", r.ID, r.HostBootID)
-	case r.PID <= 0 || r.Jail == "" || r.Cgroup == "" || r.ThinID == 0:
-		return fmt.Errorf("VM %s lacks its process, jail, scope or disk", r.ID)
+	case r.PID <= 0 || r.Jail == "" || r.Cgroup == "" || r.ThinID == 0 || r.SlotAt.IsZero() ||
+		!r.SlotFreedAt.IsZero():
+		return fmt.Errorf("VM %s lacks its process, jail, scope, disk or slot", r.ID)
 	}
-	name := filepath.Base(filepath.Dir(r.Jail))
-	fc := c.cfg.Firecracker
-	ns := netslot.New(r.Slot, c.cfg.Admission.MaxVMs)
-	ns.UID = r.UID
-	scope := cgroup.VMScope(name, cgroup.LimitsFor(size,
-		c.cfg.Admission.OverheadFor(size.MemoryMiB), c.cfg.IO))
-	spec := jail.Spec{ID: name, UID: r.UID, GID: r.UID,
-		ChrootBase: filepath.Join(fc.JailDir, name), NetNS: ns.NS,
-		ParentCgroup: waiter.VMMCgroup(scope), ExecFile: filepath.Join(fc.Dir, "firecracker")}
-	if err := spec.Check(); err != nil || spec.Root() != r.Jail || scope.Rel() != r.Cgroup {
-		return fmt.Errorf("VM %s's jail %s and scope %s are not a slot's: %v", r.ID, r.Jail,
-			r.Cgroup, err)
-	}
-	dir, pid, err := c.d.Jails.Open(spec)
+	sl, err := c.recordedSlot(r, size)
 	if err != nil {
 		return err
 	}
-	sl := &slot{n: r.Slot, name: name, size: size, net: ns, spec: spec, scope: scope, dir: dir,
-		pid: pid, bound: true}
-	sl.made.netns, sl.made.jail, sl.made.files, sl.made.scope = true, true, true, true
+	dir, pid, err := c.d.Jails.Open(sl.spec)
+	if err != nil {
+		return err
+	}
+	sl.dir, sl.pid = dir, pid
 	start, err := c.d.Waiters.StartTime(pid)
 	if err == nil && (pid != r.PID || start != r.PIDStartTime) {
 		err = fmt.Errorf("VM %s's jail holds pid %d of start %d, the record names %d of %d",
@@ -329,7 +339,9 @@ func (c *Core) Adopt(r records.Record) error {
 	}
 	v.readyOnce.Do(func() { close(v.ready) })
 	c.mu.Lock()
-	if c.vms[r.ID] != nil || c.held[r.Slot] {
+	// the number is free, or held for this record alone since the core started (R38)
+	if c.vms[r.ID] != nil || c.tombs[r.ID] != nil ||
+		(c.held[r.Slot] && c.recordHolds[r.Slot] != r.ID) {
 		c.mu.Unlock()
 		cancel()
 		_ = dir.Close()
@@ -341,6 +353,7 @@ func (c *Core) Adopt(r records.Record) error {
 		return fmt.Errorf("VM %s or slot %d is held already", r.ID, r.Slot)
 	}
 	c.vms[r.ID], c.held[r.Slot] = v, true
+	delete(c.recordHolds, r.Slot)
 	c.mu.Unlock()
 	c.arm(v)
 	c.watch(v)
@@ -700,20 +713,29 @@ func (c *Core) Cordon(reason string) {
 	c.cordons[cordonOperator] = reason
 }
 
-// Uncordon clears the operator's and the escape cordons, and a failed disk's once it reads healthy
+// Uncordon clears the operator's, the escape and the window's cordons, a failed disk's once healthy
 func (c *Core) Uncordon() {
 	failed, _, _, _ := c.diskState()
+	defer c.saveWindow()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, k := range []string{cordonOperator, cordonDisk, cordonEscape} {
+	for _, k := range []string{cordonOperator, cordonDisk, cordonEscape, cordonWindow} {
 		if k == cordonDisk && failed {
 			continue
 		}
 		delete(c.cordons, k)
 	}
 	c.escapes = nil
-	if !c.opDrain.After(c.now()) {
+	// a running window sees its generation move on and stops, and the backstop may run it again
+	c.windowRuns, c.winStarted = false, time.Time{}
+	c.winGen++
+	now := c.now()
+	if !c.opDrain.After(now) {
 		c.opDrain = time.Time{}
+	}
+	// a passed window is cleared, so the next sweep sets the window after it (spec 8.5 step 4)
+	if !c.winDrain.After(now) {
+		c.winDrain = time.Time{}
 	}
 }
 

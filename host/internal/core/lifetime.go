@@ -46,6 +46,7 @@ func (c *Core) arm(v *vm) {
 
 // Sweep is the core's 10 s round, which keeps every VM's state true without the router
 func (c *Core) Sweep() {
+	c.sweeps.Add(1)
 	now := c.now()
 	c.note("heartbeat", c.d.Heartbeat.Beat(now))
 	c.refresh(now)
@@ -53,6 +54,7 @@ func (c *Core) Sweep() {
 	c.checkLifetimes(now)
 	c.checkDisk()
 	c.checkHostTable()
+	c.checkHolds()
 	c.updateWindow(now)
 	c.watchNetwork(now)
 	c.idle(now)
@@ -185,24 +187,32 @@ func (c *Core) retryTombs() {
 	vs := slices.Collect(maps.Values(c.tombs))
 	c.mu.Unlock()
 	for _, v := range vs {
-		c.mu.Lock()
-		sl, torn, unsaved := v.slot, v.torn, v.unsaved
-		c.mu.Unlock()
-		if sl != nil && !torn {
-			err := c.teardownSlot(sl)
-			c.note("teardown "+sl.name, err)
-			if err != nil {
-				if unsaved {
-					_ = c.save(v)
-				}
-				continue
-			}
-			c.mu.Lock()
-			v.torn, v.rec.SlotFreedAt = true, c.now().UTC()
-			c.mu.Unlock()
-		}
-		_ = c.settle(v)
+		_ = c.finishTomb(v)
 	}
+}
+
+// finishTomb tears down an ended VM's slot if it still stands, then settles its tombstone
+func (c *Core) finishTomb(v *vm) error {
+	c.mu.Lock()
+	sl, torn, unsaved := v.slot, v.torn, v.unsaved
+	c.mu.Unlock()
+	if sl != nil && !torn {
+		err := c.teardownSlot(sl)
+		c.note("teardown "+sl.name, err)
+		if err != nil {
+			if unsaved {
+				_ = c.save(v)
+			}
+			return err
+		}
+		c.mu.Lock()
+		v.torn = true
+		if !sl.kept {
+			v.rec.SlotFreedAt = c.now().UTC()
+		}
+		c.mu.Unlock()
+	}
+	return c.settle(v)
 }
 
 // noteGroupsLocked keeps the helper groups' line while any stays, err the newest failure
@@ -242,7 +252,7 @@ func (c *Core) retryLeftovers() {
 		c.mu.Unlock()
 	}
 	for _, sl := range slots {
-		c.dropSlot(sl)
+		_ = c.dropSlot(sl)
 	}
 	for _, id := range disks {
 		err := c.d.Disks.Delete(id)

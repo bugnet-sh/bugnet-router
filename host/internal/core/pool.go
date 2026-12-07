@@ -28,6 +28,17 @@ func (c *Core) freeSlotLocked() int {
 	return -1
 }
 
+// heldInRangeLocked counts the held numbers a slot can take, one kept past max_vms none
+func (c *Core) heldInRangeLocked() int {
+	n := 0
+	for k := range c.held {
+		if k >= 0 && k < c.cfg.Admission.MaxVMs {
+			n++
+		}
+	}
+	return n
+}
+
 // takePooledLocked takes a ready slot of the size whose Firecracker still runs
 func (c *Core) takePooledLocked(size string) *slot {
 	for len(c.pool[size]) > 0 {
@@ -36,7 +47,7 @@ func (c *Core) takePooledLocked(size string) *slot {
 		select {
 		case <-sl.exited:
 			// a pooled Firecracker that ended is torn down off the create path
-			c.bg.Go(func() { c.dropSlot(sl) })
+			c.bg.Go(func() { _ = c.dropSlot(sl) })
 			continue
 		default:
 		}
@@ -61,7 +72,7 @@ func (c *Core) FillPool() {
 		for len(c.pool[s.Name])+c.building[s.Name] < c.cfg.Pool.SlotsPerSize {
 			// the pool never takes the last slot number, which a create may need
 			n := c.freeSlotLocked()
-			if n < 0 || len(c.held)+1 >= c.cfg.Admission.MaxVMs {
+			if n < 0 || c.heldInRangeLocked()+1 >= c.cfg.Admission.MaxVMs {
 				return
 			}
 			c.held[n] = true
@@ -71,7 +82,7 @@ func (c *Core) FillPool() {
 				defer cancel()
 				sl, err := c.buildSlot(ctx, n, s)
 				if err != nil && sl != nil {
-					c.dropSlot(sl)
+					_ = c.dropSlot(sl)
 				}
 				c.mu.Lock()
 				defer c.mu.Unlock()
@@ -97,7 +108,14 @@ func (c *Core) slotName(n int) (string, error) {
 }
 
 // buildSlot makes slot n for size, on a failure answering what it made for the caller to tear down
-func (c *Core) buildSlot(ctx context.Context, n int, size hostcfg.Size) (_ *slot, err error) {
+func (c *Core) buildSlot(ctx context.Context, n int, size hostcfg.Size) (*slot, error) {
+	return c.buildSlotWith(ctx, n, size,
+		int64(size.MemoryMiB)+c.cfg.Admission.OverheadFor(size.MemoryMiB))
+}
+
+// buildSlotWith is buildSlot with maxMiB as the scope's memory.max, a builder's its charge
+func (c *Core) buildSlotWith(ctx context.Context, n int, size hostcfg.Size,
+	maxMiB int64) (_ *slot, err error) {
 	name, err := c.slotName(n)
 	if err != nil {
 		return nil, err
@@ -106,8 +124,9 @@ func (c *Core) buildSlot(ctx context.Context, n int, size hostcfg.Size) (_ *slot
 	uid := fc.JailUIDBase + n
 	ns := netslot.New(n, c.cfg.Admission.MaxVMs)
 	ns.UID = uid
-	scope := cgroup.VMScope(name, cgroup.LimitsFor(size,
-		c.cfg.Admission.OverheadFor(size.MemoryMiB), c.cfg.IO))
+	limits := cgroup.LimitsFor(size, c.cfg.Admission.OverheadFor(size.MemoryMiB), c.cfg.IO)
+	limits.MemoryMax = maxMiB << 20
+	scope := cgroup.VMScope(name, limits)
 	spec := jail.Spec{ID: name, UID: uid, GID: uid,
 		ChrootBase: filepath.Join(fc.JailDir, name), NetNS: ns.NS,
 		ParentCgroup: waiter.VMMCgroup(scope), ExecFile: filepath.Join(fc.Dir, "firecracker")}
@@ -138,9 +157,6 @@ func (c *Core) buildSlot(ctx context.Context, n int, size hostcfg.Size) (_ *slot
 	}
 	if sl.exited, err = c.d.Waiters.Exited(sl.pid); err != nil {
 		return sl, fmt.Errorf("watch Firecracker %d: %w", sl.pid, err)
-	}
-	if c.d.Facts != nil {
-		sl.fc, _ = c.d.Facts.FCShipped()
 	}
 	return sl, nil
 }
@@ -205,17 +221,18 @@ func (c *Core) waiterSaid(path string) string {
 	return waiter.Tail(f)
 }
 
-// dropSlot tears down a pooled slot that never took a VM and frees its number once it is gone
-func (c *Core) dropSlot(sl *slot) {
+// dropSlot tears down a slot no VM holds and frees its number once it is gone
+func (c *Core) dropSlot(sl *slot) error {
 	err := c.teardownSlot(sl)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.noteLocked("teardown "+sl.name, err)
 	if err != nil {
 		c.leftovers = append(c.leftovers, sl)
-		return
+		return err
 	}
 	delete(c.held, sl.n)
+	return nil
 }
 
 // teardownSlot kills the slot's processes first, then removes each part it made, in order
@@ -261,7 +278,7 @@ func (c *Core) teardownSlot(sl *slot) error {
 			}
 		}
 	}
-	if c.d.Detector != nil {
+	if c.d.Detector != nil && !sl.shared {
 		c.d.Detector.Forget(sl.n)
 	}
 	return errors.Join(errs...)

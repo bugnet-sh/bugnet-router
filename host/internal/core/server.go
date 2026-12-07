@@ -81,9 +81,9 @@ func NewServer(d Deps) *Server {
 const (
 	// MaxMessage bounds one message either way, the self adapter's own bound
 	MaxMessage = 16 << 20
-	// maxLabels bounds a selector
-	maxLabels = 64
-	// maxToken bounds a page token and an image version
+	// maxLabels bounds a selector and a create's labels, maxLabelKey and maxLabelValue each label
+	maxLabels, maxLabelKey, maxLabelValue = 64, 63, 256
+	// maxToken bounds a page token
 	maxToken = 256
 	// defaultPage and maxPage bound a ListVMs page
 	defaultPage, maxPage = 100, 1000
@@ -93,6 +93,31 @@ const (
 
 // keyRE is an idempotency key, the router's 32 hex among them
 var keyRE = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+// labelKeyRE is a label's key, every key the router's self adapter sends among them (R40)
+var labelKeyRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,63}$`)
+
+// checkLabels refuses more than 64 labels, a key outside labelKeyRE or a long or control value
+func checkLabels(labels map[string]string) error {
+	if len(labels) > maxLabels {
+		return invalid("at most %d labels", maxLabels)
+	}
+	for k, v := range labels {
+		if !labelKeyRE.MatchString(k) {
+			return invalid("a label key is 1 to %d of A-Z, a-z, 0-9, dot, underscore, dash",
+				maxLabelKey)
+		}
+		if len(v) > maxLabelValue {
+			return invalid("label %s is over %d bytes", k, maxLabelValue)
+		}
+		for i := 0; i < len(v); i++ {
+			if v[i] < 0x20 || v[i] == 0x7f {
+				return invalid("label %s holds a control byte", k)
+			}
+		}
+	}
+	return nil
+}
 
 // Refused is a refusal of a call, which the server answers with its Refusal detail
 type Refused struct {
@@ -284,6 +309,12 @@ func (s *Server) CreateVM(ctx context.Context, req *connect.Request[hostv1.Creat
 	if !keyRE.MatchString(m.GetKey()) {
 		return nil, invalid("key must be 1 to 128 of A-Z, a-z, 0-9, dot, underscore, colon, dash")
 	}
+	if !records.ValidImageVersion(m.GetImageVersion()) {
+		return nil, invalid("image_version must look like 2026.12.1")
+	}
+	if err := checkLabels(m.GetLabels()); err != nil {
+		return nil, err
+	}
 	r, err := s.d.VMs.Create(ctx, c, m)
 	if err != nil {
 		return nil, answer(err)
@@ -457,8 +488,9 @@ func (s *Server) Host(ctx context.Context, req *connect.Request[hostv1.HostReque
 		return nil, err
 	}
 	version := req.Msg.GetImageVersion()
-	if len(version) > maxToken {
-		return nil, invalid("image_version is at most %d bytes", maxToken)
+	// an empty version reads every size not ready and not admitting (R16)
+	if version != "" && !records.ValidImageVersion(version) {
+		return nil, invalid("image_version must look like 2026.12.1")
 	}
 	h := s.d.VMs.Host(c, version)
 	if h == nil {
@@ -629,18 +661,18 @@ func ServerTLSFiles(dir string) TLSFiles {
 	}
 }
 
-// Listen serves TLS 1.3 with RequireAndVerifyClientCert and 1,000 HTTP/2 streams
-func Listen(cfg hostcfg.Config, h http.Handler, f TLSFiles) (*http.Server, error) {
+// Listen binds the API for TLS 1.3, client certificates and 1,000 streams, the caller serves it
+func Listen(cfg hostcfg.Config, h http.Handler, f TLSFiles) (*http.Server, net.Listener, error) {
 	if err := cfg.CheckPins(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	tc, err := serverTLS(cfg, f)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ln, err := net.Listen("tcp4", cfg.APIAddr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
@@ -651,8 +683,7 @@ func Listen(cfg hostcfg.Config, h http.Handler, f TLSFiles) (*http.Server, error
 		IdleTimeout:       5 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 	}
-	go func() { _ = srv.ServeTLS(ln, "", "") }()
-	return srv, nil
+	return srv, ln, nil
 }
 
 // serverTLS loads the server pair and the client CA, and refuses a handshake no pin names

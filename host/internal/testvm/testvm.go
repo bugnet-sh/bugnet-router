@@ -3,6 +3,7 @@
 package testvm
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/host/internal/hostcfg"
 	"github.com/bugnet-sh/bugnet-router/host/internal/memory"
 	"github.com/bugnet-sh/bugnet-router/host/internal/waiter"
+	"github.com/bugnet-sh/bugnet-router/host/internal/window"
 )
 
 // Version is the image version every testvm template is built at
@@ -53,6 +55,16 @@ func Live(t *testing.T) string {
 		}
 	}
 	return bin
+}
+
+// FCVersion is what the pinned firecracker prints, read as the core reads it at start (R39)
+func FCVersion(t *testing.T) string {
+	t.Helper()
+	v, err := window.BinaryVersion(context.Background(), filepath.Join(Live(t), "firecracker"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
 }
 
 // Config is host-test's host.toml with BUGNET_HOST_BIN for Firecracker and testvm's templates

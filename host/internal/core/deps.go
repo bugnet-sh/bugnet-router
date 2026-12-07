@@ -126,7 +126,7 @@ type Facts interface {
 	CertExpiries() (map[string]time.Time, error)
 	// FCRelease is fc-release.json, the newest Firecracker release fcwatch saw
 	FCRelease() (window.Release, error)
-	// FCShipped is the Firecracker version ship-host shipped, which new slots run
+	// FCShipped is the Firecracker ship-host shipped, which SecurityFC and the lines compare
 	FCShipped() (string, error)
 	// SecurityFC is a shipped release fc-security marked a fix, empty for none
 	SecurityFC() (string, error)
@@ -135,6 +135,12 @@ type Facts interface {
 	// DiskIOError is the first kernel line naming an I/O error on a pool disk (R25)
 	DiskIOError() (string, bool)
 	BootID() (string, error)
+}
+
+// WindowStore keeps the window's announced time across a core restart, window.SavedAt in production
+type WindowStore interface {
+	LoadWindow() (window.Saved, error)
+	SaveWindow(window.Saved) error
 }
 
 // CoreDeps is what the core works with, each part behind an interface so tests use fakes
@@ -164,6 +170,12 @@ type CoreDeps struct {
 	HelpersCgroup string
 	// Version is the daemon's release, as Host answers it
 	Version string
+	// FCVersion is the version firecracker --version printed at start, every create records it
+	FCVersion string
+	// Reboot asks for a clean reboot, the patch window's last step, SystemReboot in production
+	Reboot func() error
+	// WindowStore keeps the window's drain_by for a core restart in the same boot, nil for none
+	WindowStore WindowStore
 	// Sleep waits out the balloon and an idle tick's run, time.Sleep unless a test sets it
 	Sleep func(time.Duration)
 	// Random is where tokens and identities come from, crypto/rand unless a test sets it

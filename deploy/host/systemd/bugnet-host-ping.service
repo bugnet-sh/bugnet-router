@@ -1,0 +1,40 @@
+# The outside heartbeat (decision 12.12 a), an ok ping or the core's problem lines each minute
+# Root for the core's control socket, with no capability, its two addresses from host.env alone
+[Unit]
+Description=Bugnet self host outside heartbeat
+After=network-online.target bugnet-host.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/bugnet/host/current/bugnet-hostctl ping
+EnvironmentFile=/etc/bugnet-host/host.env
+TimeoutStartSec=50s
+# The lines the fail pings carried, so a new line pages while older ones stand
+StateDirectory=bugnet-host-ping
+StateDirectoryMode=0700
+InaccessiblePaths=-/var/lib/bugnet-host
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=64M
+LimitCORE=0

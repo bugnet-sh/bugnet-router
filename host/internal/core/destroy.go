@@ -82,7 +82,7 @@ func (c *Core) end(v *vm, reason string, evidence json.RawMessage, at time.Time)
 	}
 	c.mu.Lock()
 	// only a slot torn down is freed, until then whois names the VM for its traffic
-	if sl != nil && torn {
+	if sl != nil && torn && !sl.kept {
 		v.rec.SlotFreedAt = c.now().UTC()
 	}
 	v.torn = torn
@@ -107,7 +107,7 @@ func (c *Core) settle(v *vm) error {
 		return err
 	}
 	// the number is free only once the disk says the slot was freed, so recovery never takes it
-	if v.slot != nil {
+	if v.slot != nil && !v.slot.shared && !v.slot.kept {
 		delete(c.held, v.slot.n)
 	}
 	delete(c.tombs, v.id)

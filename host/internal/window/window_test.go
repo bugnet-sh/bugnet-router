@@ -131,6 +131,11 @@ func TestPendingOnSecurityRelease(t *testing.T) {
 		{"a reboot required with every VM current", true, "1.18.1", []string{"1.18.1"}, true},
 		{"a live version that does not parse", false, "1.18.1", []string{""}, true},
 		{"a shipped release that does not parse", false, "1.18", []string{"1.18.1"}, true},
+		// versions are trimmed and lose a leading Firecracker v or v before the compare (R39)
+		{"padded versions that are all 1.18.1", false, " v1.18.1\n",
+			[]string{"Firecracker v1.18.1", "1.18.1\n", " v1.18.1 "}, false},
+		{"a padded live VM on 1.18.0", false, "1.18.1\n", []string{" v1.18.0 "}, true},
+		{"a mark of only spaces", false, " \n", []string{"1.18.0"}, false},
 	}
 	for _, c := range cases {
 		if got := Pending(c.reboot, c.security, c.live); got != c.want {

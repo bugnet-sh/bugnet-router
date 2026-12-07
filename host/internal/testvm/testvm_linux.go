@@ -252,21 +252,26 @@ func selfCopy(work string) (string, error) {
 	return exe, os.WriteFile(exe, b, 0o755)
 }
 
+// LabBase is labBase for a live test of its own, extra debugfs commands run after the install
+func LabBase(work, runner string, extra ...string) (string, error) {
+	return labBase(work, runner, extra...)
+}
+
 // labBase copies the lab rootfs and installs bugnet-run as init and agent, root's and read-only
-func labBase(work, runner string) (string, error) {
+func labBase(work, runner string, extra ...string) (string, error) {
 	base := filepath.Join(work, "base.ext4")
 	if out, err := exec.Command("/usr/bin/cp", "--sparse=always", LabRootfs,
 		base).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("copy the lab rootfs: %v: %s", err, out)
 	}
-	script := strings.Join([]string{
+	script := strings.Join(append([]string{
 		"mkdir /usr/local/lib/bugnet",
 		"write " + runner + " /usr/local/lib/bugnet/bugnet-run",
 		"sif /usr/local/lib/bugnet/bugnet-run mode 0100755",
 		"sif /usr/local/lib/bugnet/bugnet-run uid 0",
 		"sif /usr/local/lib/bugnet/bugnet-run gid 0",
 		"symlink /sbin/bugnet-init /usr/local/lib/bugnet/bugnet-run",
-	}, "\n") + "\n"
+	}, extra...), "\n") + "\n"
 	cmds := filepath.Join(work, "debugfs.cmds")
 	if err := os.WriteFile(cmds, []byte(script), 0o600); err != nil {
 		return "", err
@@ -330,10 +335,11 @@ func (e *env) build(bin string, size hostcfg.Size) (_ Built, err error) {
 	defer cancel()
 	agents := Agents{Exe: e.exe, Parent: e.helpers}
 	rec := records.Record{Jail: sl.spec.Root(), PID: sl.pid, Slot: sl.n}
-	tpl, err := templates.BootAndSnapshot(ctx, templates.Build{
+	tpl, err := templates.BootAndSnapshot(ctx, templates.Boot{
 		ID: Version + "/" + size.Name, Size: size, VMM: vmm.Dial(sl.dir, sl.pid),
-		Agent: func(ctx context.Context, req agentwire.Request) (envelope.End, error) {
-			return agents.Call(ctx, rec, req, nil, func(envelope.Envelope) error { return nil })
+		Agent: func(ctx context.Context, req agentwire.Request,
+			out func(envelope.Envelope) error) (envelope.End, error) {
+			return agents.Call(ctx, rec, req, nil, out)
 		},
 		Jail: sl.dir, UID: sl.spec.UID, Kernel: filepath.Join(bin, "vmlinux"),
 		Dir:   filepath.Join(e.work, "templates", Version, size.Name),

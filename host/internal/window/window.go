@@ -1,5 +1,5 @@
-// Package window is the arithmetic of the weekly patch window and the release file (spec 8.5)
-// It reads no clock and keeps no state, the core feeds it each sweep
+// Package window is the weekly patch window, its arithmetic and the files it reads (spec 8.5)
+// It reads no clock, the core feeds it each sweep, and fc-security and fcwatch write its files
 package window
 
 import (
@@ -46,16 +46,18 @@ func Pending(rebootRequired bool, securityFC string, liveFC []string) bool {
 	if rebootRequired {
 		return true
 	}
+	// each version is cleaned first, so padding never reads as an older Firecracker (R39)
+	securityFC = CleanVersion(securityFC)
 	// an empty securityFC means ship-host has shipped no security release
 	if securityFC == "" {
 		return false
 	}
 	// a version that does not parse counts as older, so an unreadable one keeps the window pending
-	if _, ok := parseVersion(securityFC); !ok {
+	if !IsVersion(securityFC) {
 		return true
 	}
 	for _, v := range liveFC {
-		if CompareVersions(v, securityFC) < 0 {
+		if CompareVersions(CleanVersion(v), securityFC) < 0 {
 			return true
 		}
 	}
@@ -70,7 +72,7 @@ func DrainBy(now time.Time, w Window, pending bool) time.Time {
 	return Next(now, w)
 }
 
-// Release is /var/lib/bugnet-host/fc-release.json, written by fcwatch
+// Release is /var/lib/bugnet-host/release/fc-release.json, written by fcwatch
 type Release struct {
 	Latest string    `json:"latest"`
 	SeenAt time.Time `json:"seen_at"`
@@ -81,23 +83,9 @@ const maxReleaseBytes = 64 << 10
 
 // ReadRelease reads one whole release, and a missing file gives an error that is fs.ErrNotExist
 func ReadRelease(path string) (Release, error) {
-	// the open never blocks and only a regular file is read, so a FIFO cannot stall the sweep
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	b, err := readSmall(path, maxReleaseBytes)
 	if err != nil {
 		return Release{}, err
-	}
-	defer func() { _ = f.Close() }()
-	if st, err := f.Stat(); err != nil {
-		return Release{}, err
-	} else if !st.Mode().IsRegular() {
-		return Release{}, fmt.Errorf("%s is not a regular file", path)
-	}
-	b, err := io.ReadAll(io.LimitReader(f, maxReleaseBytes+1))
-	if err != nil {
-		return Release{}, fmt.Errorf("read %s: %w", path, err)
-	}
-	if len(b) > maxReleaseBytes {
-		return Release{}, fmt.Errorf("%s is over %d bytes", path, maxReleaseBytes)
 	}
 	var r Release
 	dec := json.NewDecoder(bytes.NewReader(b))
@@ -116,6 +104,44 @@ func ReadRelease(path string) (Release, error) {
 		return Release{}, fmt.Errorf("%s has no seen_at", path)
 	}
 	return r, nil
+}
+
+// readSmall reads a whole regular file of at most limit bytes, never through a link (R39)
+func readSmall(path string, limit int64) ([]byte, error) {
+	// the open never blocks and only a regular file is read, so a FIFO cannot stall the sweep
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	if st, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("%s is over %d bytes", path, limit)
+	}
+	return b, nil
+}
+
+// CleanVersion trims space and a leading Firecracker v or v, as fc-shipped and --version hold it
+func CleanVersion(s string) string {
+	s = strings.TrimSpace(s)
+	if rest, ok := strings.CutPrefix(s, "Firecracker v"); ok {
+		return rest
+	}
+	return strings.TrimPrefix(s, "v")
+}
+
+// IsVersion reports whether s is major.minor.patch as CompareVersions reads it
+func IsVersion(s string) bool {
+	_, ok := parseVersion(s)
+	return ok
 }
 
 // CompareVersions orders versions such as v1.18.0 by major, minor and patch, a leading v allowed

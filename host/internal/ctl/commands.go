@@ -35,6 +35,8 @@ const (
 	KindPort
 	// KindDigest is the sha256 prefix with its colon and 64 hex
 	KindDigest
+	// KindSHA256 is 64 lowercase hex
+	KindSHA256
 	// KindImageVersion is an image version such as 2026.12.1
 	KindImageVersion
 	// KindFCVersion is a Firecracker version such as 1.18.1
@@ -90,20 +92,32 @@ var Commands = []Command{
 	{Name: "destroy", Args: []Param{arg("id", KindVMID)}},
 	{Name: "pool init", Local: true,
 		Flags: []Param{arg("meta", KindDevice), arg("data", KindDevice)}},
-	{Name: "image pull", Args: []Param{arg("digest", KindDigest)}},
+	// image pull takes what the build record says of the version's self base (spec 4.2)
+	{Name: "image pull", Args: []Param{arg("digest", KindDigest)},
+		Flags: []Param{arg("version", KindImageVersion), arg("base-sha256", KindSHA256),
+			arg("kernel-sha256", KindSHA256)}},
 	{Name: "template build",
+		Flags: []Param{arg("version", KindImageVersion), opt("size", KindSize)}},
+	// template check clones each template twice and compares them (spec 4.4 step 3)
+	{Name: "template check",
 		Flags: []Param{arg("version", KindImageVersion), opt("size", KindSize)}},
 	{Name: "template retire", Args: []Param{arg("version", KindImageVersion)}},
 	{Name: "template list"},
 	{Name: "allow", Args: []Param{arg("ip", KindIPv4)}, Flags: []Param{arg("for", KindDuration)}},
 	{Name: "certs"},
 	{Name: "certs put", Args: []Param{arg("chain", KindPath), arg("key", KindPath)}},
-	{Name: "lab create", Flags: []Param{arg("size", KindSize)}},
+	{Name: "lab create", Flags: []Param{arg("size", KindSize), opt("version", KindImageVersion)}},
 	{Name: "lab exec", Args: []Param{arg("id", KindVMID)}, Argv: true},
 	{Name: "lab destroy", Args: []Param{arg("id", KindVMID)}},
 	{Name: "whois", Args: []Param{arg("port", KindPort), arg("at", KindTime)}},
 	{Name: "window now"},
-	{Name: "fc-security", Args: []Param{arg("version", KindFCVersion)}},
+	// window run is the window timer's, acting only at the announced window with a fix pending
+	{Name: "window run"},
+	// fc-security writes its mark itself, which the core reads each sweep
+	{Name: "fc-security", Args: []Param{arg("version", KindFCVersion)}, Local: true},
+	// fc-watch reads Firecracker's release feed into fc-release.json, the weekly timer's
+	{Name: "fc-watch", Local: true},
+	// ping asks the core for its problem lines, which bugnet-hostctl sends to the heartbeat
 	{Name: "ping"},
 }
 
@@ -211,7 +225,7 @@ func (c Command) flag(name string) (Param, bool) {
 
 var (
 	digestRE    = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-	imageRE     = regexp.MustCompile(`^[0-9]{4}\.[0-9]{2}\.[0-9]{1,6}$`)
+	sha256RE    = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	fcVersionRE = regexp.MustCompile(`^v?[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$`)
 	sizeRE      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 )
@@ -242,8 +256,10 @@ func check(p Param, v string) error {
 		ok = err == nil && n >= 1 && n <= 65535
 	case KindDigest:
 		ok = digestRE.MatchString(v)
+	case KindSHA256:
+		ok = sha256RE.MatchString(v)
 	case KindImageVersion:
-		ok = imageRE.MatchString(v)
+		ok = records.ValidImageVersion(v)
 	case KindFCVersion:
 		ok = fcVersionRE.MatchString(v)
 	case KindSize:
@@ -285,6 +301,7 @@ var kindNames = map[Kind]string{
 	KindDuration:     "a duration from 1m to 24h",
 	KindPort:         "a port from 1 to 65535",
 	KindDigest:       "sha256: and 64 hex",
+	KindSHA256:       "64 lowercase hex",
 	KindImageVersion: "an image version such as 2026.12.1",
 	KindFCVersion:    "a Firecracker version such as 1.18.1",
 	KindSize:         "a size name such as 2x2",

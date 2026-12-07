@@ -393,6 +393,10 @@ func TestTemplatesMiBCountsDataNotHoles(t *testing.T) {
 	sparse("2026.12.1/2x2/mem", 2048*mb, 0, 1024*mb)
 	sparse("2026.12.2/2x2/mem", 2048*mb, 0, 1024*mb)
 	sparse("2026.12.2/2x2/vmstate", 64*1024)
+	// a way C copy is its VM's, a build's stage and a pull's are no template yet (R32)
+	sparse("2026.12.2/2x2/.copy-0123456789abcdef", 2048*mb, 0, 512*mb, 1024*mb)
+	sparse(".build-0a1b2c/mem", 2048*mb, 0, 1024*mb)
+	sparse(".ready-xyz/mem", 2048*mb, 0, 1024*mb)
 	if err := os.Symlink(filepath.Join(dir, "2026.12.1/2x2/mem"),
 		filepath.Join(dir, "link")); err != nil {
 		t.Fatal(err)

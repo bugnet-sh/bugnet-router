@@ -1397,7 +1397,7 @@ func (c *Core) emptyPool() {
 	}
 	c.mu.Unlock()
 	for _, sl := range all {
-		c.dropSlot(sl)
+		_ = c.dropSlot(sl)
 	}
 }
 
@@ -1750,6 +1750,7 @@ func TestNoAdmissionBeforeTheFirstReading(t *testing.T) {
 	r.core.Close()
 	c := NewCore(r.deps)
 	t.Cleanup(c.Close)
+	c.EndRecovery()
 	_, err := c.Create(context.Background(), r.prod(), req("k1", "canary", time.Hour))
 	if codeOf(err) != hostv1.RefusalCode_REFUSAL_CODE_NO_ROOM {
 		t.Errorf("a create before the first sweep answered %v", err)

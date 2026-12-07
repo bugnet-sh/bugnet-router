@@ -74,6 +74,7 @@ type admitted struct {
 // admit runs steps 1 and 2 of spec 3.3 under the lock that also adds the charge in flight
 func (c *Core) admit(cl Caller, id string, req *hostv1.CreateVMRequest) (admitted, error) {
 	now := c.now()
+	pending := c.pending()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if v := c.vms[id]; v != nil {
@@ -90,6 +91,8 @@ func (c *Core) admit(cl Caller, id string, req *hostv1.CreateVMRequest) (admitte
 		return admitted{}, Refuse(hostv1.RefusalCode_REFUSAL_CODE_INVALID,
 			"lifetime must be 1s to %v", MaxLifetime)
 	}
+	// a window that came refuses at once, so no sale lands between its time and the sweep (R39)
+	c.windowDueLocked(now, pending)
 	if on, why := c.cordonedLocked(); on {
 		return admitted{}, Refuse(hostv1.RefusalCode_REFUSAL_CODE_CORDONED, "cordoned: %s", why)
 	}
@@ -131,7 +134,8 @@ func (c *Core) admit(cl Caller, id string, req *hostv1.CreateVMRequest) (admitte
 		wake: make(chan struct{}, 1), active: now,
 		rec: records.Record{ID: id, Key: req.GetKey(), Deployment: cl.Identity.Deployment,
 			Client: cl.Identity.Name, Labels: req.GetLabels(), Size: size.Name,
-			ImageVersion: version, TemplateID: tpl.ID, CreatedAt: now.UTC(),
+			ImageVersion: version, TemplateID: tpl.ID, FCVersion: c.fcVersion,
+			CreatedAt: now.UTC(),
 			ExpiresAt: now.Add(life).UTC(), State: records.StateCreating,
 			HostBootID: c.bootID}}
 	c.inflight[id] = charge
@@ -270,14 +274,22 @@ func (c *Core) build(ctx context.Context, v *vm, a admitted) error {
 
 // load restores the template paused and moves the kernel threads KVM made for it into its leaf
 func (c *Core) load(ctx context.Context, sl *slot, p memory.Prepared) error {
+	return c.withKVM(sl, func() error {
+		err := sl.vmm.LoadSnapshot(ctx, vmm.LoadSpec{StatePath: p.StatePath,
+			MemPath: p.MemPath, ClockRealtime: true})
+		if err != nil {
+			return fmt.Errorf("load: %w", err)
+		}
+		return nil
+	})
+}
+
+// withKVM runs f alone under kvmMu, then moves the KVM threads f made into the slot's leaf
+func (c *Core) withKVM(sl *slot, f func() error) error {
 	c.kvmMu.Lock()
 	before, err := c.d.Cgroups.KVMThreads()
 	if err == nil {
-		err = sl.vmm.LoadSnapshot(ctx, vmm.LoadSpec{StatePath: p.StatePath, MemPath: p.MemPath,
-			ClockRealtime: true})
-		if err != nil {
-			err = fmt.Errorf("load: %w", err)
-		}
+		err = f()
 	}
 	var after []int
 	if err == nil {

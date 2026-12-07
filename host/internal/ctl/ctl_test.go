@@ -161,6 +161,8 @@ func TestCtlRefusesBadRequests(t *testing.T) {
 		{Cmd: "destroy"},
 		{Cmd: "cordon", Args: []string{"--reason", "a\x1b[2Jb"}},
 		{Cmd: "pool init", Args: []string{"--meta", "/dev/sdb1", "--data", "/dev/sdb2"}},
+		{Cmd: "fc-security", Args: []string{"1.18.1"}},
+		{Cmd: "fc-watch"},
 		{Cmd: "allow", Args: []string{"198.51.100.7", "--for", "720h"}},
 	} {
 		resp, err := Call(path, r)
@@ -272,14 +274,16 @@ func TestCtlServeEndsWithContext(t *testing.T) {
 
 func TestCommandsParse(t *testing.T) {
 	ok := map[string][]string{
-		"status":           nil,
-		"cordon":           {"--reason", "kernel update"},
-		"uncordon":         nil,
-		"drain-by":         {"2026-12-08T04:00:00Z"},
-		"destroy":          {"vm-0123456789abcdef0123"},
-		"pool init":        {"--meta", "/dev/disk/by-id/a-part1", "--data=/dev/disk/by-id/a-part2"},
-		"image pull":       {"sha256:" + strings.Repeat("ab", 32)},
+		"status":    nil,
+		"cordon":    {"--reason", "kernel update"},
+		"uncordon":  nil,
+		"drain-by":  {"2026-12-08T04:00:00Z"},
+		"destroy":   {"vm-0123456789abcdef0123"},
+		"pool init": {"--meta", "/dev/disk/by-id/a-part1", "--data=/dev/disk/by-id/a-part2"},
+		"image pull": {"sha256:" + strings.Repeat("ab", 32), "--version", "2026.12.1",
+			"--base-sha256", strings.Repeat("cd", 32), "--kernel-sha256", strings.Repeat("ef", 32)},
 		"template build":   {"--version", "2026.12.1"},
+		"template check":   {"--version", "2026.12.1", "--size", "2x2"},
 		"template retire":  {"2026.12.1"},
 		"template list":    nil,
 		"allow":            {"198.51.100.7", "--for", "2h"},
@@ -290,7 +294,9 @@ func TestCommandsParse(t *testing.T) {
 		"lab destroy":      {"vm-0123456789abcdef0123"},
 		"whois":            {"10108", "2026-12-04T10:00:00Z"},
 		"window now":       nil,
+		"window run":       nil,
 		"fc-security":      {"1.18.1"},
+		"fc-watch":         nil,
 		"ping":             nil,
 		"drain-by (clear)": {"clear"},
 	}
@@ -336,6 +342,8 @@ func TestCommandsParse(t *testing.T) {
 		"lab exec":       {"vm-0123456789abcdef0123", "--"},
 		"whois":          {"70000", "2026-12-04T10:00:00Z"},
 		"fc-security":    {"latest"},
+		"fc-watch":       {"now"},
+		"window run":     {"now"},
 		"certs put":      {"gate.pem", "/root/k.pem"},
 	}
 	for name, args := range bad {

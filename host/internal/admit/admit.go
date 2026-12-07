@@ -243,7 +243,7 @@ func UsedMiB(dirs []string) (int64, error) {
 	return ceilMiB(total), nil
 }
 
-// TemplatesMiB is what the files under dir take on disk in MiB, holes out, links not followed
+// TemplatesMiB is the disk MiB of the files under dir, holes, links and dot names not counted
 func TemplatesMiB(dir string) (int64, error) {
 	fi, err := os.Lstat(dir)
 	if err != nil {
@@ -260,6 +260,12 @@ func TemplatesMiB(dir string) (int64, error) {
 				return nil
 			}
 			return err
+		}
+		if path != dir && strings.HasPrefix(d.Name(), ".") {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if !d.Type().IsRegular() {
 			return nil

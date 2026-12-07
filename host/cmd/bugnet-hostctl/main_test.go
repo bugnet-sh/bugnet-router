@@ -39,13 +39,15 @@ func runArgs(args ...string) (int, string, string) {
 
 func TestEveryCommandReachesTheCore(t *testing.T) {
 	samples := map[string][]string{
-		"status":          nil,
-		"cordon":          {"--reason", "kernel"},
-		"uncordon":        nil,
-		"drain-by":        {"clear"},
-		"destroy":         {"vm-0123456789abcdef0123"},
-		"image pull":      {"sha256:" + strings.Repeat("0f", 32)},
+		"status":   nil,
+		"cordon":   {"--reason", "kernel"},
+		"uncordon": nil,
+		"drain-by": {"clear"},
+		"destroy":  {"vm-0123456789abcdef0123"},
+		"image pull": {"sha256:" + strings.Repeat("0f", 32), "--version", "2026.12.1",
+			"--base-sha256", strings.Repeat("1a", 32), "--kernel-sha256", strings.Repeat("2b", 32)},
 		"template build":  {"--version", "2026.12.1", "--size", "2x2"},
+		"template check":  {"--version", "2026.12.1"},
 		"template retire": {"2026.12.1"},
 		"template list":   nil,
 		"allow":           {"198.51.100.7", "--for", "2h"},
@@ -56,11 +58,11 @@ func TestEveryCommandReachesTheCore(t *testing.T) {
 		"lab destroy":     {"vm-0123456789abcdef0123"},
 		"whois":           {"10108", "2026-12-04T10:00:00Z"},
 		"window now":      nil,
-		"fc-security":     {"1.18.1"},
-		"ping":            nil,
+		"window run":      nil,
 	}
 	for _, c := range ctl.Commands {
-		if c.Local {
+		// ping reaches the core too, then the outside heartbeat, which its own tests cover
+		if c.Local || c.Name == heartbeatCmd {
 			continue
 		}
 		args, ok := samples[c.Name]
@@ -87,6 +89,10 @@ func TestUsageAndFailures(t *testing.T) {
 		if code != 2 || !strings.Contains(errOut, "usage: bugnet-hostctl") {
 			t.Errorf("%q gave %d %q", args, code, errOut)
 		}
+	}
+	// the list says ping sends a real heartbeat, so no operator runs it to read the lines
+	if _, _, errOut := runArgs(); !strings.Contains(errOut, "sends a real ping") {
+		t.Errorf("the usage does not say what ping sends: %q", errOut)
 	}
 	if len(*sent) != 0 {
 		t.Errorf("bad command lines reached the core: %+v", *sent)

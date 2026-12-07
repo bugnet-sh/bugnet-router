@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -395,5 +396,124 @@ func TestSlotHoldTimes(t *testing.T) {
 	b, _ = json.Marshal(running("k8"))
 	if strings.Contains(string(b), "slot_at") || strings.Contains(string(b), "slot_freed_at") {
 		t.Errorf("a record with no slot hold names one: %s", b)
+	}
+}
+
+func TestAllSkipsAPrunedFile(t *testing.T) {
+	t.Run("a tombstone pruned between the listing and its read", func(t *testing.T) {
+		s, _ := open(t)
+		old, live := gone("old", t0), running("live")
+		for _, r := range []Record{old, live} {
+			if err := s.Put(r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Prune takes the tombstone after All listed the folder and before it read the file
+		pruned := false
+		s.beforeRead = func(name string) {
+			if name == old.ID+".json" && !pruned {
+				pruned = true
+				if _, err := s.Prune(t0.Add(48*time.Hour), 24*time.Hour); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		all, err := s.All()
+		if err != nil {
+			t.Fatalf("All failed on a file Prune took: %v", err)
+		}
+		if len(all) != 1 || all[0].ID != live.ID {
+			t.Errorf("All reads %v, want the live record alone", all)
+		}
+	})
+	t.Run("All racing Prune never fails", func(t *testing.T) {
+		s, _ := open(t)
+		for i := range 40 {
+			if err := s.Put(running("live" + strconv.Itoa(i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for round := range 20 {
+			for i := range 20 {
+				if err := s.Put(gone("old"+strconv.Itoa(round)+"-"+strconv.Itoa(i),
+					t0)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.Prune(t0.Add(48*time.Hour), 24*time.Hour)
+				done <- err
+			}()
+			for range 5 {
+				all, err := s.All()
+				if err != nil {
+					t.Fatalf("All racing Prune: %v", err)
+				}
+				if n := len(all); n < 40 {
+					t.Fatalf("All racing Prune read %d records, the 40 live ones at least", n)
+				}
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestRemoveSlotFiles(t *testing.T) {
+	s, dir := open(t)
+	r := running("k9")
+	if err := s.Put(r); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{s.SlotExitPath("bn3-0a1b2c3d"), s.SlotErrPath("bn3-0a1b2c3d"),
+		s.SlotExitPath("bn4-00000001"), s.ExitPath(r.ID), s.ErrPath(r.ID)} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.RemoveSlotFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(got)
+	if want := []string{"bn3-0a1b2c3d", "bn4-00000001"}; !slices.Equal(got, want) {
+		t.Errorf("RemoveSlotFiles names %v, want %v", got, want)
+	}
+	// a VM's own files and its record stay
+	want := []string{r.ID + ".err", r.ID + ".exit", r.ID + ".json"}
+	if left := names(t, filepath.Join(dir, "vms")); !slices.Equal(left, want) {
+		t.Errorf("the folder holds %v, want %v", left, want)
+	}
+	if got, err := s.RemoveSlotFiles(); err != nil || len(got) != 0 {
+		t.Errorf("a second RemoveSlotFiles names %v, %v", got, err)
+	}
+}
+
+func TestRemoveStrayFiles(t *testing.T) {
+	s, dir := open(t)
+	kept := running("kept")
+	if err := s.Put(kept); err != nil {
+		t.Fatal(err)
+	}
+	stray := running("stray").ID
+	for _, p := range []string{s.ExitPath(kept.ID), s.ErrPath(kept.ID), s.ExitPath(stray),
+		s.ErrPath(stray), s.SlotExitPath("bn3-0a1b2c3d")} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.RemoveStrayFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{stray}) {
+		t.Errorf("RemoveStrayFiles names %v, want %s", got, stray)
+	}
+	want := []string{"slot-bn3-0a1b2c3d.exit", kept.ID + ".err", kept.ID + ".exit",
+		kept.ID + ".json"}
+	if left := names(t, filepath.Join(dir, "vms")); !slices.Equal(left, want) {
+		t.Errorf("the folder holds %v, want %v", left, want)
 	}
 }

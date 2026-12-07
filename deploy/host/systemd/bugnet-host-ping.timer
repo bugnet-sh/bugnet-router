@@ -1,0 +1,11 @@
+# Runs the outside heartbeat each minute, a missed one for 5 minutes pages (decision 12.12 a)
+[Unit]
+Description=Bugnet self host outside heartbeat each minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=1s
+Unit=bugnet-host-ping.service
+
+[Install]
+WantedBy=timers.target

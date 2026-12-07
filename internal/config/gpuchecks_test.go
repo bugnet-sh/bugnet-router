@@ -302,12 +302,12 @@ func TestConfigHFBakedImage(t *testing.T) {
 		"[images.hf]\nversion = %q\nref = \"ghcr.io/bugnet-sh/bugnet-base@sha256:" +
 		strings.Repeat("4", 64) + "\"\n"
 	noImage := "providers = [\"hf\"]\n[hf]\nnamespace = \"bugnet-sh\"\nsbx_server = \"baked\"\n"
-	want := `hf.sbx_server = "baked" needs images.hf.version 2026.11.4 or later, the first ` +
+	want := `hf.sbx_server = "baked" needs images.hf.version 2026.12.1 or later, the first ` +
 		"base image that holds sbx-server"
 	runGPUChecks(t, map[string]gpuCheck{
 		"an older image": {
-			pass:   fmt.Sprintf(doc, "baked", "2026.11.4"),
-			refuse: fmt.Sprintf(doc, "baked", "2026.11.3"),
+			pass:   fmt.Sprintf(doc, "baked", "2026.12.1"),
+			refuse: fmt.Sprintf(doc, "baked", "2026.11.4"),
 			want:   want,
 		},
 		"no image version": {
