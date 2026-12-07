@@ -2033,8 +2033,9 @@ func TestShipHostStatusLines(t *testing.T) {
 	}{
 		{"a first ship", "", "", "reboot required|template missing: 2026.12.1 2x2|" +
 			"fc-shipped unreadable: no such file"},
-		{"lines the old core had", "reboot required\ntemplate missing: 2026.12.1 2x2", "",
-			"fc-shipped unreadable: no such file"},
+		// R54, an unread fc-shipped holds the ship even when the old core had it too
+		{"lines the old core had", "reboot required\ntemplate missing: 2026.12.1 2x2\n" +
+			"fc-shipped unreadable: no such file", "", "fc-shipped unreadable: no such file"},
 		// R65, the templates a Firecracker change leaves not ready are no reason to wait
 		{"a Firecracker change", "reboot required", "1.17.0",
 			"fc-shipped unreadable: no such file"},
@@ -2044,6 +2045,16 @@ func TestShipHostStatusLines(t *testing.T) {
 		if strings.ReplaceAll(strings.TrimSuffix(got, "\n"), "\n", "|") != tc.want {
 			t.Errorf("%s: the ship waits on %q, want %q", tc.name, got, tc.want)
 		}
+	}
+	// R54, these lines count though the old core had them, a ship clears each
+	always := "certificate unreadable: relay: no such file\n" +
+		"Firecracker release check unreadable: no such file\n" +
+		"Firecracker v1.17.0 runs, v1.18.0 is shipped\n"
+	got := shipFuncs(t, map[string]string{"BEFORE": always, "STATUS": "version v1 boot b\n" +
+		regexp.MustCompile(`(?m)^`).ReplaceAllString(strings.TrimSuffix(always, "\n"),
+			"problem: ")}, `before=$BEFORE fc_changed=; unexpected "$STATUS"`)
+	if got != always {
+		t.Errorf("the ship does not wait on the lines R54 names:\n%s", got)
 	}
 	for reason, want := range map[string]string{
 		"":                              "",

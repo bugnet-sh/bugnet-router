@@ -97,9 +97,10 @@ In order, a ship:
 8. Writes `fc-shipped` after the restart, so the old core never reads a version it does not
    run, puts a `--relay` pair through `bugnet-hostctl certs put`, and enables the patch window,
    heartbeat and release check timers.
-9. Waits up to 180 s for `bugnet-hostctl status` to read ok: the certificate, release check
-   and `fc-shipped` lines must be gone, and every other problem line must be one the old core
-   already had. If not, the core stays cordoned and the script stops with the lines.
+9. Waits up to 180 s for `bugnet-hostctl status` to read ok: an unread certificate, release
+   check or `fc-shipped` and an old Firecracker still running must be gone even when the old
+   core had them, and every other problem line must be one the old core already had. If not,
+   the core stays cordoned and the script stops with the lines.
 10. Uncordons, unless the old core was cordoned before the ship, whose cordon it keeps.
 
 `--first` has no core to cordon: after step 5 it runs the release's `setup-host.sh --pool`,

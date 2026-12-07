@@ -498,7 +498,8 @@ link_target() {
 # release_fc prints the Firecracker version a release on the server pins
 release_fc() {
 	local v
-	v=$(sed -n 's/^FC_VERSION=//p' "$root$1/deploy/host/pins.conf" 2>/dev/null | tail -n 1)
+	v=$(sed -n 's/^FC_VERSION=//p' "$root$1/deploy/host/pins.conf" 2>/dev/null | tail -n 1) ||
+		true
 	v=$(clean_version "${v//\"/}")
 	[[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$1/deploy/host/pins.conf names no FC_VERSION"
 	printf '%s' "$v"
@@ -747,6 +748,8 @@ put_relay() {
 
 # unexpected prints the problem lines of a status answer the ship waits out, leaving out the
 # cordons, the lines the old core had and, after a Firecracker change, missing templates (R65)
+# The lines of an unread certificate, release check or fc-shipped and of an old binary still
+# running always count (R54)
 unexpected() {
 	local l
 	while IFS= read -r l; do
@@ -754,6 +757,13 @@ unexpected() {
 		'problem: cordoned: '*) continue ;;
 		'problem: '*) l=${l#problem: } ;;
 		*) continue ;;
+		esac
+		case $l in
+		'certificate unreadable'* | 'Firecracker release check unreadable'* | \
+			'fc-shipped unreadable'* | 'Firecracker v'*' runs, v'*' is shipped')
+			printf '%s\n' "$l"
+			continue
+			;;
 		esac
 		if [[ -n $fc_changed && $l == 'template missing: '* ]]; then
 			continue
