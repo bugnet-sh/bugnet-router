@@ -1512,8 +1512,9 @@ const (
 var shipStubs = map[string]string{
 	"ssh":  `log; eval "cmd=\${$#}"; exec sh -c "$cmd"`,
 	"sudo": `[ "$1" = -n ] && shift; exec "$@"`,
-	"systemctl": `log; case "$1" in is-enabled) echo disabled; exit 1;; is-active) exit 0;; ` +
-		`esac; exit 0`,
+	"systemctl": `log; case "$1 $*" in is-enabled*timer*) echo disabled; exit 1;; ` +
+		`is-enabled*) echo enabled; exit 0;; is-active*) exit 0;; esac; exit 0`,
+	"date": `case "$*" in *%Y%m%d*) echo 20261207-0300;; *) echo 2026-12-07T03:00:00Z;; esac`,
 }
 
 // copyTree copies a folder's files but its Go tests
@@ -1895,7 +1896,7 @@ func TestShipHostFirst(t *testing.T) {
 		want  string
 		setup func(t *testing.T) string
 	}{
-		{"a shipped host", nil, []string{"--keys", keys, "--env", env, "--relay", relay},
+		{"a started core", nil, []string{"--keys", keys, "--env", env, "--relay", relay},
 			"already", func(t *testing.T) string { return shipHost(t, nil) }},
 		{"no host.env lines", fresh, []string{"--keys", keys, "--relay", relay},
 			"BUGNET_HOST_PING_URL", nil},
@@ -1909,7 +1910,11 @@ func TestShipHostFirst(t *testing.T) {
 		} else {
 			root = fixture(t, tc.root)
 		}
-		out, err := ship(t, router, root, inactive,
+		over := inactive
+		if tc.setup != nil {
+			over = nil
+		}
+		out, err := ship(t, router, root, over,
 			append([]string{"--dry-run", "--first"}, tc.args...)...)
 		if err == nil || !strings.Contains(out, tc.want) || strings.Contains(out, "+ tar ") {
 			t.Errorf("%s: the first ship went on (%v):\n%s", tc.name, err, out)
