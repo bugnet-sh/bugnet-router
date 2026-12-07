@@ -232,7 +232,7 @@ write() {
 	local m=$1 body=$2 file
 	file=$out/results-$m.json
 	jq --arg m "$m" --arg at "$(date -u +%FT%TZ)" --arg kernel "$(uname -r)" \
-		--arg daemon "$({ "$hostctl" status 2>/dev/null || true; } | head -n 1)" \
+		--arg daemon "$({ "$hostctl" status 2>/dev/null || true; } | grep -m 1 '^version' || true)" \
 		'{mode: $m, at: $at, daemon: $daemon, host_kernel: $kernel} + .' <<<"$body" >"$file"
 	say "wrote $file"
 }
