@@ -225,7 +225,7 @@ func serveCore(ctx context.Context, cfg hostcfg.Config, p paths, c *core.Core, a
 	})
 	wg.Go(func() {
 		err := routes.Serve(ctx, filepath.Join(p.sock, filepath.Base(routes.Socket)), c.Route,
-			func(id string) error { return c.Wake(ctx, id) })
+			func(id string) error { return c.RelayWake(ctx, id) })
 		c.Note("route socket", err)
 	})
 	wg.Go(func() {

@@ -731,12 +731,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(fw, r, http.StatusForbidden, "the route token does not match")
 		return
 	}
-	if rt.Paused {
-		if err := h.rc.Wake(id); err != nil {
-			h.lines.logf("relay: wake %s: %v", id, err)
-			refuse(fw, r, http.StatusBadGateway, "no such sandbox")
-			return
-		}
+	// the lookup wakes nothing, so a request with its token resumes a paused VM and counts as use
+	if err := h.rc.Wake(id); err != nil {
+		h.lines.logf("relay: wake %s: %v", id, err)
+		refuse(fw, r, http.StatusBadGateway, "no such sandbox")
+		return
 	}
 	t.rt = rt
 	h.proxy.ServeHTTP(fw, r.WithContext(context.WithValue(ctx, targetKey{}, t)))

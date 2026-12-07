@@ -722,32 +722,24 @@ func (c *Core) OpenGate(ctx context.Context, _ Caller, id string, port int) (str
 	return base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
-// Route answers the relay's route to a VM with a token, waking it first as any request does
+// Route answers the relay's route to a VM with a token, waking nothing and counting as no use
 func (c *Core) Route(id string) (routes.Route, bool) {
-	routable := func(v *vm) bool {
-		return v != nil && c.vms[id] == v && !v.ending && v.rec.State != records.StateCreating &&
-			v.rec.RouteTokenHash != "" && v.slot != nil
-	}
-	c.mu.Lock()
-	v := c.vms[id]
-	ok := routable(v)
-	c.mu.Unlock()
-	if !ok {
-		return routes.Route{}, false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), wakeWait)
-	defer cancel()
-	if err := c.Wake(ctx, id); err != nil {
-		return routes.Route{}, false
-	}
-	// the route is read after the wake, so a VM that ended while the wake waited answers none
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !routable(v) {
+	v := c.vms[id]
+	if v == nil || v.ending || v.rec.State == records.StateCreating ||
+		v.rec.RouteTokenHash == "" || v.slot == nil {
 		return routes.Route{}, false
 	}
 	return routes.Route{ID: id, Slot: v.slot.n, Addr: v.slot.net.G, Port: v.rec.GatePort,
-		TokenHash: v.rec.RouteTokenHash}, true
+		TokenHash: v.rec.RouteTokenHash, Paused: v.paused}, true
+}
+
+// RelayWake wakes a VM for a relay request whose token matched, within wakeWait
+func (c *Core) RelayWake(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, wakeWait)
+	defer cancel()
+	return c.Wake(ctx, id)
 }
 
 // Cordon refuses new creates for the operator's reason until Uncordon

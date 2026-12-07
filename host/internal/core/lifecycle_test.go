@@ -450,8 +450,14 @@ func TestEveryCallWakesAPausedVM(t *testing.T) {
 	r.advance(70 * time.Second)
 	r.core.Sweep()
 	r.clearLog()
-	if _, ok := r.core.Route(rec.ID); !ok {
-		t.Fatal("no route to a VM with a token")
+	rt, ok := r.core.Route(rec.ID)
+	if !ok || !rt.Paused || slices.Contains(r.steps(), "resume") {
+		t.Fatalf("the lookup answered %+v %v and did %v, want paused and no wake", rt, ok,
+			r.steps())
+	}
+	// the relay asks the wake once the token matched (TestAWrongTokenNeverWakesAPausedVM)
+	if err := r.core.RelayWake(context.Background(), rec.ID); err != nil {
+		t.Fatal(err)
 	}
 	if got := r.steps(); !subsequence(got, []string{"resume", "balloon 0"}) {
 		t.Errorf("a relay request to a paused VM did %v, want a wake first", got)
@@ -2157,7 +2163,8 @@ func TestEscapeDuringTheCreateEndsItThroughTheCreate(t *testing.T) {
 	}
 }
 
-func TestRouteAnswersNoVMThatEndedDuringItsWake(t *testing.T) {
+// TestRouteNeverWaitsOnTheVMM answers at once while an act holds the VMM, and none once it ends
+func TestRouteNeverWaitsOnTheVMM(t *testing.T) {
 	r := newRig(t)
 	rec := r.create(r.prod(), "k1", "2x2", time.Hour)
 	if _, err := r.core.OpenGate(context.Background(), r.prod(), rec.ID, 29417); err != nil {
@@ -2171,9 +2178,13 @@ func TestRouteAnswersNoVMThatEndedDuringItsWake(t *testing.T) {
 		_, ok := r.core.Route(rec.ID)
 		routed <- ok
 	}()
-	// the wake signal shows the route passed its first look and waits on ops
-	for len(v.wake) == 0 {
-		time.Sleep(time.Millisecond)
+	select {
+	case ok := <-routed:
+		if !ok {
+			t.Error("no route to a running VM with a token")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lookup waited on the VMM")
 	}
 	destroyed := make(chan error, 1)
 	go func() {
@@ -2185,10 +2196,10 @@ func TestRouteAnswersNoVMThatEndedDuringItsWake(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	v.ops.Unlock()
-	if <-routed {
-		t.Error("Route answered a VM that ended while its wake waited")
+	if _, ok := r.core.Route(rec.ID); ok {
+		t.Error("Route answered a VM whose end began")
 	}
+	v.ops.Unlock()
 	if err := <-destroyed; err != nil {
 		t.Fatal(err)
 	}

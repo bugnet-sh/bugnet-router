@@ -55,7 +55,7 @@ type answer struct {
 // Serve answers lookups and wakes alone, on a socket of mode 0660 in group bnrelay, until ctx ends
 func Serve(ctx context.Context, path string, src func(id string) (Route, bool),
 	wake func(id string) error) error {
-	// src is Core.Route, which wakes a paused VM, so a lookup counts as a relay request
+	// src is Core.Route, which wakes nothing, the relay asking wake once the token matched
 	return serveNamed(ctx, path, src, wake, relayUser)
 }
 

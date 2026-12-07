@@ -2,11 +2,13 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -202,5 +204,67 @@ func TestRelayRechecksTheRouteAfterItsDial(t *testing.T) {
 	}
 	if hits := g.reached(); len(hits) != 0 {
 		t.Errorf("a's request reached slot %d's gate after b took it: %v", a.Slot, hits)
+	}
+}
+
+// TestAWrongTokenNeverWakesAPausedVM resumes and counts as activity only a request with the token
+func TestAWrongTokenNeverWakesAPausedVM(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	a := r.create(r.prod(), "a", "canary", time.Hour)
+	tok, err := r.core.OpenGate(ctx, r.prod(), a.ID, 29417)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &slotGate{}
+	g.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Bugnet-Gate-Response", "1")
+	}))
+	defer g.srv.Close()
+	dial := func(ctx context.Context, _ netip.Addr) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", g.srv.Listener.Addr().String())
+	}
+	front := httptest.NewServer(relay.Handler(coreRoutes{r.core}, dial))
+	defer front.Close()
+	send := func(tok string) int {
+		t.Helper()
+		q, _ := http.NewRequest(http.MethodGet, front.URL+"/", nil)
+		q.Header.Set(relay.HeaderVM, a.ID)
+		q.Header.Set(relay.HeaderToken, tok)
+		resp, err := front.Client().Do(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	active := func() time.Time {
+		r.core.mu.Lock()
+		defer r.core.mu.Unlock()
+		return r.core.vms[a.ID].active
+	}
+	wrong := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	// a running VM's idle time goes on through a wrong token
+	before := active()
+	r.advance(time.Second)
+	if got := send(wrong); got != http.StatusForbidden || !active().Equal(before) {
+		t.Errorf("a wrong token gave %d and moved the VM's activity to %v", got, active())
+	}
+	r.core.Sweep()
+	r.advance(61 * time.Second)
+	r.core.Sweep()
+	if !r.core.paused(a.ID) {
+		t.Fatalf("the idle VM did not pause: %v", r.steps())
+	}
+	r.clearLog()
+	if got := send(wrong); got != http.StatusForbidden || slices.Contains(r.steps(), "resume") ||
+		!r.core.paused(a.ID) {
+		t.Errorf("a wrong token gave %d, did %v, paused %v", got, r.steps(), r.core.paused(a.ID))
+	}
+	if got := send(tok); got != http.StatusOK || r.core.paused(a.ID) ||
+		!slices.Contains(r.steps(), "resume") {
+		t.Errorf("the token gave %d, did %v, paused %v", got, r.steps(), r.core.paused(a.ID))
 	}
 }

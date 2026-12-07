@@ -431,6 +431,8 @@ func TestWakesPausedVM(t *testing.T) {
 		t.Errorf("the relay dialed after a failed wake: %v", r.b.all())
 	}
 
+	// a running VM's request with its token counts as its use, through the same wake
+	r.rc.wakeErr = nil
 	rt.Paused = false
 	r.rc.routes[vmA] = rt
 	r.b = &book{}
@@ -438,8 +440,8 @@ func TestWakesPausedVM(t *testing.T) {
 	if resp := r.get(t, r.routed()); resp.StatusCode != http.StatusOK {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
-	if n := r.b.count("wake "); n != 0 {
-		t.Errorf("the relay woke a running VM: %v", r.b.all())
+	if got := r.b.all(); !slices.Equal(got, want) {
+		t.Errorf("the relay did %v for a running VM, want %v", got, want)
 	}
 }
 
@@ -481,7 +483,7 @@ func TestRelayRechecksTheRouteAfterTheDial(t *testing.T) {
 	if resp := r.get(t, r.routed()); resp.StatusCode != http.StatusOK {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
-	want := []string{"lookup " + vmA, "dial " + gA.String(), "lookup " + vmA}
+	want := []string{"lookup " + vmA, "wake " + vmA, "dial " + gA.String(), "lookup " + vmA}
 	if got := r.b.all(); !slices.Equal(got, want) {
 		t.Errorf("the relay did %v, want %v", got, want)
 	}

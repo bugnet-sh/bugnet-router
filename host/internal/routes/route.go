@@ -16,6 +16,6 @@ type Route struct {
 	Port int `json:"port"`
 	// TokenHash is the lowercase hex SHA-256 of the decoded 32-byte route token (S25)
 	TokenHash string `json:"token_hash"`
-	// Paused says the VM's vCPUs were paused when the route was read, so the relay wakes it
+	// Paused says the VM's vCPUs were paused when the route was read, which the lookup leaves so
 	Paused bool `json:"paused,omitempty"`
 }
