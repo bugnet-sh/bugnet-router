@@ -801,6 +801,7 @@ func TestUdevKeepsOffThinDevices(t *testing.T) {
 		}
 	}
 	// The pool's partitions are never probed and keep a link of their own (R36, Task 11)
+	// The other rules flag keeps 69-bcache.rules from probing and registering the data partition
 	var part string
 	for _, l := range strings.Split(joined, "\n") {
 		if strings.Contains(l, `ENV{PARTNAME}`) {
@@ -809,7 +810,8 @@ func TestUdevKeepsOffThinDevices(t *testing.T) {
 	}
 	for _, want := range []string{`ENV{DEVTYPE}=="partition"`,
 		`ENV{PARTNAME}=="bugnet-thin-meta|bugnet-thin-data"`,
-		`ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1"`, `OPTIONS:="nowatch"`,
+		`ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1"`,
+		`ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"`, `OPTIONS:="nowatch"`,
 		`SYMLINK+="disk/by-id/$env{PARTNAME}"`} {
 		if !strings.Contains(part, want) {
 			t.Errorf("the rule for the pool's partitions lacks %s:\n%s", want, part)
