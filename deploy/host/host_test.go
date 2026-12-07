@@ -1529,6 +1529,48 @@ func TestCheckHostDaemonItems(t *testing.T) {
 	}
 }
 
+// unit-files reads the units ship-host.sh installs only once the daemon is shipped (R54)
+func TestCheckHostUnitFilesBeforeShip(t *testing.T) {
+	setup := []string{"bugnet-host.service", "bugnet-host-relay.socket",
+		"bugnet-host-relay.service", "bugnet-host-logs.service", `run-bugnet\x2dhost-jail.mount`}
+	shipped := []string{"bugnet-host-window.service", "bugnet-host-window.timer",
+		"bugnet-host-ping.service", "bugnet-host-ping.timer", "bugnet-host-fcwatch.service",
+		"bugnet-host-fcwatch.timer"}
+	installed := func(names []string) map[string]string {
+		files := map[string]string{}
+		for _, u := range names {
+			files["etc/systemd/system/"+u] = read(t, "systemd/"+u)
+		}
+		return files
+	}
+	current := map[string]string{"opt/bugnet/host/current/": ""}
+
+	out, err := checkHost(t, fixture(t, installed(setup)), nil, "unit-files")
+	if err != nil || !strings.Contains(out, "ok unit-files: ") {
+		t.Errorf("a host setup-host.sh set up fails unit-files before its first ship (%v):\n%s",
+			err, out)
+	}
+	out, err = checkHost(t, fixture(t, with(installed(setup), current)), nil, "unit-files")
+	if err == nil || !strings.Contains(out, "fail unit-files: ") {
+		t.Errorf("a shipped host with none of the ship's units passes unit-files:\n%s", out)
+	}
+	for _, u := range shipped {
+		if !strings.Contains(out, "/etc/systemd/system/"+u+" is missing") {
+			t.Errorf("unit-files does not name %s on a shipped host:\n%s", u, out)
+		}
+	}
+	out, err = checkHost(t, fixture(t, with(installed(setup), installed(shipped), current)), nil,
+		"unit-files")
+	if err != nil || !regexp.MustCompile(`(?m)^ok unit-files$`).MatchString(out) {
+		t.Errorf("a shipped host with every unit does not read ok (%v):\n%s", err, out)
+	}
+	// the setup units still count before the first ship
+	out, err = checkHost(t, fixture(t, installed(shipped)), nil, "unit-files")
+	if err == nil || !strings.Contains(out, "bugnet-host.service is missing") {
+		t.Errorf("unit-files passed with the core unit missing (%v):\n%s", err, out)
+	}
+}
+
 // The releases of the ship-host.sh tests, one before the running one, the running one, a new one
 const (
 	prevRelease = "20261130-0900-0000000"

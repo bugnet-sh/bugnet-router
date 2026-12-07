@@ -25,9 +25,10 @@ revert=bugnet-host-nft-revert
 # every VM runs in a scope of its own under bugnet-vms.slice, never in the core's unit (R7)
 vm_scopes=0::/bugnet.slice/bugnet-vms.slice/bugnet-vm-
 units=(bugnet-host.service bugnet-host-relay.socket bugnet-host-relay.service
-	bugnet-host-logs.service bugnet-host-window.service bugnet-host-window.timer
-	bugnet-host-ping.service bugnet-host-ping.timer bugnet-host-fcwatch.service
-	bugnet-host-fcwatch.timer 'run-bugnet\x2dhost-jail.mount')
+	bugnet-host-logs.service 'run-bugnet\x2dhost-jail.mount')
+# The units only ship-host.sh installs, read once the daemon is shipped (R54)
+ship_units=(bugnet-host-window.service bugnet-host-window.timer bugnet-host-ping.service
+	bugnet-host-ping.timer bugnet-host-fcwatch.service bugnet-host-fcwatch.timer)
 # The timers ship-host.sh enables, the patch window, the outside heartbeat, the release check
 timers=(bugnet-host-window.timer bugnet-host-ping.timer bugnet-host-fcwatch.timer)
 # The route a slot's address meets once its slot is torn down (R47), host.toml's slot_prefix
@@ -454,8 +455,13 @@ check_mining_pools() {
 }
 
 check_unit_files() {
-	local u why bad=
-	for u in "${units[@]}"; do
+	local u why bad= all=("${units[@]}") note=
+	if daemon_shipped; then
+		all+=("${ship_units[@]}")
+	else
+		note="the window, ping and fcwatch units wait for ship-host.sh --first"
+	fi
+	for u in "${all[@]}"; do
 		if why=$(shipped_mismatch "systemd/$u" "/etc/systemd/system/$u"); then
 			bad="$bad $why;"
 		fi
@@ -463,7 +469,7 @@ check_unit_files() {
 	if [[ -n $bad ]]; then
 		fail unit-files "${bad# }"
 	else
-		ok unit-files
+		ok unit-files "$note"
 	fi
 }
 
