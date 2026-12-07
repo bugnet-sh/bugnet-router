@@ -742,3 +742,16 @@ func CachePreRead(g *cgroup.Group, exe string) func(string) error {
 		return nil
 	}
 }
+
+// blkidFound is what blkid -o export saw on a device, less its name and its partition entry
+func blkidFound(out string) string {
+	var found []string
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" || strings.HasPrefix(l, "DEVNAME=") || strings.HasPrefix(l, "PART_ENTRY_") {
+			continue
+		}
+		found = append(found, l)
+	}
+	return strings.Join(found, " ")
+}

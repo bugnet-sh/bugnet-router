@@ -254,11 +254,13 @@ func (sysDM) checkBlank(dev string) error {
 	switch {
 	case errors.As(err, &ee) && ee.ExitCode() == 2:
 		return nil
-	case err == nil:
-		return fmt.Errorf("disk: %s holds data blkid knows, wipe it by hand first: %s", dev,
-			strings.ReplaceAll(out, "\n", " "))
+	case err != nil:
+		return err
 	}
-	return err
+	if found := blkidFound(out); found != "" {
+		return fmt.Errorf("disk: %s holds data blkid knows, wipe it by hand first: %s", dev, found)
+	}
+	return nil
 }
 
 func (sysDM) zeroHead(dev string) error {

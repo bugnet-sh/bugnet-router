@@ -66,6 +66,24 @@ func TestParseStatus(t *testing.T) {
 	}
 }
 
+// A pool partition carries its GPT entry, which blkid prints, and that alone is no data
+func TestBlkidFoundSkipsThePartitionEntry(t *testing.T) {
+	entry := "DEVNAME=/dev/disk/by-id/bugnet-thin-meta\nPART_ENTRY_SCHEME=gpt\n" +
+		"PART_ENTRY_NAME=bugnet-thin-meta\nPART_ENTRY_NUMBER=1\nPART_ENTRY_DISK=8:16"
+	for _, c := range []struct{ out, want string }{
+		{entry, ""},
+		{"", ""},
+		{entry + "\nUUID=f63c\nTYPE=ext4\nUSAGE=filesystem",
+			"UUID=f63c TYPE=ext4 USAGE=filesystem"},
+		{"DEVNAME=/dev/loop3\nPTUUID=ab12\nPTTYPE=gpt", "PTUUID=ab12 PTTYPE=gpt"},
+		{entry + "\nTYPE=LVM2_member", "TYPE=LVM2_member"},
+	} {
+		if got := blkidFound(c.out); got != c.want {
+			t.Errorf("blkidFound(%q) = %q, want %q", c.out, got, c.want)
+		}
+	}
+}
+
 func TestParseIOErrors(t *testing.T) {
 	for in, want := range map[string]int64{"0xf6\n": 246, "0x0": 0, "17": 17} {
 		got, err := parseCount(in)
