@@ -103,7 +103,8 @@ In order, a ship:
    the parts a restart may forget: an operator's reason, a suspected escape and a failed disk
    (a new core finds a kernel I/O line only while the kernel's ring still holds it). A person
    uncordons a kept disk part once the disk is replaced. The parts the core sets itself
-   (recovery, a full pool, host table, Firecracker, the window) it sets again on its own.
+   (recovery, a full pool, host table, Firecracker, the window) it sets again on its own. Just
+   before the restart it reads the old core once more and keeps a part raised during the wait.
 7. Restarts the core, the relay and the log drain, and the relay's socket too when its unit
    changed. VMs keep running. A core forgets its cordons as it restarts, so the new core is
    cordoned at once, with the kept reason if there is one, as soon as it answers (up to
@@ -118,7 +119,9 @@ In order, a ship:
    every other problem line must be one the old core already had. If not, the core stays
    cordoned for the kept reason and `ship-host status not ok`, and the script stops with the
    lines. A later ship or `--rollback` keeps that kept reason. A window that comes due during
-   the wait stops it at once, leaving the cordon for the window's reboot to clear.
+   the ship stops it at once, leaving the cordon for the window's reboot to clear. The core
+   that comes up after that reboot runs the new release uncordoned with its status never read,
+   so read `bugnet-hostctl status` then, and cordon it until that reads ok.
 10. Uncordons and reads the core take creates, unless a reason was kept, whose cordon stays.
 
 The server half holds `/run/lock/bugnet-ship-host.lock`, so a second ship waits its turn, and

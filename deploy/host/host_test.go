@@ -2313,6 +2313,35 @@ echo "after the ship: $(sed -n 2p <<<"$("$current/bugnet-hostctl" status)")"
 	}
 }
 
+// r2 review m1, an escape raised while the old core waits out its creates outlives the restart
+func TestShipHostRereadsOldCore(t *testing.T) {
+	out, calls := shipCore(t, nil, `
+read_core
+wait_creates() { echo "escape suspected" > "$current/escape"; }
+restart_core
+wait_status >/dev/null
+open_sales
+echo "after the ship: $(cordon_of "$("$current/bugnet-hostctl" status)")"
+`)
+	if !strings.Contains(out, "after the ship: escape suspected\n") ||
+		!strings.Contains(calls, "cordon --reason ship-host\nstatus\ncordon --reason escape "+
+			"suspected\n") || strings.Contains(calls, "uncordon") {
+		t.Errorf("an escape raised before the restart was forgotten:\n%s\n%s", out, calls)
+	}
+	// a window that comes due before the restart stops the ship with the old core cordoned
+	out, calls = shipCore(t, nil, `
+read_core
+wait_creates() { echo window > "$current/window"; }
+systemctl() { echo restarted; }
+if ! ( restart_core ) 2>&1; then echo "the ship failed"; fi
+`)
+	if !strings.Contains(out, "the patch window came due during the ship") ||
+		!strings.Contains(out, "the ship failed") || strings.Contains(out, "restarted") ||
+		strings.Contains(calls, "uncordon") {
+		t.Errorf("a window due before the restart did not stop the ship:\n%s\n%s", out, calls)
+	}
+}
+
 // review I1, a cordon the restarted core sets itself holds the ship, the window stops it at once
 func TestShipHostWaitsOnCoreCordons(t *testing.T) {
 	out, calls := shipCore(t, nil, `
@@ -2333,7 +2362,7 @@ echo window > "$current/window"
 if ! ( wait_status ) 2>&1; then echo "the ship failed"; fi
 `)
 	if !strings.Contains(out, "the patch window came due during the ship") ||
-		strings.Contains(calls, "uncordon") || strings.Count(calls, "status") != 2 {
+		strings.Contains(calls, "uncordon") || strings.Count(calls, "status") != 3 {
 		t.Errorf("a window that came due mid-ship was waited on or uncordoned:\n%s\n%s", out,
 			calls)
 	}

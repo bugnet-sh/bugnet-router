@@ -766,6 +766,7 @@ restart_core() {
 		run "$ctl" cordon --reason "$(hold_reason)" || die "the running core took no cordon," \
 			"and $current names $version now, restart it by hand or roll back with --rollback"
 		wait_creates
+		recheck_core "$ctl"
 	else
 		say "bugnet-host.service is not running, so nothing is cordoned"
 	fi
@@ -776,6 +777,32 @@ restart_core() {
 		run systemctl restart "${restart_units[@]}"
 	fi
 	hold_new
+}
+
+# recheck_core reads the old core again just before its restart, carrying a part raised since
+recheck_core() {
+	local out
+	if ((dry)); then
+		printf '+ %s status, a cordon part raised since the first read carried too\n' "$1"
+		return 0
+	fi
+	out=$("$1" status 2>/dev/null </dev/null) || true
+	if ! grep -q '^version ' <<<"$out"; then
+		return 0
+	fi
+	if has_part "$(cordon_of "$out")" window; then
+		window_due
+	fi
+	# an escape or disk cordon raised during the wait for creates, which the restart would forget
+	held=$(reason_text "$(kept_cordon "${held:+$held; }$(cordon_of "$out")")" "$held_max")
+}
+
+# window_due stops a ship the patch window came due in, leaving the cordon for its reboot
+window_due() {
+	die "the patch window came due during the ship, so the core stays cordoned and the" \
+		"window's reboot clears that, while an uncordon would call the window off. The core" \
+		"after that reboot runs $version uncordoned and unchecked, so read" \
+		"$current/bugnet-hostctl status then, and cordon it until that reads ok"
 }
 
 # hold_new cordons the restarted core until its status is read, since a core forgets its cordons
@@ -797,6 +824,7 @@ hold_new() {
 		"not cordoned, cordon it with $current/bugnet-hostctl cordon --reason '$reason' once it" \
 		"answers, read journalctl -u bugnet-host, then roll back with ship-host.sh --rollback"
 }
+
 # first_start makes the pool before the core's first start, then starts the units (Task 11)
 first_start() {
 	run bash "$base/$version/deploy/host/setup-host.sh" --pool
@@ -893,8 +921,7 @@ wait_status() {
 		if grep -q '^version ' <<<"$out"; then
 			if has_part "$(cordon_of "$out")" window; then
 				printf '%s\n' "$out" >&2
-				die "the patch window came due during the ship, so the core stays cordoned" \
-					"and its reboot clears that, while an uncordon would call the window off"
+				window_due
 			fi
 			left=$(unexpected "$out")
 			if [[ -z $left ]]; then
