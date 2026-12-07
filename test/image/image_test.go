@@ -285,3 +285,96 @@ func TestBoatTargetKeepsTheSSHUnits(t *testing.T) {
 		t.Fatalf("output %s", out)
 	}
 }
+
+// TestFinishTargetSelf finishes the image for the self provider with no network, as CI does
+func TestFinishTargetSelf(t *testing.T) {
+	needDocker(t)
+	tag := buildImage(t)
+	resolvers := strings.Fields(strings.Trim(pin(t, "SELF_RESOLVERS"), `"`))
+	eq(t, len(resolvers), 2)
+	// one container finishes and reads, since a container mounts its own resolver, name and hosts
+	script := `set -e
+/usr/local/lib/bugnet/setup-image.sh finish --target self >/dev/null
+echo "resolv=$(grep '^nameserver ' /etc/resolv.conf | cut -d' ' -f2 | tr '\n' ' ')"
+echo "init=$(readlink /sbin/bugnet-init)"
+echo "init_runs=$(test -x /sbin/bugnet-init && echo yes)"
+echo "host_keys=$(ls /etc/ssh/ssh_host_* 2>/dev/null | wc -l)"
+echo "seed=$(test -e /var/lib/systemd/random-seed && echo left || echo gone)"
+echo "machine_id=$(stat -c '%s %a' /etc/machine-id)"
+echo "hostname=$(cat /etc/hostname)"
+echo "hosts=$(grep -cx '127.0.1.1 bugnet' /etc/hosts)"
+echo "tmp=$(stat -c '%a' /tmp) $(find /tmp -mindepth 1 | wc -l)"
+echo "target=$(jq -r .target /etc/bugnet/image.json)"
+cat /etc/bugnet/image.json >/tmp/manifest.json
+echo "manifest=$(jq -c . /tmp/manifest.json)"
+rm /tmp/manifest.json`
+	var stderr bytes.Buffer
+	cmd := exec.Command("docker", "run", "--rm", "--platform", platform, "--network", "none",
+		"--entrypoint", "bash", tag, "-c", script)
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("finish --target self: %v\n%s%s", err, out, stderr.Bytes())
+	}
+	got := map[string]string{}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
+		k, v, _ := strings.Cut(line, "=")
+		got[k] = v
+	}
+	eq(t, got["resolv"], strings.Join(resolvers, " ")+" ")
+	eq(t, got["init"], image.RunnerPath)
+	eq(t, got["init_runs"], "yes")
+	eq(t, got["host_keys"], "0")
+	eq(t, got["seed"], "gone")
+	eq(t, got["machine_id"], "0 444")
+	eq(t, got["hostname"], "bugnet")
+	eq(t, got["hosts"], "1")
+	eq(t, got["tmp"], "1777 0")
+	eq(t, got["target"], "self")
+	m, err := image.Parse([]byte(got["manifest"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, m.Target, "self")
+	eq(t, m.Version, strings.TrimSpace(readFile(t, filepath.Join(repoRoot(t),
+		"deploy/image/VERSION"))))
+	// The tool probe ran with no network, so it measured what the image holds
+	eq(t, m.Tools["python3"], "3.12")
+	checkSBXServer(t, tag, m)
+}
+
+// TestSelfEtcNeverFollowsALink writes the three files over links of an exported tree in place
+func TestSelfEtcNeverFollowsALink(t *testing.T) {
+	needDocker(t)
+	root := repoRoot(t)
+	script := `set -e
+mkdir -p /tree/etc /outside
+echo keep >/outside/resolv.conf
+ln -s /outside/resolv.conf /tree/etc/resolv.conf
+ln -s /outside/hostname /tree/etc/hostname
+bash /image/setup-image.sh self-etc --root /tree
+echo "outside=$(cat /outside/resolv.conf) $(ls /outside | wc -l)"
+echo "links=$(find /tree/etc -type l | wc -l)"
+echo "hostname=$(cat /tree/etc/hostname)"
+echo "resolv=$(grep -c '^nameserver ' /tree/etc/resolv.conf)"`
+	out, err := exec.Command("docker", "run", "--rm", "--network", "none",
+		"-v", filepath.Join(root, "deploy/image")+":/image:ro", pin(t, "BASE_IMAGE"),
+		"bash", "-c", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, want := range []string{"outside=keep 1", "links=0", "hostname=bugnet", "resolv=2"} {
+		if !strings.Contains(string(out), want+"\n") && !strings.HasSuffix(string(out), want) {
+			t.Errorf("self-etc gave\n%s\nwant %s", out, want)
+		}
+	}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}

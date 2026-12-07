@@ -39,6 +39,9 @@ type Error struct {
 	// PriceCapped says only the order's own price cap left nothing to rent, which is no fault of
 	// the provider's
 	PriceCapped bool
+	// Admission says the provider's own admission turned the start away for now, full, cordoned
+	// or without a template, which is no fault of its health
+	Admission bool
 }
 
 func (e *Error) Error() string {

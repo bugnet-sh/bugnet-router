@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -304,6 +305,11 @@ func TestErrorMap(t *testing.T) {
 			Labels: ownedLabels, Lifetime: 15 * time.Minute,
 		})
 		requireError(t, c.name+" on CreateVM", err, c.code, c.failOver, c.unmade)
+		// Only the daemon's admission refusals stay out of the router's breaker
+		admission := c.code == provider.CodeCapacity
+		if e, _ := provider.AsError(err); e.Admission != admission {
+			t.Fatalf("%s: Admission %v, want %v", c.name, e.Admission, admission)
+		}
 		if n := f.count("CreateVM"); n != i+1 {
 			t.Fatalf("%s: the fake saw %d creates, want %d", c.name, n, i+1)
 		}
@@ -613,6 +619,75 @@ func TestExecSendsCwdAndEnv(t *testing.T) {
 	}
 	if code, err := stream.Wait(); code != 0 || err != nil {
 		t.Errorf("Wait gave %d, %v", code, err)
+	}
+}
+
+func TestExecLongArgvExact(t *testing.T) {
+	f := newFakeHost(t)
+	p := f.provider(t, pollOff())
+	ref := mustCreate(t, p, "key-long")
+	dir := t.TempDir()
+	var b strings.Builder
+	for b.Len() < 100_000 {
+		b.WriteString("it's \"quoted\" \\ $HOME `id` && <in >out é ✓ '' \n\t")
+	}
+	word := b.String()
+	short := []string{"sh", "-c", `printf '%s' "$1"`, "sh", "short"}
+	nul := "a\x00b" + strings.Repeat("x", inlineExecJSON)
+	for _, c := range []struct {
+		argv    []string
+		want    string
+		spilled bool
+		refused bool
+	}{
+		{short, "short", false, false},
+		{[]string{"sh", "-c", `printf '%s|%s|%s' "$(pwd -P)" "$GREETING" "$1"`, "sh", word},
+			"|hi|" + word, true, false},
+		{[]string{"sh", "-c", "printf '%s' '" + strings.ReplaceAll(word, "'", `'\''`) + "'"},
+			word, true, false},
+		// A long word holding NUL goes whole, to be refused as a short one is
+		{[]string{"sh", "-c", `printf '%s' "$1"`, "sh", nul}, "", false, true},
+	} {
+		f.mu.Lock()
+		writes := f.calls["WriteFile"]
+		f.mu.Unlock()
+		stream, err := p.Exec(t.Context(), ref, provider.ExecSpec{
+			Argv: c.argv, Cwd: dir, Env: map[string]string{"GREETING": "hi"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(stream)
+		code, werr := stream.Wait()
+		_ = stream.Close()
+		want := c.want
+		if strings.HasPrefix(want, "|") {
+			resolved, _ := filepath.EvalSymlinks(dir)
+			want = resolved + want
+		}
+		if c.refused {
+			requireError(t, "a long exec holding NUL", err, provider.CodeInvalid, false, false)
+		} else if err != nil || werr != nil || code != 0 || string(got) != want {
+			t.Fatalf("an exec of %d argv bytes gave %d bytes, exit %d, %v, %v, want %d bytes",
+				len(strings.Join(c.argv, "")), len(got), code, err, werr, len(want))
+		}
+		f.mu.Lock()
+		sent := f.execs[len(f.execs)-1]
+		wrote := f.calls["WriteFile"] - writes
+		f.mu.Unlock()
+		if spilled := !slices.Equal(sent, c.argv); spilled != c.spilled ||
+			(wrote != 0) != c.spilled {
+			t.Fatalf("the daemon got %d words and %d writes, spilled %v, want spilled %v",
+				len(sent), wrote, spilled, c.spilled)
+		}
+		if c.spilled && (len(sent) != 2 || sent[0] != "/bin/sh" ||
+			!strings.HasPrefix(sent[1], spillDir+"/")) {
+			t.Fatalf("a spilled exec ran %q", sent)
+		}
+	}
+	if left, err := os.ReadDir(f.spills); err != nil || len(left) != 0 {
+		t.Fatalf("the spill folder holds %d files, %v, want none once each script ran", len(left),
+			err)
 	}
 }
 

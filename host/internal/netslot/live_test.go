@@ -755,3 +755,29 @@ func TestCutRulesLoad(t *testing.T) {
 		t.Errorf("the cut drops nothing it counts: %+v", c)
 	}
 }
+
+func TestTeardownFlushesConntrack(t *testing.T) {
+	live(t)
+	requireHostTable(t)
+	p := livePolicy(t)
+	s := setupSlot(t, 509, p)
+	g := attachGuest(t, s, p)
+	for i := range 3 {
+		if err := askDNS(g, uint16(0x5400+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := countConntrack(s.H, s.G)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Fatal("the guest's DNS left no host conntrack entry for its slot, so nothing is proved")
+	}
+	if err := Teardown(s); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := countConntrack(s.H, s.G); err != nil || left != 0 {
+		t.Errorf("%d of %d host entries for slot %d outlive its teardown: %v", left, n, s.N, err)
+	}
+}

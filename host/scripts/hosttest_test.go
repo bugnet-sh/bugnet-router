@@ -49,13 +49,21 @@ func readPins(t *testing.T, path string) map[string]string {
 // dryRun runs host-test.sh --dry-run with a cache and SSH target of the test's own
 func dryRun(t *testing.T, script string, args ...string) (string, error) {
 	t.Helper()
+	return dryRunWith(t, nil, script, args...)
+}
+
+// dryRunWith is dryRun with env added after the test's own settings
+func dryRunWith(t *testing.T, env []string, script string, args ...string) (string, error) {
+	t.Helper()
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash is not installed")
 	}
 	cmd := exec.Command(bash, append([]string{script, "--dry-run"}, args...)...)
 	cmd.Env = append(os.Environ(), "BUGNET_HOST_TEST_CACHE="+t.TempDir(),
-		"BUGNET_HOST_SSH=-o BatchMode=yes tester@192.0.2.10", "BUGNET_HOST_TEST_TIMEOUT=")
+		"BUGNET_HOST_SSH=-o BatchMode=yes tester@192.0.2.10", "BUGNET_HOST_TEST_TIMEOUT=",
+		"BUGNET_HOST_LONG=")
+	cmd.Env = append(cmd.Env, env...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -106,6 +114,8 @@ func TestHostTestDryRunOrder(t *testing.T) {
 		"+ check <.kernel>/" + pins["KERNEL_ASSET"] + " " + pins["KERNEL_SHA256"],
 		"+ env GOWORK=off GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o " +
 			"<bugnet-host-test>/pkg.test ./internal/records",
+		"+ env GOWORK=off GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -C <run> -trimpath " +
+			"-o <bugnet-host-test>/bugnet-run ./cmd/bugnet-run",
 		"+ cp -R <dir> <bugnet-host-test>/pkg",
 		"/../../deploy/host <bugnet-host-test>/deploy-host",
 		"| ssh -o BatchMode=yes tester@192.0.2.10 host-test.sh --remote",
@@ -117,9 +127,12 @@ func TestHostTestDryRunOrder(t *testing.T) {
 		"+ sudo -n install -m 0644 -o root -g root <host stage>/vmlinux",
 		"+ cd /var/tmp/bugnet-host-test/bin",
 		"+ sha256sum --strict --quiet -c <host stage>/SHA256SUMS",
+		"+ sudo -n install -m 0755 -o root -g root <host stage>/bugnet-run " +
+			"/var/tmp/bugnet-host-test/bin/",
 		"+ cd <host stage>/pkg",
-		"+ sudo -n env BUGNET_HOST_LIVE=1 BUGNET_HOST_BIN=/var/tmp/bugnet-host-test/bin " +
-			"../pkg.test -test.run Put|All -test.timeout 30m -test.v",
+		"+ sudo -n env BUGNET_HOST_LIVE=1 BUGNET_HOST_LONG=0 " +
+			"BUGNET_HOST_BIN=/var/tmp/bugnet-host-test/bin ../pkg.test -test.run Put|All " +
+			"-test.timeout 30m -test.v",
 		"+ sudo -n rm -rf -- /var/tmp/bugnet-host-test/bin",
 	}
 	at := 0
@@ -129,6 +142,19 @@ func TestHostTestDryRunOrder(t *testing.T) {
 			t.Fatalf("no %q after byte %d, or out of order:\n%s", s, at, out)
 		}
 		at += i + len(s)
+	}
+}
+
+func TestHostTestLong(t *testing.T) {
+	out, err := dryRunWith(t, []string{"BUGNET_HOST_LONG=1"}, "host-test.sh",
+		"./internal/core", "Fifty")
+	if err != nil || !strings.Contains(out, "env BUGNET_HOST_LIVE=1 BUGNET_HOST_LONG=1 ") {
+		t.Errorf("BUGNET_HOST_LONG=1 did not reach the test binary: %v\n%s", err, out)
+	}
+	out, err = dryRunWith(t, []string{"BUGNET_HOST_LONG=yes"}, "host-test.sh",
+		"./internal/core", "Fifty")
+	if err == nil || !strings.Contains(out, "BUGNET_HOST_LONG must be 0 or 1") {
+		t.Errorf("BUGNET_HOST_LONG=yes ran: %v\n%s", err, out)
 	}
 }
 

@@ -1553,8 +1553,9 @@ func TestPreflightSelf(t *testing.T) {
 
 func TestKeysSummaryListsSelfHeartbeat(t *testing.T) {
 	body := `
-etc=$T/etc keys=$T/etc/keys
-mkdir -p "$keys" "$T/bin"
+etc=$T/etc keys=$T/etc/keys here=$T/bundle
+mkdir -p "$keys" "$T/bin" "$here/config"
+printf 'providers = ["boat", "self"]\n' >"$here/config/router.toml"
 for f in ssh_host_ed25519_key egress-ca.key egress-ca.pem egress_box_k1; do : >"$keys/$f"; done
 echo 'ssh-ed25519 AAAAC3Nz bugnet-ssh' >"$keys/ssh_host_ed25519_key.pub"
 echo 'public' >"$keys/egress_box_k1.pub"
@@ -1578,6 +1579,412 @@ cmd_keys "$T/bin"
 	out, _, err = deployScript(t, installStubs, vars, body)
 	if err != nil || strings.Contains(out, "SELF_HEARTBEAT_URL") {
 		t.Fatalf("keys with the line: err %v, want it not listed:\n%s", err, out)
+	}
+}
+
+// keysSummary runs cmd_keys with a bundle whose router.toml lists PROVIDERS and EXTRA in
+// router.env
+const keysSummary = `
+etc=$T/etc keys=$T/etc/keys here=$T/bundle
+mkdir -p "$keys" "$T/bin" "$here/config"
+printf 'providers = %s\n' "$PROVIDERS" >"$here/config/router.toml"
+for f in ssh_host_ed25519_key egress-ca.key egress-ca.pem egress_box_k1; do : >"$keys/$f"; done
+echo 'ssh-ed25519 AAAAC3Nz bugnet-ssh' >"$keys/ssh_host_ed25519_key.pub"
+echo 'public' >"$keys/egress_box_k1.pub"
+for f in "${!env_names[@]}"; do
+	for n in ${env_names[$f]}; do echo "$n=x" >>"$etc/router.env"; done
+done
+printf '%s' "$EXTRA" >>"$etc/router.env"
+printf '#!/usr/bin/env bash\necho event-public-key\n' >"$T/bin/bugnet-dev"
+chmod 0755 "$T/bin/bugnet-dev"
+check_bin_dir() { :; }
+cmd_keys "$T/bin"
+`
+
+// TestKeysSummaryListsListedProviders names only the keys of the providers the bundle lists
+func TestKeysSummaryListsListedProviders(t *testing.T) {
+	all := []string{"E2B_API_KEY", "BOAT_API_KEY", "BOXD_API_KEY", "KOYEB_API_TOKEN",
+		"LIUM_API_KEY", "LIUM_SSH_SEED", "SELF_HEARTBEAT_URL", "BUGNET_GITHUB_TOKEN"}
+	for _, tc := range []struct {
+		name, providers, extra, says string
+		want                         []string
+	}{
+		{"self and lium", `["self", "lium"]`, "", "",
+			[]string{"LIUM_API_KEY", "LIUM_SSH_SEED", "SELF_HEARTBEAT_URL", "BUGNET_GITHUB_TOKEN"}},
+		{"before the cut", `["boat", "e2b", "boxd", "lium"]`, "", "",
+			[]string{"E2B_API_KEY", "BOAT_API_KEY", "BOXD_API_KEY", "LIUM_API_KEY",
+				"LIUM_SSH_SEED", "BUGNET_GITHUB_TOKEN"}},
+		{"one added", `["self", "lium"]`,
+			"LIUM_API_KEY=x\nLIUM_SSH_SEED=x\nBUGNET_GITHUB_TOKEN=x\n", "",
+			[]string{"SELF_HEARTBEAT_URL"}},
+		{"none", `[]`, "", "", []string{"BUGNET_GITHUB_TOKEN"}},
+		{"unreadable", "[\n  \"boat\",\n]", "",
+			"config/router.toml has no providers list on one line, so the summary names no " +
+				"provider key", []string{"BUGNET_GITHUB_TOKEN"}},
+	} {
+		out, _, err := deployScript(t, installStubs, map[string]string{
+			"REAL_INSTALL": realInstall(t), "PROVIDERS": tc.providers, "EXTRA": tc.extra,
+		}, keysSummary)
+		if err != nil || !strings.Contains(out, tc.says) {
+			t.Errorf("%s: err %v, want %q:\n%s", tc.name, err, tc.says, out)
+			continue
+		}
+		for _, n := range all {
+			listed := regexp.MustCompile(`(?m)^  ` + n + ` in \S+/etc/router.env$`).MatchString(out)
+			if listed != slices.Contains(tc.want, n) {
+				t.Errorf("%s: lists %s %v, want %v:\n%s", tc.name, n, listed,
+					slices.Contains(tc.want, n), out)
+			}
+		}
+	}
+}
+
+// dropEnv is router.env before stage 5, each value a marker no output may show, the last line
+// without a newline
+const dropEnv = "# the router's secrets\n" +
+	"BUGNET_DATABASE_URL=postgres://bugnet_router@/bugnet?value-db-0001\n" +
+	"BUGNET_INTERNAL_TOKEN=value-internal-0002\n" +
+	"\n" +
+	"E2B_API_KEY=value-e2b-0003\n" +
+	"BOAT_API_KEY=value-boat-0004\n" +
+	"LIUM_API_KEY=value-lium-0005\n" +
+	"BOXD_API_KEY=value-boxd-0006\n" +
+	"LIUM_SSH_SEED=value-seed-0007\n" +
+	"SELF_HEARTBEAT_URL=https://hc.example.test/ping/value-heartbeat-0008\n" +
+	"BOAT_API_KEY_NOTE=value-note-0009\n" +
+	"BUGNET_GITHUB_TOKEN=value-github-0010"
+
+// stage5 is the installed router.toml once Boat, E2B and boxd are gone
+const stage5 = "# stage 5\nproviders = [\"self\", \"lium\"]   # GPU stays\n\n[previews]\n" +
+	"providers = [\"self\"]\n"
+
+// dropStubs count live placements as liveStubs do and log chown, so a test needs no root
+var dropStubs = func() map[string]string {
+	stubs := maps.Clone(liveStubs)
+	stubs["chown"] = logCall
+	return stubs
+}()
+
+// dropEtc makes an /etc/bugnet in a scratch directory, leaving out each file given as ""
+func dropEtc(t *testing.T, env, installed, deployed string) string {
+	t.Helper()
+	etc := t.TempDir()
+	for name, f := range map[string]struct {
+		src  string
+		mode os.FileMode
+	}{"router.env": {env, 0o600}, "router.toml": {installed, 0o644},
+		"deployed": {deployed, 0o644}} {
+		if f.src == "" {
+			continue
+		}
+		path := filepath.Join(etc, name)
+		if err := os.WriteFile(path, []byte(f.src), f.mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, f.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return etc
+}
+
+// dropKeys runs deploy.sh drop-keys with etc as /etc/bugnet and a body run before it
+func dropKeys(t *testing.T, etc string, vars map[string]string, before string) (string, string,
+	error) {
+	t.Helper()
+	all := map[string]string{"ETC": etc}
+	maps.Copy(all, vars)
+	return deployScript(t, dropStubs, all, `etc=$ETC keys=$ETC/keys deployed=$ETC/deployed
+need_root() { :; }
+`+before+`
+main drop-keys
+`)
+}
+
+// without is src less each line that sets one of names, every other byte kept
+func without(src string, names ...string) string {
+	var b strings.Builder
+	for l := range strings.SplitAfterSeq(src, "\n") {
+		if !slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(l, n+"=") }) {
+			b.WriteString(l)
+		}
+	}
+	return b.String()
+}
+
+// mode is the permission bits of path
+func mode(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode().Perm()
+}
+
+// entries are the names in dir, sorted
+func entries(t *testing.T, dir string) []string {
+	t.Helper()
+	es, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range es {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+// counted are the providers the stub psql was asked to count, in order
+func counted(log string) []string {
+	var ps []string
+	for _, m := range regexp.MustCompile(`(?m)^psql .* p=(\S+)$`).FindAllStringSubmatch(log, -1) {
+		ps = append(ps, m[1])
+	}
+	return ps
+}
+
+// unchanged fails t unless etc holds env as router.env, mode 0600, and no copy or temp file
+func unchanged(t *testing.T, name, etc, env string) {
+	t.Helper()
+	if got := read(t, filepath.Join(etc, "router.env")); got != env {
+		t.Errorf("%s: router.env changed:\n%s", name, got)
+	}
+	if m := mode(t, filepath.Join(etc, "router.env")); m != 0o600 {
+		t.Errorf("%s: router.env is mode %o", name, m)
+	}
+	for _, e := range entries(t, etc) {
+		if e == "previous" || strings.HasPrefix(e, "router.env.") {
+			t.Errorf("%s: %s was made:\n%v", name, e, entries(t, etc))
+		}
+	}
+}
+
+// TestDropKeys removes the keys of providers out of providers after a 0600 copy, names only
+func TestDropKeys(t *testing.T) {
+	etc := dropEtc(t, dropEnv, stage5, "")
+	env := filepath.Join(etc, "router.env")
+	// a group bit on the old file shows the copy and the new file are 0600 whatever it had
+	if err := os.Chmod(env, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	out, log, err := dropKeys(t, etc, nil, "")
+	if err != nil {
+		t.Fatalf("drop-keys: %v\n%s", err, out)
+	}
+	want := without(dropEnv, "E2B_API_KEY", "BOAT_API_KEY", "BOXD_API_KEY")
+	if got := read(t, env); got != want {
+		t.Errorf("router.env reads\n%q\nwant\n%q", got, want)
+	}
+	if m := mode(t, env); m != 0o600 {
+		t.Errorf("router.env is mode %o, want 600", m)
+	}
+	if got := entries(t, etc); !slices.Equal(got, []string{"previous", "router.env",
+		"router.toml"}) {
+		t.Errorf("etc holds %v, want previous, router.env and router.toml alone", got)
+	}
+	prev := filepath.Join(etc, "previous")
+	copies := entries(t, prev)
+	if m := mode(t, prev); m != 0o700 {
+		t.Errorf("previous is mode %o, want 700", m)
+	}
+	if len(copies) != 1 || !regexp.MustCompile(`^router\.env\.\d{8}T\d{6}Z$`).
+		MatchString(copies[0]) {
+		t.Fatalf("previous holds %v, want one router.env.<UTC time>", copies)
+	}
+	copyPath := filepath.Join(prev, copies[0])
+	if got := read(t, copyPath); got != dropEnv {
+		t.Errorf("the copy reads\n%q\nwant the old file byte for byte", got)
+	}
+	if m := mode(t, copyPath); m != 0o600 {
+		t.Errorf("the copy is mode %o, want 600", m)
+	}
+	for _, n := range []string{"E2B_API_KEY", "BOAT_API_KEY", "BOXD_API_KEY", copyPath} {
+		if !strings.Contains(out, n) {
+			t.Errorf("the output never names %s:\n%s", n, out)
+		}
+	}
+	for _, never := range []string{"value-", "LIUM", "SELF_", "BUGNET_", "_NOTE"} {
+		if strings.Contains(out, never) {
+			t.Errorf("the output shows %q:\n%s", never, out)
+		}
+	}
+	if got := counted(log); !slices.Equal(got, []string{"boat", "boxd", "e2b"}) {
+		t.Errorf("counted %v, want boat, boxd and e2b once each:\n%s", got, log)
+	}
+	if !regexp.MustCompile(`(?m)^chown root:root \S+/router\.env\.\d{8}T\d{6}Z$`).
+		MatchString(log) {
+		t.Errorf("the copy was not given to root:\n%s", log)
+	}
+
+	// a second run finds nothing to drop, so it counts nothing and makes no copy
+	out, log, err = dropKeys(t, etc, nil, "")
+	if err != nil || !strings.Contains(out, "nothing was changed") || log != "" {
+		t.Errorf("a second run: err %v, want nothing done:\n%s\n%s", err, out, log)
+	}
+	if got := read(t, env); got != want {
+		t.Errorf("a second run changed router.env:\n%q", got)
+	}
+	if got := entries(t, prev); !slices.Equal(got, copies) {
+		t.Errorf("a second run made a copy: %v", got)
+	}
+}
+
+// TestDropKeysKeepsWhatARouterMayRead keeps each provider of router.toml or the providers line
+func TestDropKeysKeepsWhatARouterMayRead(t *testing.T) {
+	for _, tc := range []struct {
+		name, installed, deployed string
+		dropped, counted          []string
+		says                      string
+	}{
+		{"the providers line", stage5, "current=v5\nprevious=v4\nproviders=self lium boat\n",
+			[]string{"E2B_API_KEY", "BOXD_API_KEY"}, []string{"boxd", "e2b"},
+			"keeps BOAT_API_KEY, since provider boat is on the providers= line of "},
+		{"lium gone too", "providers = ['self']\n", "",
+			[]string{"E2B_API_KEY", "BOAT_API_KEY", "BOXD_API_KEY", "LIUM_API_KEY",
+				"LIUM_SSH_SEED"}, []string{"boat", "boxd", "e2b", "lium"}, "LIUM_SSH_SEED"},
+		{"self gone", "providers = [\"boat\",\"e2b\",\"boxd\",\"lium\"]\n", "",
+			[]string{"SELF_HEARTBEAT_URL"}, []string{"self"}, "SELF_HEARTBEAT_URL"},
+	} {
+		etc := dropEtc(t, dropEnv, tc.installed, tc.deployed)
+		out, log, err := dropKeys(t, etc, nil, "")
+		if err != nil {
+			t.Errorf("%s: %v\n%s", tc.name, err, out)
+			continue
+		}
+		if got, want := read(t, filepath.Join(etc, "router.env")),
+			without(dropEnv, tc.dropped...); got != want {
+			t.Errorf("%s: router.env reads\n%q\nwant\n%q", tc.name, got, want)
+		}
+		if got := counted(log); !slices.Equal(got, tc.counted) {
+			t.Errorf("%s: counted %v, want %v", tc.name, got, tc.counted)
+		}
+		if !strings.Contains(out, tc.says) || strings.Contains(out, "value-") {
+			t.Errorf("%s: want %q and no value:\n%s", tc.name, tc.says, out)
+		}
+	}
+
+	// every provider still listed leaves the file alone
+	etc := dropEtc(t, dropEnv, "providers = [\"boat\", \"e2b\", \"boxd\", \"lium\", \"self\"]\n",
+		"")
+	out, log, err := dropKeys(t, etc, map[string]string{"PG_DOWN": "1"}, "")
+	if err != nil || !strings.Contains(out, "nothing was changed") || log != "" {
+		t.Errorf("all listed: err %v, want nothing done:\n%s\n%s", err, out, log)
+	}
+	unchanged(t, "all listed", etc, dropEnv)
+}
+
+// TestDropKeysRefusesBeforeAnyChange stops on any input it cannot trust, before a count or copy
+func TestDropKeysRefusesBeforeAnyChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, env, installed, deployed, says string
+	}{
+		{"no router.toml", dropEnv, "", "",
+			"router.toml is missing, so no router's providers are known and nothing was changed"},
+		{"an unreadable list", dropEnv, "providers = [\n  \"self\",\n]\n", "",
+			"router.toml has no providers list on one line, so nothing was changed"},
+		{"no list", dropEnv, "[previews]\nproviders = [\"self\"]\n", "",
+			"router.toml has no providers list on one line, so nothing was changed"},
+		{"an untrusted line", dropEnv, stage5, "current=v5\nproviders=self *\n",
+			"cannot read providers in"},
+	} {
+		etc := dropEtc(t, tc.env, tc.installed, tc.deployed)
+		out, log, err := dropKeys(t, etc, nil, "")
+		if err == nil || !strings.Contains(out, tc.says) || log != "" {
+			t.Errorf("%s: err %v, want %q and nothing run:\n%s\n%s", tc.name, err, tc.says, out,
+				log)
+		}
+		unchanged(t, tc.name, etc, tc.env)
+	}
+	etc := dropEtc(t, "", stage5, "")
+	out, log, err := dropKeys(t, etc, nil, "")
+	if err == nil || !strings.Contains(out, "router.env is missing, so nothing was changed") ||
+		log != "" {
+		t.Errorf("no router.env: err %v:\n%s\n%s", err, out, log)
+	}
+	if got := entries(t, etc); !slices.Equal(got, []string{"router.toml"}) {
+		t.Errorf("no router.env: etc holds %v", got)
+	}
+	_, _, err = deployScript(t, dropStubs, nil, `need_root() { :; }
+main drop-keys now`)
+	if err == nil {
+		t.Error("drop-keys with an argument ran")
+	}
+}
+
+// TestDropKeysRefusesLivePlacements stops while a provider it would drop has a live placement
+func TestDropKeysRefusesLivePlacements(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		vars map[string]string
+		says string
+	}{
+		{"e2b live", map[string]string{"STUB_LIVE_e2b": "1"},
+			"provider e2b still has live placements: 1. Nothing was changed"},
+		{"boxd live", map[string]string{"STUB_LIVE_boxd": "3"},
+			"provider boxd still has live placements: 3. Nothing was changed"},
+		{"no database", map[string]string{"PG_DOWN": "1"},
+			"provider boat has live placements that cannot be counted, so nothing was changed"},
+		{"a count that is no number", map[string]string{"STUB_LIVE_boat": "many"},
+			"provider boat has live placements that cannot be counted, so nothing was changed"},
+	} {
+		etc := dropEtc(t, dropEnv, stage5, "")
+		out, log, err := dropKeys(t, etc, tc.vars, "")
+		if err == nil || !strings.Contains(out, tc.says) || strings.Contains(out, "value-") {
+			t.Errorf("%s: err %v, want %q:\n%s", tc.name, err, tc.says, out)
+		}
+		if !strings.Contains(log, "runuser -u postgres -- psql ") {
+			t.Errorf("%s: the count never ran:\n%s", tc.name, log)
+		}
+		unchanged(t, tc.name, etc, dropEnv)
+	}
+}
+
+// TestDropKeysRemovesEverySpelling drops each line the unit would read as a dropped name
+func TestDropKeysRemovesEverySpelling(t *testing.T) {
+	env := "BOAT_API_KEY=value-one\n" +
+		"  BOXD_API_KEY = value-two\n" +
+		"# BOAT_API_KEY=value-commented\n" +
+		"BOAT_API_KEY_OLD=value-kept\n" +
+		"; BOXD_API_KEY=value-semicolon\n" +
+		"E2B_API_KEY=value-crlf\r\n" +
+		"# the old BOXD_API_KEY=value-old\n" +
+		"LIUM_API_KEY=value-lium\n" +
+		"\tBOAT_API_KEY=value-again"
+	etc := dropEtc(t, env, stage5, "")
+	out, _, err := dropKeys(t, etc, nil, "")
+	if err != nil {
+		t.Fatalf("drop-keys: %v\n%s", err, out)
+	}
+	want := "# BOAT_API_KEY=value-commented\nBOAT_API_KEY_OLD=value-kept\n" +
+		"; BOXD_API_KEY=value-semicolon\n# the old BOXD_API_KEY=value-old\n" +
+		"LIUM_API_KEY=value-lium\n"
+	if got := read(t, filepath.Join(etc, "router.env")); got != want {
+		t.Errorf("router.env reads\n%q\nwant\n%q", got, want)
+	}
+	if !regexp.MustCompile(`(?m)^deploy\.sh: warning: \S+/router\.env names BOAT_API_KEY in a `+
+		`comment at line 1\. drop-keys keeps every comment`).MatchString(out) ||
+		!strings.Contains(out, "names BOXD_API_KEY in comments at lines 3 and 4. drop-keys") ||
+		strings.Contains(out, "E2B_API_KEY in") || strings.Contains(out, "value-") {
+		t.Errorf("want a warning naming the comment's line and no value:\n%s", out)
+	}
+}
+
+// TestDropKeysLeavesTheFileWholeOnAFailedWrite stops a write before its move
+func TestDropKeysLeavesTheFileWholeOnAFailedWrite(t *testing.T) {
+	etc := dropEtc(t, dropEnv, stage5, "")
+	out, _, err := dropKeys(t, etc, nil, `mv() { echo "mv refused" >&2; return 1; }`)
+	if err == nil || !strings.Contains(out, "router.env was not changed") ||
+		strings.Contains(out, "value-") {
+		t.Fatalf("a failed move: err %v, want a refusal:\n%s", err, out)
+	}
+	if got := read(t, filepath.Join(etc, "router.env")); got != dropEnv {
+		t.Errorf("router.env changed:\n%q", got)
+	}
+	if got := entries(t, etc); !slices.Equal(got, []string{"previous", "router.env",
+		"router.toml"}) {
+		t.Errorf("etc holds %v, want no temp file left", got)
 	}
 }
 

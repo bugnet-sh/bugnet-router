@@ -83,6 +83,8 @@ const (
 	FailConnect
 	// FailIO is a vsock connection that failed
 	FailIO
+	// FailSetup is a helper that could not set itself up, its descriptors, user or filter
+	FailSetup
 )
 
 var (

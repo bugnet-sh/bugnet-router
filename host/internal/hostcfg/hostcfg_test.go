@@ -13,11 +13,23 @@ import (
 // production is the settings file ship-host.sh installs as /etc/bugnet-host/host.toml
 const production = "../../../deploy/host/host.toml"
 
-// The pin lines of the two network identities, each found once in host.toml
+// The pins of the two network identities and their lines, each found once in host.toml
 const (
-	selfPin = "from = \"62.72.21.74\"\nmax_vms = 512\ncert_sha256 = \"\""
-	devPin  = "from = \"dev_sources\"\nmax_vms = 2\ncert_sha256 = \"\""
+	selfSum = `"e4006db21f227cba5ffede50b6a37d5d9ddd5253eebf90b4b9af8176b89d48a8"`
+	devSum  = `"326233c6700dc2b980b48131af9b693754d0db04330cd7d8b9e36a37da8957d8"`
+	selfPin = "from = \"62.72.21.74\"\nmax_vms = 512\ncert_sha256 = " + selfSum
+	devPin  = "from = \"dev_sources\"\nmax_vms = 2\ncert_sha256 = " + devSum
 )
+
+// denyBlock is host.toml's deny_ranges list as written
+const denyBlock = `deny_ranges = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "62.210.129.131/32",
+]`
 
 // variant writes the production file with each old line replaced by its new one
 func variant(t *testing.T, pairs ...string) string {
@@ -89,8 +101,10 @@ func TestLoadProductionHostToml(t *testing.T) {
 		t.Errorf("admission\n got %+v\nwant %+v", c.Admission, adm)
 	}
 	ids := []Identity{
-		{Name: "self-client", Deployment: "main", From: "62.72.21.74", MaxVMs: 512},
-		{Name: "dev-client", Deployment: "dev", From: "dev_sources", MaxVMs: 2},
+		{Name: "self-client", Deployment: "main", From: "62.72.21.74", MaxVMs: 512,
+			CertSHA256: strings.Trim(selfSum, `"`)},
+		{Name: "dev-client", Deployment: "dev", From: "dev_sources", MaxVMs: 2,
+			CertSHA256: strings.Trim(devSum, `"`)},
 		{Name: "lab", Deployment: "lab", From: "local", MaxVMs: 2},
 	}
 	if !reflect.DeepEqual(c.Identities, ids) {
@@ -147,6 +161,9 @@ func TestLoadProductionHostToml(t *testing.T) {
 	if c.Firecracker != fc {
 		t.Errorf("firecracker %+v", c.Firecracker)
 	}
+	if c.Relay != (Relay{CertDir: "/var/lib/bugnet-host/relay"}) {
+		t.Errorf("relay %+v", c.Relay)
+	}
 }
 
 func TestLoadRefusesReservedMemory(t *testing.T) {
@@ -186,7 +203,7 @@ func TestLoadRefusesBadValues(t *testing.T) {
 		{`from = "dev_sources"`, `from = "anywhere"`, "identities[1].from"},
 		{`name = "lab"`, `name = "dev-client"`, "identities[2].name"},
 		{`deployment = "lab"`, `deployment = "dev"`, "identities[2].deployment"},
-		{devPin, strings.Replace(devPin, `""`, `"abc"`, 1), "identities[1].cert_sha256"},
+		{devPin, strings.Replace(devPin, devSum, `"abc"`, 1), "identities[1].cert_sha256"},
 		{"\"dev_sources\"\nmax_vms = 2", "\"dev_sources\"\nmax_vms = 513",
 			"identities[1].max_vms"},
 		{`name = "4x8"`, `name = "2x2"`, "sizes[3].name"},
@@ -202,6 +219,16 @@ func TestLoadRefusesBadValues(t *testing.T) {
 			"detector.scan_distinct_window"},
 		{"slots_per_size = 1", "slots_per_size = 0", "pool.slots_per_size"},
 		{"max_streams = 1000", "max_streams = 0", "max_streams"},
+		{`cert_dir = "/var/lib/bugnet-host/relay"`, `cert_dir = "relay"`, "relay.cert_dir"},
+		{denyBlock, "deny_ranges = []", "network.deny_ranges must list"},
+		{"doc_ranges = [\"192.0.2.0/24\", \"198.51.100.0/24\", \"203.0.113.0/24\"]",
+			"doc_ranges = []", "network.doc_ranges must list"},
+		{"mail_ports = [25, 465, 587]", "mail_ports = []", "network.mail_ports must list"},
+		{"mail_ports = [25, 465, 587]", "mail_ports = [25, 465, 25]", "network.mail_ports[2]"},
+		{`relay_addr = "62.210.129.131:443"`, `relay_addr = "62.210.129.131:7443"`,
+			"relay_addr must differ from api_addr"},
+		{`relay_addr = "62.210.129.131:443"`, `relay_addr = "62.210.129.131:07443"`,
+			"relay_addr must differ from api_addr"},
 	} {
 		_, err := Load(variant(t, c.old, c.new))
 		t.Logf("%q: %v", c.new, err)
@@ -219,7 +246,8 @@ func TestLoadRefusesMissingFile(t *testing.T) {
 }
 
 func TestCheckPins(t *testing.T) {
-	c, err := Load(production)
+	c, err := Load(variant(t, selfPin, strings.Replace(selfPin, selfSum, `""`, 1),
+		devPin, strings.Replace(devPin, devSum, `""`, 1)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,14 +256,25 @@ func TestCheckPins(t *testing.T) {
 		!strings.Contains(err.Error(), "dev-client") || strings.Contains(err.Error(), "lab") {
 		t.Errorf("empty pins of the network identities: %v", err)
 	}
-	pin := `"` + strings.Repeat("ab", 32) + `"`
-	c, err = Load(variant(t, selfPin, strings.Replace(selfPin, `""`, pin, 1),
-		devPin, strings.Replace(devPin, `""`, pin, 1)))
+	c, err = Load(production)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := c.CheckPins(); err != nil {
 		t.Errorf("both network identities pinned: %v", err)
+	}
+}
+
+// pinOf is a quoted pin of 32 repeats of the hex pair
+func pinOf(pair string) string {
+	return `"` + strings.Repeat(pair, 32) + `"`
+}
+
+func TestLoadRefusesSharedPin(t *testing.T) {
+	_, err := Load(variant(t, selfPin, strings.Replace(selfPin, selfSum, pinOf("ab"), 1),
+		devPin, strings.Replace(devPin, devSum, pinOf("ab"), 1)))
+	if err == nil || !strings.Contains(err.Error(), "identities[1].cert_sha256 must differ") {
+		t.Fatalf("two identities with one pin load: %v", err)
 	}
 }
 

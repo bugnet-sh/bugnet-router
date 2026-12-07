@@ -7,6 +7,9 @@
 #   sudo ./setup-host.sh [--dry-run] --after-lab   closes the lab for good
 #   sudo ./setup-host.sh [--dry-run] --pool        the sdb thin pool, once the daemon is shipped
 #
+# --pool lays out [io] device of the host.toml beside it, wiping it unless both partitions exist
+# It refuses a disk that holds swap, a volume or a mount with anything but lost+found in it
+#
 # A run that changes the host rules or ufw first saves the rule files and the live rules (ruling R4)
 # It then arms bugnet-host-nft-revert.timer, before it writes anything else
 # The timer puts them back after 5 minutes unless a fresh SSH login works and stops it first
@@ -31,6 +34,9 @@ daemon_units=(bugnet-host.service bugnet-host-relay.socket bugnet-host-relay.ser
 	bugnet-host-logs.service)
 mounts=('run-bugnet\x2dhost-jail.mount')
 old_templates='run-bugnet\x2dhost-templates.mount'
+# The pool's two partitions, by the links 56-bugnet-thin.rules makes from their GPT names
+pool_meta=/dev/disk/by-id/bugnet-thin-meta
+pool_data=/dev/disk/by-id/bugnet-thin-data
 # The files the revert puts back, mining.nft so that its removal is undone too
 managed=(/etc/nftables.conf "$nftdir/bugnet_host.nft" "$nftdir/mining.nft" "$nftdir/lab.nft"
 	"$marker")
@@ -630,6 +636,8 @@ step_users() {
 		fi
 	done
 	dir "$state/logs" 0750 bnlogs:bnlogs
+	# The relay sees this folder alone of the state folder, through its unit (R37)
+	dir "$state/relay" 0750 root:bnrelay
 }
 
 step_units() {
@@ -745,14 +753,103 @@ lab_close() {
 	fi
 }
 
+# pool_disk prints [io] device of the host.toml beside this script, the pool's disk
+pool_disk() {
+	local d
+	d=$(awk '/^\[/ { io = ($0 == "[io]") } io && $1 == "device" { gsub(/"/, "", $3); print $3 }' \
+		"$here/host.toml")
+	[[ $d =~ ^[a-z]+$ ]] || die "host.toml beside setup-host.sh names no [io] device such as sdb"
+	printf '%s' "$d"
+}
+
+# grub_off drops a disk from grub-pc's install devices, so no grub upgrade writes the pool disk
+grub_off() {
+	local disk=$1 cur keep='' d want
+	cur=$(debconf-show grub-pc 2>/dev/null | sed -n 's|^[* ]*grub-pc/install_devices: ||p') || true
+	if [[ -z $cur ]]; then
+		return 0
+	fi
+	want=$(readlink -f "$root/dev/$disk") || want=/dev/$disk
+	for d in ${cur//,/ }; do
+		if [[ $(readlink -f "$root$d" 2>/dev/null) != "$want" ]]; then
+			keep=${keep:+$keep, }$d
+		fi
+	done
+	if [[ $keep == "$cur" ]]; then
+		return 0
+	fi
+	[[ -n $keep ]] || die "grub-pc boots from /dev/$disk alone, which the pool would wipe"
+	run sh -c "echo 'grub-pc grub-pc/install_devices multiselect $keep' | debconf-set-selections"
+}
+
+# wipe_disk lays out the pool's partitions, the data one ending 1 MiB early (Task 11 concerns 2, 3)
+wipe_disk() {
+	local dev=/dev/$1 out name type mnt left mounts=() parts=() m f
+	out=$(lsblk -lnpo NAME,TYPE,MOUNTPOINT "$dev") || die "lsblk cannot read $dev"
+	while read -r name type mnt; do
+		if [[ -z $name ]]; then
+			continue
+		fi
+		case $type in
+		disk | part) ;;
+		*) die "$name is a $type over $dev, which the pool never wipes" ;;
+		esac
+		if [[ $mnt == '[SWAP]' ]]; then
+			die "$name on $dev is swap, which the pool never wipes"
+		elif [[ -n $mnt ]]; then
+			[[ -d $root$mnt ]] || die "$name is mounted on $mnt, which cannot be read"
+			left=$(
+				shopt -s nullglob dotglob
+				for f in "$root$mnt"/*; do
+					[[ ${f##*/} == lost+found ]] || printf '%s ' "${f##*/}"
+				done
+			)
+			[[ -z $left ]] || die "$name is mounted on $mnt and holds ${left% }, move it first"
+			mounts+=("$mnt")
+		fi
+		if [[ $type == part ]]; then
+			parts=("$name" ${parts[@]+"${parts[@]}"})
+		fi
+	done <<<"$out"
+	grub_off "${dev#/dev/}"
+	for m in ${mounts[@]+"${mounts[@]}"}; do
+		run umount "$m"
+		put /etc/fstab 0644 root:root < <(awk -v m="$m" '$1 ~ /^#/ || $2 != m' "$root/etc/fstab")
+	done
+	run wipefs -a ${parts[@]+"${parts[@]}"} "$dev"
+	run sgdisk --zap-all "$dev"
+	# the 1 MiB left at the end keeps a whole-disk probe at boot off every guest byte
+	run sgdisk -n 1:1MiB:+1GiB -t 1:8300 -c 1:bugnet-thin-meta -n 2:0:-1M -t 2:8300 \
+		-c 2:bugnet-thin-data "$dev"
+	run partprobe "$dev"
+	run udevadm settle
+	if ((!dry)) && [[ ! -e $pool_meta || ! -e $pool_data ]]; then
+		die "udev made no $pool_meta and $pool_data after the layout of $dev"
+	fi
+}
+
+# pool makes the thin pool once, over the two partitions of the disk host.toml names
 pool() {
-	local hostctl=$current/bugnet-hostctl
-	[[ -x $root$hostctl ]] || die "$hostctl is missing, ship it first with ship-host.sh --first"
+	local hostctl=$current/bugnet-hostctl disk
+	if [[ ! -x $root$hostctl ]]; then
+		((dry)) || die "$hostctl is missing, ship it first with ship-host.sh --first"
+		# a dry run before the first ship still shows what the layout wipes
+		say "$hostctl is missing until ship-host.sh --first, which runs this step"
+	fi
 	if [[ -f $root$state/thin.json ]]; then
 		say "the thin pool exists, $state/thin.json"
 		return 0
 	fi
-	run "$hostctl" pool init
+	disk=$(pool_disk)
+	# The rule holds before the partitions appear, so udev never probes them
+	step_udev
+	if [[ -e $root$pool_meta && -e $root$pool_data ]]; then
+		say "/dev/$disk is laid out already, its two partitions get a new pool"
+	else
+		wipe_disk "$disk"
+	fi
+	run wipefs -a "$pool_meta" "$pool_data"
+	run "$hostctl" pool init --meta "$pool_meta" --data "$pool_data"
 }
 
 finish() {

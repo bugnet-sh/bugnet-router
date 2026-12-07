@@ -31,7 +31,7 @@ const UploadedRunnerPath = "/tmp/bugnet/bin/bugnet-run"
 const SBXServerPath = "/usr/local/lib/bugnet/sbx-server"
 
 // SBXServerSince is the first image version that holds sbx-server, which hf's baked mode runs
-const SBXServerSince = "2026.11.4"
+const SBXServerSince = "2026.12.1"
 
 // MaxManifestBytes bounds the manifest a sandbox may hold
 const MaxManifestBytes = 4 << 10
@@ -72,7 +72,7 @@ var (
 	osPattern   = regexp.MustCompile(`^[a-z]+-\d{1,2}\.\d{2}$`)
 	toolPattern = regexp.MustCompile(`^(none|\d+(\.\d+)?)$`)
 	hexPattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	targets     = []string{"oci", "e2b", "boxd", "boat"}
+	targets     = []string{"oci", "e2b", "boxd", "boat", "self"}
 	arches      = []string{"amd64", "arm64"}
 )
 

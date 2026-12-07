@@ -1,0 +1,12 @@
+# Starts the patch window at host.toml's [window] day and time to the second (spec 8.5, R39)
+# No Persistent line, so a missed window never runs at boot outside its time
+[Unit]
+Description=Bugnet self host patch window at its weekly time
+
+[Timer]
+OnCalendar=Tue *-*-* 04:00:00 UTC
+AccuracySec=1s
+Unit=bugnet-host-window.service
+
+[Install]
+WantedBy=timers.target

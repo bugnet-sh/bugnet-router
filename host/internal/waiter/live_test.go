@@ -133,7 +133,12 @@ func (c spawnConf) spawn() (int, error) {
 		return 0, err
 	}
 	defer func() { _ = f.Close() }()
-	return Spawn(c.Exe, c.Scope, c.Jailer, f, c.UID)
+	e, err := os.OpenFile(c.Status+".err", os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = e.Close() }()
+	return Spawn(c.Exe, c.Scope, c.Jailer, f, e, c.UID)
 }
 
 func writeAtomic(path, body string) error {
@@ -665,7 +670,12 @@ func TestWaiterSpawnLeavesAnotherScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
-	if _, err := Spawn(s.conf.Exe, s.conf.Scope, s.conf.Jailer, f, s.conf.UID); err == nil {
+	e, err := os.CreateTemp(s.dir, "err-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.Close() }()
+	if _, err := Spawn(s.conf.Exe, s.conf.Scope, s.conf.Jailer, f, e, s.conf.UID); err == nil {
 		t.Fatal("a waiter spawned into a scope that already runs")
 	}
 	if p, err := g.Populated(); err != nil || !p {
@@ -687,5 +697,22 @@ func TestWaiterRecordsAFailedJailer(t *testing.T) {
 	}
 	if !alive(pid) {
 		t.Error("the waiter left its scope after a failed jailer")
+	}
+}
+
+func TestWaiterKeepsWhatItsJailerSaysAfterOK(t *testing.T) {
+	live(t)
+	s := newStandIn(t, "wait", 256)
+	s.conf.Jailer = []string{"/bin/sh", "-c", "sleep 0.2; echo jailer says no >&2; exit 3"}
+	if _, err := s.conf.spawn(); err != nil {
+		t.Fatal(err)
+	}
+	st := waitStatus(t, s.conf.Status)
+	if st.Signaled || st.Code != 3 {
+		t.Errorf("status %+v, want the jailer's exit 3", st)
+	}
+	b, err := os.ReadFile(s.conf.Status + ".err")
+	if err != nil || !strings.Contains(string(b), "jailer says no") {
+		t.Errorf("the core's error file holds %q, %v, want the jailer's words (R28)", b, err)
 	}
 }

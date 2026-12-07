@@ -46,6 +46,7 @@ type Config struct {
 	Lab                Lab
 	Pool               Pool
 	Firecracker        Firecracker
+	Relay              Relay
 	Tombstone          time.Duration
 	MaxStreams         uint32
 }
@@ -137,6 +138,14 @@ type Lab struct {
 type Pool struct {
 	SlotsPerSize int
 }
+
+// Relay names the folder of the relay's certificate, which the core writes and the relay reads
+type Relay struct {
+	CertDir string
+}
+
+// GateCertFile is the one file in Relay.CertDir, the chain then its key, replaced whole
+const GateCertFile = "gate.pem"
 
 // Firecracker names the shipped binaries' folder, the jails, the templates and the uid bases
 type Firecracker struct {
@@ -239,6 +248,7 @@ type file struct {
 	Lab         fileLab         `toml:"lab"`
 	Pool        filePool        `toml:"pool"`
 	Firecracker fileFirecracker `toml:"firecracker"`
+	Relay       fileRelay       `toml:"relay"`
 }
 
 type fileSize struct {
@@ -335,6 +345,10 @@ type filePool struct {
 	SlotsPerSize int64 `toml:"slots_per_size"`
 }
 
+type fileRelay struct {
+	CertDir string `toml:"cert_dir"`
+}
+
 type fileFirecracker struct {
 	Dir           string `toml:"dir"`
 	JailDir       string `toml:"jail_dir"`
@@ -360,14 +374,20 @@ func (f file) config() (Config, error) {
 	c.Admission = k.admission(f.Admission)
 	c.Identities = k.identities(f.Identities, c.Admission.MaxVMs)
 	c.Network = k.network(f.Network, c.Admission.MaxVMs)
-	c.APIAddr = k.bind("api_addr", f.APIAddr, c.Network.HostAddr)
-	c.RelayAddr = k.bind("relay_addr", f.RelayAddr, c.Network.HostAddr)
+	api := k.bind("api_addr", f.APIAddr, c.Network.HostAddr)
+	relay := k.bind("relay_addr", f.RelayAddr, c.Network.HostAddr)
+	c.APIAddr, c.RelayAddr = api.String(), relay.String()
+	// the values compare as address and port, so a port written with a leading zero is the same
+	if api.IsValid() && relay == api {
+		k.fail("relay_addr must differ from api_addr %s", c.APIAddr)
+	}
 	c.IO = k.io(f.IO)
 	c.Detector = k.detector(f.Detector)
 	c.Window = k.window(f.Window)
 	c.Lab = Lab{MaxMemoryMiB: k.num("lab.max_memory_mib", f.Lab.MaxMemoryMiB, 512, 1<<20)}
 	c.Pool = Pool{SlotsPerSize: int(k.num("pool.slots_per_size", f.Pool.SlotsPerSize, 1, 4))}
 	c.Firecracker = k.firecracker(f.Firecracker, c.Admission.MaxVMs)
+	c.Relay = Relay{CertDir: k.path("relay.cert_dir", f.Relay.CertDir)}
 	if k.err != nil {
 		return Config{}, k.err
 	}
@@ -433,6 +453,9 @@ func (k *check) prefix4(key, s string) netip.Prefix {
 }
 
 func (k *check) prefixes4(key string, ss []string) []netip.Prefix {
+	if len(ss) == 0 {
+		k.fail("%s must list at least one IPv4 range", key)
+	}
 	var out []netip.Prefix
 	for i, s := range ss {
 		out = append(out, k.prefix4(fmt.Sprintf("%s[%d]", key, i), s))
@@ -441,12 +464,12 @@ func (k *check) prefixes4(key string, ss []string) []netip.Prefix {
 }
 
 // bind checks a listen address, the host's own IPv4 address and a port, never a bare port or IPv6
-func (k *check) bind(key, s string, host netip.Addr) string {
+func (k *check) bind(key, s string, host netip.Addr) netip.AddrPort {
 	ap, err := netip.ParseAddrPort(s)
 	if err != nil || !ap.Addr().Is4() || ap.Port() == 0 || ap.Addr() != host {
 		k.fail("%s must be network.host_addr %s and a port, not %q", key, host, s)
 	}
-	return s
+	return ap
 }
 
 func (k *check) sizes(fs []fileSize) []Size {
@@ -475,7 +498,7 @@ func (k *check) identities(fs []fileIdentity, maxVMs int) []Identity {
 	if len(fs) == 0 {
 		k.fail("identities must list at least one identity")
 	}
-	names, deployments := map[string]bool{}, map[string]bool{}
+	names, deployments, pins := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	var out []Identity
 	for i, f := range fs {
 		key := fmt.Sprintf("identities[%d]", i)
@@ -496,6 +519,10 @@ func (k *check) identities(fs []fileIdentity, maxVMs int) []Identity {
 		if f.CertSHA256 != "" && !sha256RE.MatchString(f.CertSHA256) {
 			k.fail("%s.cert_sha256 must be empty or 64 lowercase hex", key)
 		}
+		if f.CertSHA256 != "" && pins[f.CertSHA256] {
+			k.fail("%s.cert_sha256 must differ from every other identity's pin", key)
+		}
+		pins[f.CertSHA256] = true
 		out = append(out, Identity{
 			Name: f.Name, Deployment: f.Deployment, CertSHA256: f.CertSHA256, From: f.From,
 			MaxVMs: int(k.num(key+".max_vms", f.MaxVMs, 1, int64(maxVMs))),
@@ -594,9 +621,17 @@ func (k *check) network(f fileNetwork, maxVMs int) Network {
 		k.fail("%sdeny_ranges must cover host_addr %s, so no VM reaches the host by it", p,
 			n.HostAddr)
 	}
+	if len(f.MailPorts) == 0 {
+		k.fail("%smail_ports must list at least one port", p)
+	}
+	seen := map[int64]bool{}
 	for i, port := range f.MailPorts {
-		n.MailPorts = append(n.MailPorts,
-			int(k.num(fmt.Sprintf("%smail_ports[%d]", p, i), port, 1, 65535)))
+		key := fmt.Sprintf("%smail_ports[%d]", p, i)
+		if seen[port] {
+			k.fail("%s repeats port %d", key, port)
+		}
+		seen[port] = true
+		n.MailPorts = append(n.MailPorts, int(k.num(key, port, 1, 65535)))
 	}
 	return n
 }

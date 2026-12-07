@@ -15,6 +15,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/hostcfg"
 	"github.com/bugnet-sh/bugnet-router/host/internal/jail"
@@ -32,7 +33,7 @@ const (
 
 // BootArgs is the guest kernel's command line of R6, with no init_on_free so the balloon works
 const BootArgs = "reboot=k panic=1 pci=off quiet loglevel=1 8250.nr_uarts=0 " +
-	"clocksource=kvm-clock init=/sbin/bugnet-init " +
+	"clocksource=kvm-clock ipv6.disable=1 init=/sbin/bugnet-init " +
 	"ip=" + GuestAddr + "::" + HostAddr + ":255.255.255.252::" + IfaceID + ":off"
 
 // rootDriveID names the root drive, which a snapshot keeps and a restore reopens by its path
@@ -43,6 +44,21 @@ const refillMs = 1000
 
 // maxErrorBody caps how much of a refusal's body an error keeps
 const maxErrorBody = 512
+
+// callWait bounds each call, 5 s, a load 30 s, a snapshot of up to 12 GiB of memory 5 min (R28)
+var callWait = map[string]time.Duration{
+	"":                 5 * time.Second,
+	"/snapshot/load":   30 * time.Second,
+	"/snapshot/create": 5 * time.Minute,
+}
+
+// deadlineOf is the bound of a call to path
+func deadlineOf(path string) time.Duration {
+	if d, ok := callWait[path]; ok {
+		return d
+	}
+	return callWait[""]
+}
 
 // ifaceRE is the shape of an interface id, which becomes a path segment of the API
 var ifaceRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -191,18 +207,21 @@ func (c *Client) ConfigureLogs(ctx context.Context, logFIFO, metricsFIFO string)
 	return c.do(ctx, http.MethodPut, "/metrics", map[string]any{"metrics_path": metricsFIFO})
 }
 
-// Boot configures a cold VM as spec 4.3 and R6 say and starts it, the last call InstanceStart
-func (c *Client) Boot(ctx context.Context, s BootSpec) error {
+// Request is one PUT of a cold boot, its path and its JSON body
+type Request struct {
+	Path string
+	Body map[string]any
+}
+
+// BootRequests are the PUTs of a cold boot as spec 4.3 and R6 say, the last one InstanceStart
+func BootRequests(s BootSpec) ([]Request, error) {
 	if err := jailPaths(s.KernelPath, s.RootPath); err != nil {
-		return err
+		return nil, err
 	}
 	if s.VCPUs < 1 || s.MemoryMiB < 1 {
-		return fmt.Errorf("vmm: boot of %d vCPU and %d MiB", s.VCPUs, s.MemoryMiB)
+		return nil, fmt.Errorf("vmm: boot of %d vCPU and %d MiB", s.VCPUs, s.MemoryMiB)
 	}
-	steps := []struct {
-		path string
-		body map[string]any
-	}{
+	return []Request{
 		{"/boot-source", map[string]any{"kernel_image_path": s.KernelPath, "boot_args": BootArgs}},
 		{"/drives/" + rootDriveID, map[string]any{"drive_id": rootDriveID,
 			"path_on_host": s.RootPath, "is_root_device": true, "is_read_only": false}},
@@ -214,9 +233,17 @@ func (c *Client) Boot(ctx context.Context, s BootSpec) error {
 			"host_dev_name": TapName, "guest_mac": GuestMAC}},
 		{"/entropy", map[string]any{}},
 		{"/actions", map[string]any{"action_type": "InstanceStart"}},
+	}, nil
+}
+
+// Boot configures a cold VM with BootRequests and starts it
+func (c *Client) Boot(ctx context.Context, s BootSpec) error {
+	steps, err := BootRequests(s)
+	if err != nil {
+		return err
 	}
 	for _, st := range steps {
-		if err := c.do(ctx, http.MethodPut, st.path, st.body); err != nil {
+		if err := c.do(ctx, http.MethodPut, st.Path, st.Body); err != nil {
 			return err
 		}
 	}
@@ -235,6 +262,8 @@ func jailPaths(paths ...string) error {
 
 // do sends one call and wants a 2xx, a refusal keeps a capped copy of what the VMM said
 func (c *Client) do(ctx context.Context, method, p string, body map[string]any) error {
+	ctx, cancel := context.WithTimeout(ctx, deadlineOf(p))
+	defer cancel()
 	b, err := json.Marshal(body)
 	if err != nil {
 		return err

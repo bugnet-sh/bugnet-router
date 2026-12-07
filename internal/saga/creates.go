@@ -111,6 +111,9 @@ func (s *Saga) providerFailed(ctx context.Context, name string, err error, creat
 	case e.PriceCapped:
 		// Only the order's own price cap left nothing to rent
 		return false
+	case e.Admission:
+		// The provider's own admission turned the start away, which says nothing of its health
+		return false
 	}
 	return true
 }

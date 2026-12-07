@@ -97,13 +97,53 @@ func (e *FailError) Error() string {
 	return fmt.Sprintf("helper: the call failed as internal, reason %d", e.Reason)
 }
 
+// CloseError is a helper's group that stayed after its call, alone or joined to the call's error
+type CloseError struct {
+	// Group is the helper's group, which RemoveGroup takes again once it drained
+	Group string
+	Err   error
+}
+
+func (e *CloseError) Error() string { return "helper: close: " + e.Err.Error() }
+
+func (e *CloseError) Unwrap() error { return e.Err }
+
 // failed is the end of every call that did not end as the agent said
 var failed = envelope.End{Code: envelope.CodeInternal}
 
+// CheckRequest refuses a request no helper carries, its call unknown or its JSON over the cap
+func CheckRequest(req agentwire.Request) error {
+	if !Callable(req.Call) {
+		return fmt.Errorf("helper: the envelopes carry no %q call", req.Call)
+	}
+	_, err := encodeCall(time.Time{}, req)
+	return err
+}
+
+// Callable says whether the envelopes carry call, a check with no encode
+func Callable(call string) bool {
+	return callable[call]
+}
+
 // Call sends req for the helper to encode as agentwire JSON and gets back envelopes alone
 func (h *Helper) Call(ctx context.Context, req agentwire.Request, in io.Reader,
-	out func(envelope.Envelope) error) (envelope.End, error) {
-	defer func() { _ = h.Close() }()
+	out func(envelope.Envelope) error) (_ envelope.End, err error) {
+	defer func() {
+		// the end stands when only the helper's own removal failed, which CloseError names
+		if cerr := h.Close(); cerr != nil {
+			ce := &CloseError{Group: h.group, Err: cerr}
+			if err == nil {
+				err = ce
+			} else {
+				// a failed call keeps its own error and still names the group left
+				err = errors.Join(err, ce)
+			}
+		}
+	}()
+	// the request's size is checked as encodeCall makes the body, once for the call
+	if !Callable(req.Call) {
+		return failed, fmt.Errorf("helper: the envelopes carry no %q call", req.Call)
+	}
 	if err := ctx.Err(); err != nil {
 		return failed, err
 	}
@@ -125,34 +165,128 @@ func (h *Helper) Call(ctx context.Context, req agentwire.Request, in io.Reader,
 		// A write's bytes, which may stay in a Read on in after Call returns, for its caller to end
 		go h.feed(in, &fed)
 	}
+	o := &order{req: req, want: -1}
 	for {
 		e, err := envelope.Read(h.core)
 		if err != nil {
 			return failed, cause(ctx, &fed, err)
 		}
-		// Each stdout, file byte and entry envelope goes to out, and the end returns
+		// Each envelope the call takes there goes to out, and the end returns
 		switch e.Kind {
-		case envelope.KindEntry:
-			if _, err := envelope.DecodeEntry(e.Body); err != nil {
-				return failed, err
-			}
-			fallthrough
-		case envelope.KindOut, envelope.KindData:
-			if err := out(e); err != nil {
-				return failed, err
-			}
 		case envelope.KindEnd:
 			end, err := envelope.DecodeEnd(e.Body)
 			if err != nil {
 				return failed, err
 			}
+			if err := o.end(end); err != nil {
+				return failed, err
+			}
 			return end, nil
 		case envelope.KindFail:
+			if r := e.Body[0]; r < envelope.FailFrame || r > envelope.FailSetup {
+				return failed, fmt.Errorf("helper: a failure of no known reason %d", r)
+			}
 			return failed, &FailError{Reason: e.Body[0]}
 		default:
-			return failed, fmt.Errorf("helper: the helper sent a %q envelope", e.Kind)
+			if err := o.take(e); err != nil {
+				return failed, err
+			}
+			if err := out(e); err != nil {
+				return failed, err
+			}
 		}
 	}
+}
+
+// order checks a call's envelopes in the order the run README gives, counting their bytes
+type order struct {
+	req     agentwire.Request
+	entries int
+	bytes   int64
+	// want is an open_read's bytes, its entry's size less the offset, -1 before the entry
+	want int64
+}
+
+// take checks one envelope before the end against the call and what came before it
+func (o *order) take(e envelope.Envelope) error {
+	call := o.req.Call
+	switch {
+	case e.Kind == envelope.KindOut && call == agentwire.CallExec:
+		return nil
+	case e.Kind == envelope.KindData && call == agentwire.CallRead:
+		if o.bytes += int64(len(e.Body)); o.bytes > max(o.req.Length, 0) {
+			return fmt.Errorf("helper: a read of %d bytes past its length %d", o.bytes,
+				o.req.Length)
+		}
+		return nil
+	case e.Kind == envelope.KindData && call == agentwire.CallOpenRead:
+		if o.want < 0 {
+			return errors.New("helper: an open_read's bytes before its entry")
+		}
+		if o.bytes += int64(len(e.Body)); o.bytes > o.want {
+			return fmt.Errorf("helper: an open_read of %d bytes past its %d", o.bytes, o.want)
+		}
+		return nil
+	case e.Kind == envelope.KindEntry:
+		return o.entry(e.Body)
+	}
+	return fmt.Errorf("helper: a %q envelope in a %s call", e.Kind, call)
+}
+
+// entry checks one entry, open_read's first alone, stat's and open_write's only, list's to limit
+func (o *order) entry(b []byte) error {
+	en, err := envelope.DecodeEntry(b)
+	if err != nil {
+		return err
+	}
+	o.entries++
+	switch call := o.req.Call; call {
+	case agentwire.CallOpenRead:
+		if o.entries > 1 || o.bytes > 0 || en.Size < o.req.Offset {
+			return fmt.Errorf("helper: open_read entry %d of size %d at offset %d", o.entries,
+				en.Size, o.req.Offset)
+		}
+		o.want = en.Size - o.req.Offset
+	case agentwire.CallStat, agentwire.CallOpenWrite:
+		if o.entries > 1 {
+			return fmt.Errorf("helper: a %s call with %d entries", call, o.entries)
+		}
+	case agentwire.CallList:
+		if o.req.Limit > 0 && o.entries > o.req.Limit {
+			return fmt.Errorf("helper: a list of %d entries past its limit %d", o.entries,
+				o.req.Limit)
+		}
+	default:
+		return fmt.Errorf("helper: an entry in a %s call", call)
+	}
+	return nil
+}
+
+// end checks the end against the call and the envelopes before it
+func (o *order) end(e envelope.End) error {
+	call := o.req.Call
+	if e.Code != envelope.CodeOK {
+		// a code stands alone, and only an open_read may fail once its entry came
+		if e.HasExit || e.EOF || e.Truncated || o.entries > 0 && call != agentwire.CallOpenRead {
+			return fmt.Errorf("helper: a %s call failed with code %d after %d entries", call,
+				e.Code, o.entries)
+		}
+		return nil
+	}
+	exec := call == agentwire.CallExec
+	switch {
+	case e.HasExit != exec || exec && (e.Exit < 0 || e.Exit > maxExit):
+		return fmt.Errorf("helper: a %s call ended with exit %v %d", call, e.HasExit, e.Exit)
+	case e.Truncated && call != agentwire.CallList:
+		return fmt.Errorf("helper: a %s call ended truncated", call)
+	case e.EOF && call != agentwire.CallRead && call != agentwire.CallOpenRead:
+		return fmt.Errorf("helper: a %s call ended at eof", call)
+	case call == agentwire.CallOpenRead && (!e.EOF || o.want < 0 || o.bytes != o.want):
+		return fmt.Errorf("helper: an open_read ended at %d bytes of %d", o.bytes, o.want)
+	case (call == agentwire.CallStat || call == agentwire.CallOpenWrite) && o.entries != 1:
+		return fmt.Errorf("helper: a %s call ended with %d entries", call, o.entries)
+	}
+	return nil
 }
 
 // feedErr keeps the error that stopped feeding the helper
@@ -252,6 +386,14 @@ func (h *Helper) Close() error {
 		h.closeErr = removeGroup(h.group)
 	})
 	return h.closeErr
+}
+
+// RemoveGroup tries once to remove a helper's group a Close left, gone already being no error
+func RemoveGroup(dir string) error {
+	if err := syscall.Rmdir(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("helper: remove %s: %w", dir, err)
+	}
+	return nil
 }
 
 // removeGroup removes a helper's group once its process is reaped, retrying while it drains

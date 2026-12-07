@@ -44,21 +44,21 @@ disk_gib = 100
 
 # Who may call, bound to one deployment and one source each (spec 3.2 and 7.4)
 # from is an IPv4 address, dev_sources (a live bugnet-hostctl allow entry) or local (root socket)
-# cert_sha256 pins each client certificate and stays empty until Task 32 issues them (S13)
+# cert_sha256 pins each client certificate bugnet-dev mtls init --host issued (S13)
 # The API serves TCP only once every identity outside the root socket is pinned
 [[identities]]
 name = "self-client"
 deployment = "main"
 from = "62.72.21.74"
 max_vms = 512
-cert_sha256 = ""
+cert_sha256 = "e4006db21f227cba5ffede50b6a37d5d9ddd5253eebf90b4b9af8176b89d48a8"
 
 [[identities]]
 name = "dev-client"
 deployment = "dev"
 from = "dev_sources"
 max_vms = 2
-cert_sha256 = ""
+cert_sha256 = "326233c6700dc2b980b48131af9b693754d0db04330cd7d8b9e36a37da8957d8"
 
 [[identities]]
 name = "lab"
@@ -186,3 +186,7 @@ templates_dir = "/var/lib/bugnet-host/templates"
 jail_uid_base = 200000
 helper_uid_base = 201000
 waiter_uid_base = 202000
+
+# The relay's public certificate and its key, which PutGateCertificate writes and the relay reads
+[relay]
+cert_dir = "/var/lib/bugnet-host/relay"

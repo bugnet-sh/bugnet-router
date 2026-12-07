@@ -9,6 +9,8 @@ Wants=network-online.target
 RequiresMountsFor=/run/bugnet-host/jail /var/lib/bugnet-host
 
 [Service]
+# A dial to a slot torn down meets this route, never the default route out of eno1 (R47)
+ExecStartPre=/usr/sbin/ip route replace blackhole 10.12.0.0/16
 ExecStart=/opt/bugnet/host/current/bugnet-host core -config /etc/bugnet-host/host.toml
 EnvironmentFile=/etc/bugnet-host/host.env
 Delegate=yes

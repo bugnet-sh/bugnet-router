@@ -1,6 +1,7 @@
 package cgroup
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/hostcfg"
 )
@@ -272,6 +274,13 @@ func TestKillWritesOne(t *testing.T) {
 	}
 }
 
+// A killed VMM ends only once its disk's dirty pages reach the spinning pool disk
+func TestKillWaitsOutADiskFlush(t *testing.T) {
+	if killWait < 30*time.Second {
+		t.Errorf("killWait %v ends before a measured 18 s flush has room to finish", killWait)
+	}
+}
+
 func TestAddThreads(t *testing.T) {
 	g := fakeGroup(t, map[string]string{"cgroup.procs": ""})
 	if err := g.AddThreads([]int{41, 42}); err != nil {
@@ -331,5 +340,63 @@ func TestGoneCoversARemovedGroup(t *testing.T) {
 		if got := gone(tc.err); got != tc.want {
 			t.Errorf("gone(%v) = %v, want %v", tc.err, got, tc.want)
 		}
+	}
+}
+
+func TestCPUReadsUsage(t *testing.T) {
+	g := &Group{Path: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(g.Path, "cpu.stat"),
+		[]byte("usage_usec 2500000\nuser_usec 2000000\nsystem_usec 500000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := g.CPU(); err != nil || got != 2500*time.Millisecond {
+		t.Errorf("CPU = %v, %v, want 2.5s", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(g.Path, "cpu.stat"), []byte("user_usec 1\n"),
+		0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.CPU(); err == nil {
+		t.Error("a cpu.stat without usage_usec read")
+	}
+}
+
+func TestKVMThreadsByName(t *testing.T) {
+	dir := t.TempDir()
+	old := procDir
+	t.Cleanup(func() { procDir = old })
+	procDir = dir
+	// a kernel thread's flags carry PF_KTHREAD 0x200000, a user process's never
+	const kthread, user = "2129984", "4194560"
+	for pid, task := range map[string][2]string{
+		"12":   {"kvm-pit/1", kthread},
+		"13":   {"kvm-nx-lpage-recovery-4401", kthread},
+		"14":   {"firecracker", user},
+		"15":   {"kvm", kthread},
+		"self": {"kvm-pit/9", kthread},
+		"16":   {"kvm-pit-not/1", kthread},
+		// a user process that named itself as KVM's thread, which the core would move
+		"17": {"kvm-pit/4242", user},
+		"18": {"kvm-pit/7", ""},
+	} {
+		if err := os.MkdirAll(filepath.Join(dir, pid), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, pid, "comm"), []byte(task[0]+"\n"),
+			0o644); err != nil {
+			t.Fatal(err)
+		}
+		if task[1] == "" {
+			continue
+		}
+		stat := fmt.Sprintf("%s (%s) S 2 0 0 0 -1 %s 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0\n", pid,
+			task[0]+") (x", task[1])
+		if err := os.WriteFile(filepath.Join(dir, pid, "stat"), []byte(stat), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := KVMThreads()
+	if err != nil || !slices.Equal(got, []int{12, 13}) {
+		t.Errorf("KVMThreads = %v, %v, want [12 13]", got, err)
 	}
 }

@@ -69,6 +69,9 @@ package, the x402 allowance left out. It is on every answer, from the first.
 | `deploy/e2b` | E2B templates, one per size, started from the base image |
 | `internal/image` | The base image manifest, the inputs hash and its rewrite rule |
 | `deploy/vps` | The VPS front: public names, site settings, the HAProxy template, the dev front |
+| `host` | The self daemon `bugnet-host` and its CLI `bugnet-hostctl`, a Go module of its own (see [The self daemon](#the-self-daemon)) |
+| `deploy/host` | The self host's setup, check and ship scripts, its systemd units, `host.toml` and the pins of Firecracker, the jailer and the guest kernel |
+| `deploy/kernel` | The self provider's guest kernel: config, patches, build script and build records |
 
 ## Prerequisites
 
@@ -116,6 +119,9 @@ BUGNET_TEST_DOCKER=1 go test -count=1 -timeout 60m ./test/image/...
 
 `make test`, `make lint` and `make build` wrap the usual commands. `make image-inputs` rewrites
 `deploy/image/inputs.sha256`, which `TestImageInputsNeedANewVersion` checks.
+
+The self daemon in `host/` and the scripts in `deploy/host/` test apart from the router, each go
+command with `GOWORK=off` (see [The self daemon](#the-self-daemon)).
 
 ## Live provider tests
 
@@ -2170,7 +2176,7 @@ environment until its placements have ended.
   `sha256sum -c` and execs it as PID 1. With `hf.sbx_server = "fetch"` it first downloads the
   build from HF's public bucket, whose URL rides in the Job's environment. With `"baked"` it runs
   the copy the base image holds at `/usr/local/lib/bugnet/sbx-server`, with no download and no
-  URL, which needs `images.hf.version` 2026.11.4 or later. A missing or different binary ends the
+  URL, which needs `images.hf.version` 2026.12.1 or later. A missing or different binary ends the
   Job as `ERROR` before anything listens, and the start fails over.
 - `boat` runs Boat sandboxes in the EU without the account's secrets, snapshots or monitoring,
   with `BOAT_API_KEY` and `[boat.types]`. `large` needs a first payment and `xlarge` the $100
@@ -2200,7 +2206,7 @@ Both routers also refuse to start when:
 - `lium.harden_required` or `lium.harden_no_gateway` is `false`.
 - `providers` lists `hf` without `hf.namespace`, or `lium` without a `[[lium.sizes]]` table.
 - `providers` lists `hf` with `hf.sbx_server = "baked"` while `images.hf.version` is empty or
-  older than 2026.11.4, an image without `sbx-server`.
+  older than 2026.12.1, an image without `sbx-server`.
 - A Lium size has a name that is not lowercase letters, digits and hyphens or that an earlier size
   has, a `model` that is not a canonical GPU model, a `max_hourly_micros` cap under 1, `gpus`
   under 1 or an empty `match`; an `hf.flavors` entry is not an HF GPU flavor; `lium.countries`
@@ -2344,6 +2350,81 @@ clock skew <d>` while the skew alone passes 2 s, which is the router's line sinc
 clock may be the right one, `self clock unsure` while the skew is within 2 s and only half the
 round trip carries it past (starts stop all the same), and `self host not reached for <n> s` once
 a minute passes with no new reading.
+
+### The self daemon
+
+`bugnet-host` runs on Bugnet's own server (spec 3). It lives in `host/`, a Go module of its own,
+`github.com/bugnet-sh/bugnet-router/host`, so the code that runs as root keeps a short dependency
+list: connect-go, protobuf, `golang.org/x/sys`, `golang.org/x/net`, go-toml, bugnet-proto and
+bugnet-run, the last two through `replace` lines to `../../proto` and `../../run`. It ships with
+`deploy/host/ship-host.sh`, never with `ship.sh`, and the RUNBOOK's section 13 is its order of
+operations.
+
+One binary runs as eight kinds of process: five that live on and three short helpers the core
+starts. Only the core, the waiter until it starts the jailer, and `preread` run as root, and none
+of them parses a byte a guest controls:
+
+| Process | Runs as | Does |
+| --- | --- | --- |
+| `bugnet-host core` | root, `bugnet-host.service` | Serves `HostService` on `62.210.129.131:7443` over mutual TLS, keeps the records, admission, lifetimes and the abuse detector, and makes each VM's jail, network slot, thin volume and cgroup. It parses no byte a guest controls |
+| `bugnet-host relay` | `bnrelay`, `bugnet-host-relay.service` on the socket unit's `62.210.129.131:443` | The gate relay: checks each VM's route token and proxies to its gate |
+| `bugnet-host helper` | uid 201000 + N, one per agent call | Speaks the agent's frames over the VM's vsock socket and hands the core fixed envelopes |
+| `bugnet-host logs` | `bnlogs`, `bugnet-host-logs.service` | Drains each VM's Firecracker log and metrics pipes, capped per VM |
+| `bugnet-host waiter` | root until it starts the jailer, then uid 202000 + N | One per VM: reaps its Firecracker and writes the exit status, so a core restart never loses why a VM ended |
+| `bugnet-host preread` | root, in the templates' cache cgroup | Reads a base disk once, so its page cache is charged to that cgroup |
+| `bugnet-host memcopy` | nobody, in the VM's cgroup | Copies a template's memory for a VM that gets a private copy (`share_template = false`), so the copy's page cache is the VM's |
+| `bugnet-host pull` | `bnimage` | Fetches one version's self base for `image pull` |
+
+`bugnet-hostctl` is the operator's tool on the server, run as root as
+`/opt/bugnet/host/current/bugnet-hostctl`, since no script puts it on `PATH`. Each command goes to
+the core's socket `/run/bugnet-host/sock/ctl.sock`, except the three marked local, and every line
+it prints has control bytes escaped:
+
+| Command | Does |
+| --- | --- |
+| `status` | `ok` and the server's state, or the problem lines and exit 1 |
+| `cordon [--reason R]`, `uncordon` | Stops and restarts creates; `uncordon` also calls off a waiting window |
+| `drain-by <time>`, `drain-by clear` | An operator `drain_by`: nothing is sold or extended past it |
+| `destroy <id>` | Ends any VM as `destroyed`; the router reads that end of a paid VM as Bugnet's own outage |
+| `pool init --meta M --data D` | Local, with no core running: makes the thin pool over two devices under `/dev` |
+| `image pull <digest> --version V --base-sha256 B --kernel-sha256 K` | Fetches a version's self base as `bnimage` and checks both SHA-256 against the build record |
+| `template build --version V [--size S]`, `template check ...`, `template retire V`, `template list` | Templates of a version: build each size missing, clone each twice and compare, delete once no VM uses them, list as JSON lines |
+| `allow <ipv4> --for D` | A `dev_sources` entry for 1 minute to 24 hours |
+| `certs`, `certs put <chain> <key>` | Each certificate's end; install the relay's pair from root's files |
+| `lab create --size S [--version V]`, `lab exec <id> -- argv`, `lab destroy <id>` | Lab VMs under the `lab` identity, 1 hour each |
+| `whois <port> <time>` | The VM whose slot held a source port at a time |
+| `window now`, `window run` | The patch window at once, or only at the announced window with a fix pending (its timer's) |
+| `fc-security <version>` | Local: marks a Firecracker release as a security fix |
+| `fc-watch` | Local: reads Firecracker's newest release, its weekly timer's |
+| `ping` | Sends the problem lines to the outside heartbeat, its minute timer's |
+
+`/etc/bugnet-host/host.toml`, from `deploy/host/host.toml`, holds every setting: `api_addr` and
+`relay_addr` (the server's address alone, never IPv6), `tombstone`, `max_streams`, the five
+`[[sizes]]`, the three `[[identities]]` each bound to a deployment, a source and a pinned
+certificate SHA-256, `[admission]`, `[network]`, `[io]`, `[detector]`, `[window]`, `[lab]`,
+`[pool]`, `[firecracker]` and `[relay]`. Decoding is strict, and the API serves no TCP while an
+identity other than the root socket's has no pin. Secrets live only in
+`/etc/bugnet-host/host.env`: the two heartbeat addresses and, when needed, a read-only package
+token.
+
+Tests, from `host/`:
+
+```sh
+GOWORK=off go test ./...
+scripts/host-test.sh ./internal/core 'TestPowerOffEndsTheVMM'
+```
+
+The first runs the unit tests anywhere; the live tests skip without `BUGNET_HOST_LIVE=1`. The
+second runs one package's tests matching a pattern as root on the server: it builds the test binary
+for linux/amd64, checks Firecracker, the jailer and the guest kernel against
+`deploy/host/pins.conf`, sends them over admin SSH and runs them with `BUGNET_HOST_LIVE=1`,
+removing what it sent afterwards. One run holds `/run/lock/bugnet-host-test.lock` at a time.
+`BUGNET_HOST_LONG=1` adds the hour-long tests and `--dry-run` prints the steps.
+
+From the repository root, `GOWORK=off go test ./deploy/host/ ./deploy/kernel/` checks the scripts,
+the units and the kernel pins. The scripts are written for bash 3.2 as well, so the tests run on
+the Mac's bash and in a Linux container with bash 5. `deploy/host/README.md` explains the scripts
+and `deploy/kernel/README.md` the kernel.
 
 ### Limits and account standing
 
@@ -2958,7 +3039,7 @@ destroys an unused claim and counts the pool as it refills.
 `deploy/image` builds one image for every provider (CP 19). `setup-image.sh` installs Ubuntu
 24.04's tools, Python 3.12 with uv, Node.js with pnpm, the Hugging Face CLI, openssh-server with
 its service masked, nftables, the Bugnet CA, `bugnet-run` at `/usr/local/lib/bugnet/bugnet-run`,
-`sbx-server` 0.7.0 at `/usr/local/lib/bugnet/sbx-server` (root's, mode 0755, from 2026.11.4 on)
+`sbx-server` 0.7.0 at `/usr/local/lib/bugnet/sbx-server` (root's, mode 0755, from 2026.12.1 on)
 and a manifest at `/etc/bugnet/image.json`, which records both binaries' SHA-256 in
 `runner_sha256` and `sbx_server_sha256`. Every input is pinned in `pins.conf`.
 `build.sh --channel dev|prod --ca FILE... [--no-push]` assembles the payload from an allowlist,

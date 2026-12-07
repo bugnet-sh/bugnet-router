@@ -330,7 +330,7 @@ func TestBuildHFRefusesBadConfig(t *testing.T) {
 // hfBaked is hfSettings running the sbx-server of an image that holds it
 const hfBaked = hfSettings + `sbx_server = "baked"
 [images.hf]
-version = "2026.11.4"
+version = "2026.12.1"
 ref = "ghcr.io/bugnet-sh/bugnet-base@sha256:` +
 	"0000000000000000000000000000000000000000000000000000000000000004" + `"
 `

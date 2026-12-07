@@ -66,6 +66,24 @@ func TestParseStatus(t *testing.T) {
 	}
 }
 
+// A pool partition carries its GPT entry, which blkid prints, and that alone is no data
+func TestBlkidFoundSkipsThePartitionEntry(t *testing.T) {
+	entry := "DEVNAME=/dev/disk/by-id/bugnet-thin-meta\nPART_ENTRY_SCHEME=gpt\n" +
+		"PART_ENTRY_NAME=bugnet-thin-meta\nPART_ENTRY_NUMBER=1\nPART_ENTRY_DISK=8:16"
+	for _, c := range []struct{ out, want string }{
+		{entry, ""},
+		{"", ""},
+		{entry + "\nUUID=f63c\nTYPE=ext4\nUSAGE=filesystem",
+			"UUID=f63c TYPE=ext4 USAGE=filesystem"},
+		{"DEVNAME=/dev/loop3\nPTUUID=ab12\nPTTYPE=gpt", "PTUUID=ab12 PTTYPE=gpt"},
+		{entry + "\nTYPE=LVM2_member", "TYPE=LVM2_member"},
+	} {
+		if got := blkidFound(c.out); got != c.want {
+			t.Errorf("blkidFound(%q) = %q, want %q", c.out, got, c.want)
+		}
+	}
+}
+
 func TestParseIOErrors(t *testing.T) {
 	for in, want := range map[string]int64{"0xf6\n": 246, "0x0": 0, "17": 17} {
 		got, err := parseCount(in)
@@ -115,7 +133,7 @@ func (f *fakeDM) create(name, table string) error {
 func (f *fakeDM) remove(name string) error {
 	f.log("remove %s", name)
 	if f.busy[name] {
-		return errBusy
+		return ErrBusy
 	}
 	delete(f.active, name)
 	return nil
@@ -211,6 +229,10 @@ func (f *fakeDM) loopBacking(dev string) (string, bool, error) {
 func (f *fakeDM) ioErrors(...string) (int64, error) { return 0, nil }
 func (f *fakeDM) checkBlank(string) error           { return nil }
 func (f *fakeDM) zeroHead(string) error             { return nil }
+func (f *fakeDM) discard(dev string, sectors int64) error {
+	f.log("discard %s %d", dev, sectors)
+	return nil
+}
 
 // testPool is a pool over the fake with its thin.json in a temp folder, a base already attached
 func testPool(t *testing.T) (*Pool, *fakeDM, string) {
@@ -264,7 +286,7 @@ func TestIDsNeverReused(t *testing.T) {
 	}
 
 	f.busy[p.devName(2)] = true
-	if err := p.Delete(2); !errors.Is(err, errBusy) {
+	if err := p.Delete(2); !errors.Is(err, ErrBusy) {
 		t.Fatalf("a delete of a busy volume answered %v", err)
 	}
 	reopened, err := openWith(f, p.dir)
@@ -350,6 +372,34 @@ func TestDeleteAgainIsDone(t *testing.T) {
 	}
 	if len(p.Volumes()) != 0 {
 		t.Fatalf("volumes left %+v", p.Volumes())
+	}
+}
+
+// A VM's end discards its volume, so the pool never writes pages the delete throws away
+func TestDiscardTakesOnlyAnActiveVolume(t *testing.T) {
+	p, f, origin := testPool(t)
+	id, dev, err := p.NewFromOrigin(4, origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.calls = nil
+	if err := p.Discard(id); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{fmt.Sprintf("discard %s %d", dev, int64(4)<<21)}; !slices.Equal(f.calls,
+		want) {
+		t.Errorf("calls %q, want %q", f.calls, want)
+	}
+	f.calls = nil
+	if err := p.Discard(id + 1); err != nil || len(f.calls) != 0 {
+		t.Errorf("a discard of an unknown id made %q, %v", f.calls, err)
+	}
+	if err := p.Deactivate(id); err != nil {
+		t.Fatal(err)
+	}
+	f.calls = nil
+	if err := p.Discard(id); err != nil || len(f.calls) != 0 {
+		t.Errorf("a discard of a volume with no device made %q, %v", f.calls, err)
 	}
 }
 
@@ -630,5 +680,42 @@ func TestUdevRuleCoversThePool(t *testing.T) {
 	p := &Pool{st: state{Name: DefaultName}}
 	if name := p.devName(MaxID); !strings.HasPrefix(name, DefaultName) {
 		t.Fatalf("a volume device %s falls outside the rule", name)
+	}
+}
+
+func TestKernelIOError(t *testing.T) {
+	names := []string{"sdb", "sdb2"}
+	for line, want := range map[string]bool{
+		"blk_update_request: I/O error, dev sdb, sector 2048 op 0x1:(WRITE) flags 0x800": true,
+		"I/O error, dev sdb2, sector 9 op 0x0:(READ) flags 0x0 phys_seg 1 prio class 2":  true,
+		"critical medium error, dev sdb, sector 77 op 0x0:(READ) flags 0x0":              true,
+		"I/O error, dev sda, sector 2048 op 0x1:(WRITE) flags 0x800":                     false,
+		"I/O error, dev sdb22, sector 1 op 0x0:(READ)":                                   false,
+		"Buffer I/O error on dev dm-4, logical block 0, async page read":                 false,
+		"timeout error, dev sdb, sector 1 op 0x0:(READ)":                                 false,
+		"EXT4-fs (sdb2): I/O error, dev sdb3, sector 1":                                  false,
+		"": false,
+	} {
+		if got := KernelIOError(line, names); got != want {
+			t.Errorf("KernelIOError(%q) = %v, want %v", line, got, want)
+		}
+	}
+}
+
+func TestKmsgWatcherKeepsTheFirstError(t *testing.T) {
+	w := NewKmsgWatcher([]string{"sdb"})
+	if line, ok := w.Seen(); ok {
+		t.Fatalf("a fresh watcher saw %q", line)
+	}
+	w.Feed("6,1,2,-;sd 1:0:0:0: [sdb] Attached SCSI disk")
+	w.Feed("3,2,3,-;I/O error, dev sdb, sector 8 op 0x0:(READ) flags 0x0")
+	w.Feed("3,3,4,-;I/O error, dev sdb, sector 16 op 0x0:(READ) flags 0x0")
+	line, ok := w.Seen()
+	if !ok || !strings.Contains(line, "sector 8") {
+		t.Fatalf("the watcher saw %q %v, want the first error", line, ok)
+	}
+	w.Feed("not a record")
+	if line2, _ := w.Seen(); line2 != line {
+		t.Errorf("a later line replaced the first error with %q", line2)
 	}
 }

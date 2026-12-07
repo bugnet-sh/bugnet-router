@@ -28,6 +28,11 @@ linters:
         linters:
           - revive
         text: "var-naming: method \\w*Ssh\\w* should be"
+      # The plan names the core's parts CoreDeps beside the API server's Deps
+      - path: host/internal/core/
+        linters:
+          - revive
+        text: "core.CoreDeps by other packages"
 
 formatters:
   enable:

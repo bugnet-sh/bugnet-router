@@ -155,7 +155,8 @@ func TestRatesFor(t *testing.T) {
 
 func TestBootArgs(t *testing.T) {
 	want := "reboot=k panic=1 pci=off quiet loglevel=1 8250.nr_uarts=0 clocksource=kvm-clock " +
-		"init=/sbin/bugnet-init ip=169.254.0.21::169.254.0.22:255.255.255.252::eth0:off"
+		"ipv6.disable=1 init=/sbin/bugnet-init " +
+		"ip=169.254.0.21::169.254.0.22:255.255.255.252::eth0:off"
 	if BootArgs != want {
 		t.Errorf("BootArgs\n%s\nwant R6's\n%s", BootArgs, want)
 	}
@@ -336,6 +337,43 @@ func TestContextBoundsACall(t *testing.T) {
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("the call took %v past its deadline", d)
+	}
+}
+
+func TestEveryCallHasItsOwnDeadline(t *testing.T) {
+	f, c := newFake(t)
+	f.block = make(chan struct{})
+	defer close(f.block)
+	old := callWait
+	t.Cleanup(func() { callWait = old })
+	callWait = map[string]time.Duration{"": 50 * time.Millisecond,
+		"/snapshot/load": 300 * time.Millisecond}
+	ctx := context.Background()
+	start := time.Now()
+	if err := c.Resume(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a hung VMM under a context with no deadline gave %v, want the call's own", err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("the call took %v, its own bound is 50ms", d)
+	}
+	start = time.Now()
+	err := c.LoadSnapshot(ctx, LoadSpec{StatePath: "/vmstate", MemPath: "/mem"})
+	if d := time.Since(start); !errors.Is(err, context.DeadlineExceeded) ||
+		d < 250*time.Millisecond {
+		t.Errorf("the load ended after %v with %v, want its own longer bound", d, err)
+	}
+	if got := deadlineOf("/snapshot/load"); got != 300*time.Millisecond {
+		t.Errorf("the load's bound %v", got)
+	}
+}
+
+func TestProductionDeadlines(t *testing.T) {
+	for p, want := range map[string]time.Duration{"/vm": 5 * time.Second,
+		"/balloon": 5 * time.Second, "/snapshot/load": 30 * time.Second,
+		"/snapshot/create": 5 * time.Minute, "/actions": 5 * time.Second} {
+		if got := deadlineOf(p); got != want {
+			t.Errorf("%s is bounded at %v, want %v (R28)", p, got, want)
+		}
 	}
 }
 

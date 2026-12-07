@@ -7,12 +7,14 @@
 # Each binary is checked against its pin, in the cache here and again on the host
 # One SSH connection carries the test binary, the package's folder and the binaries to the host
 # deploy/host goes with them as ../deploy-host beside the package, for tests that run its scripts
+# bugnet-run is built from the module's own bugnet-run checkout for the testvm guests
 # There the binaries go to /var/tmp/bugnet-host-test/bin, owned by root, named by BUGNET_HOST_BIN
 # The test binary runs as root with BUGNET_HOST_LIVE=1 in a copy of the package's folder
 # What it sent and installed is removed whether the tests pass or fail
 # BUGNET_HOST_SSH holds the ssh arguments with the destination last
 # BUGNET_HOST_TEST_CACHE moves the cache from ~/.cache/bugnet-host-test
 # BUGNET_HOST_TEST_TIMEOUT bounds the test binary's run, 30m unless set
+# BUGNET_HOST_LONG=1 also runs the hour-long tests, which skip unless it reaches them
 # --dry-run prints each step instead of taking it, and the script runs under macOS's bash 3.2
 set -euo pipefail
 
@@ -26,6 +28,7 @@ lock=/run/lock/bugnet-host-test.lock
 cache=${BUGNET_HOST_TEST_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/bugnet-host-test}
 ssh_line=${BUGNET_HOST_SSH:-"-i $HOME/.ssh/bugnet_sandbox -o BatchMode=yes bugnet@62.210.129.131"}
 timeout=${BUGNET_HOST_TEST_TIMEOUT:-30m}
+long=${BUGNET_HOST_LONG:-0}
 
 dry=0
 stage=
@@ -131,12 +134,15 @@ fetch_kernel() {
 
 # build writes the test binary, copies of the package's folder and deploy/host, and the binaries
 build() {
-	local dir=\<dir\>
+	local dir=\<dir\> runner=\<run\>
 	if ((!dry)); then
 		dir=$(GOWORK=off GOOS=linux GOARCH=amd64 go list -f '{{.Dir}}' "$pkg")
+		runner=$(GOWORK=off go list -m -f '{{.Dir}}' github.com/bugnet-sh/bugnet-run)
 	fi
 	run env GOWORK=off GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
 		go test -c -o "$stage/pkg.test" "$pkg"
+	run env GOWORK=off GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+		go build -C "$runner" -trimpath -o "$stage/bugnet-run" ./cmd/bugnet-run
 	if ((!dry)) && [[ ! -x $stage/pkg.test ]]; then
 		die "$pkg has no tests to build"
 	fi
@@ -145,13 +151,14 @@ build() {
 	run cp "$cache/firecracker-$fc_version/firecracker" "$cache/firecracker-$fc_version/jailer" \
 		"$cache/$kernel_tag/vmlinux" "$here/host-test.sh" "$stage/"
 	if ((dry)); then
-		printf '+ write %s/SHA256SUMS, regex and timeout\n' "$stage"
+		printf '+ write %s/SHA256SUMS, regex, timeout and long\n' "$stage"
 		return
 	fi
 	printf '%s  firecracker\n%s  jailer\n%s  vmlinux\n' "$firecracker_sha" "$jailer_sha" \
 		"$kernel_sha" >"$stage/SHA256SUMS"
 	printf '%s\n' "$regex" >"$stage/regex"
 	printf '%s\n' "$timeout" >"$stage/timeout"
+	printf '%s\n' "$long" >"$stage/long"
 }
 
 # remote_cmd unpacks the stage on the host, runs its --remote half and removes the stage
@@ -185,7 +192,7 @@ remote_cleanup() {
 
 # remote is the half that runs on the host, in the unpacked stage d
 remote() {
-	local d=$1 regex=$2 timeout=$3 status=0
+	local d=$1 regex=$2 timeout=$3 long=$4 status=0
 	run lock "$lock"
 	if ((!dry)); then
 		trap remote_cleanup EXIT
@@ -200,9 +207,11 @@ remote() {
 	run sudo -n install -m 0644 -o root -g root "$d/vmlinux" "$bin/"
 	run cd "$bin"
 	run sha256sum --strict --quiet -c "$d/SHA256SUMS"
+	run sudo -n install -m 0755 -o root -g root "$d/bugnet-run" "$bin/"
 	run cd "$d/pkg"
-	run sudo -n env BUGNET_HOST_LIVE=1 BUGNET_HOST_BIN="$bin" ../pkg.test -test.run "$regex" \
-		-test.timeout "$timeout" -test.v </dev/null || status=$?
+	[[ $long == 0 || $long == 1 ]] || die "BUGNET_HOST_LONG must be 0 or 1"
+	run sudo -n env BUGNET_HOST_LIVE=1 BUGNET_HOST_LONG="$long" BUGNET_HOST_BIN="$bin" \
+		../pkg.test -test.run "$regex" -test.timeout "$timeout" -test.v </dev/null || status=$?
 	if ((dry)); then
 		run sudo -n rm -rf -- "$bin"
 	fi
@@ -216,12 +225,13 @@ case ${1:-} in
 	;;
 --remote)
 	[[ $# -eq 2 ]] || die "usage: host-test.sh --remote <stage>"
-	remote "$2" "$(cat "$2/regex")" "$(cat "$2/timeout")"
+	remote "$2" "$(cat "$2/regex")" "$(cat "$2/timeout")" "$(cat "$2/long")"
 	exit
 	;;
 esac
 [[ $# -eq 2 && -n $1 && -n $2 ]] || die "$usage"
 [[ $timeout =~ ^[0-9]+[smh]$ ]] || die "BUGNET_HOST_TEST_TIMEOUT must be a count and s, m or h"
+[[ $long == 0 || $long == 1 ]] || die "BUGNET_HOST_LONG must be 0 or 1"
 pkg=$1
 regex=$2
 
@@ -242,5 +252,5 @@ fetch_kernel
 build
 send
 if ((dry)); then
-	remote "<host stage>" "$regex" "$timeout"
+	remote "<host stage>" "$regex" "$timeout" "$long"
 fi

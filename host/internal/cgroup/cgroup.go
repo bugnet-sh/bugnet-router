@@ -52,8 +52,8 @@ var (
 		"--no-new-privs", "--", "/usr/bin/sleep", "infinity"}
 	// holderComm is the holder's name once systemd-run and setpriv have run it
 	holderComm = "sleep"
-	// killWait bounds how long Kill waits for a group to empty
-	killWait = 5 * time.Second
+	// killWait bounds Kill's wait, past a VMM's last close of its disk that flushes it to the pool
+	killWait = 60 * time.Second
 	// holdWait bounds how long Hold waits for systemd to start a scope
 	holdWait = 10 * time.Second
 )
@@ -391,7 +391,73 @@ func (g *Group) Kill() error {
 	}
 }
 
-// AddThreads moves each thread, such as a VM's kvm-pit, into the group, one write each
+// CPU reads the group's CPU time so far, usage_usec of cpu.stat
+func (g *Group) CPU() (time.Duration, error) {
+	m, err := g.keyed("cpu.stat", "usage_usec")
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(m["usage_usec"]) * time.Microsecond, nil
+}
+
+// KVMThreadPrefixes name the kernel threads KVM makes for a VM outside its VMM's cgroup
+var KVMThreadPrefixes = []string{"kvm-pit/", "kvm-nx-lpage-recovery-"}
+
+// procDir is where KVMThreads lists processes, a variable for the test
+var procDir = "/proc"
+
+// pfKthread is PF_KTHREAD of a task's flags, which no user process can set on itself
+const pfKthread = 0x00200000
+
+// KVMThreads lists KVM's kernel threads by name and PF_KTHREAD, a user process never counting
+func KVMThreads() ([]int, error) {
+	es, err := os.ReadDir(procDir)
+	if err != nil {
+		return nil, err
+	}
+	var out []int
+	for _, e := range es {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(procDir, e.Name(), "comm"))
+		if err != nil {
+			continue
+		}
+		name := strings.TrimSpace(string(b))
+		if !slices.ContainsFunc(KVMThreadPrefixes, func(p string) bool {
+			return strings.HasPrefix(name, p)
+		}) || !kernelThread(filepath.Join(procDir, e.Name(), "stat")) {
+			continue
+		}
+		out = append(out, pid)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// kernelThread reads a task's stat and says whether its flags carry PF_KTHREAD
+func kernelThread(stat string) bool {
+	b, err := os.ReadFile(stat)
+	if err != nil {
+		return false
+	}
+	// the name in parentheses may hold spaces and parentheses, the fields follow the last one
+	i := bytes.LastIndexByte(b, ')')
+	if i < 0 {
+		return false
+	}
+	// state, ppid, pgrp, session, tty_nr, tpgid, then flags
+	f := strings.Fields(string(b[i+1:]))
+	if len(f) < 7 {
+		return false
+	}
+	flags, err := strconv.ParseUint(f[6], 10, 64)
+	return err == nil && flags&pfKthread != 0
+}
+
+// AddThreads moves each process, such as a VM's kvm-pit kernel thread, into the group
 func (g *Group) AddThreads(tids []int) error {
 	for _, tid := range tids {
 		if tid <= 0 {

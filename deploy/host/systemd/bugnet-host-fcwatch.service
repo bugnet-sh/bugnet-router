@@ -1,0 +1,39 @@
+# The release check (spec 7.8), Firecracker's newest release into fc-release.json for the core
+# Of /var/lib/bugnet-host it sees the release folder alone, which the core makes (R39, R53)
+[Unit]
+Description=Bugnet self host Firecracker release check
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/bugnet/host/current/bugnet-hostctl fc-watch
+TimeoutStartSec=2min
+# A missing release folder fails the unit, so fcwatch never makes it or a link in its place
+TemporaryFileSystem=/var/lib/bugnet-host:ro
+BindPaths=/var/lib/bugnet-host/release
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0022
+MemoryMax=64M
+LimitCORE=0

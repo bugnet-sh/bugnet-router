@@ -146,8 +146,13 @@ func newSlot(t *testing.T, bin string) *slot {
 	if err != nil {
 		t.Fatal(err)
 	}
+	e, err := os.OpenFile(s.status+".err", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.Close() }()
 	argv := append([]string{filepath.Join(bin, "jailer")}, jail.JailerArgs(s.spec)...)
-	if _, err := waiter.Spawn(exe, s.scope, argv, f, testWaiterUID); err != nil {
+	if _, err := waiter.Spawn(exe, s.scope, argv, f, e, testWaiterUID); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(10 * time.Second)

@@ -11,8 +11,13 @@ import (
 )
 
 // Spawn fails off Linux, which alone has systemd scopes and subreapers
-func Spawn(_ string, _ cgroup.Scope, _ []string, _ *os.File, _ int) (int, error) {
+func Spawn(_ string, _ cgroup.Scope, _ []string, _, _ *os.File, _ int) (int, error) {
 	return 0, errors.New("the waiter needs Linux")
+}
+
+// Tail fails off Linux, where no waiter writes
+func Tail(_ *os.File) string {
+	return ""
 }
 
 // Main fails off Linux, which alone has systemd scopes and subreapers

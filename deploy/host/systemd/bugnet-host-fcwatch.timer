@@ -1,0 +1,13 @@
+# Runs the release check each Monday and 5 minutes after each boot or start (spec 7.8)
+# A check missed while the server was down runs at boot
+[Unit]
+Description=Bugnet self host Firecracker release check each week
+
+[Timer]
+OnCalendar=Mon *-*-* 06:00:00 UTC
+OnActiveSec=5min
+Persistent=true
+Unit=bugnet-host-fcwatch.service
+
+[Install]
+WantedBy=timers.target

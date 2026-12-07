@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -65,7 +66,7 @@ func known(msg string, err error) error {
 	case strings.Contains(msg, "No data available"):
 		return errNoData
 	case strings.Contains(msg, "Device or resource busy"):
-		return errBusy
+		return ErrBusy
 	case strings.Contains(msg, "No such device or address"),
 		strings.Contains(msg, "Device does not exist"):
 		return errNoDevice
@@ -186,6 +187,10 @@ func loops() (map[string]struct {
 			return nil, err
 		}
 		ro, err := readSys(filepath.Join(sysBlock, e.Name(), "ro"))
+		// a loop device detached since the listing is no loop to find (R28)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -250,11 +255,13 @@ func (sysDM) checkBlank(dev string) error {
 	switch {
 	case errors.As(err, &ee) && ee.ExitCode() == 2:
 		return nil
-	case err == nil:
-		return fmt.Errorf("disk: %s holds data blkid knows, wipe it by hand first: %s", dev,
-			strings.ReplaceAll(out, "\n", " "))
+	case err != nil:
+		return err
 	}
-	return err
+	if found := blkidFound(out); found != "" {
+		return fmt.Errorf("disk: %s holds data blkid knows, wipe it by hand first: %s", dev, found)
+	}
+	return nil
 }
 
 func (sysDM) zeroHead(dev string) error {
@@ -270,6 +277,22 @@ func (sysDM) zeroHead(dev string) error {
 		err = cerr
 	}
 	return err
+}
+
+// discard runs BLKDISCARD, whose truncate of the page cache drops dirty pages without writing them
+func (sysDM) discard(dev string, sectors int64) error {
+	f, err := os.OpenFile(dev, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	rng := [2]uint64{0, uint64(sectors) * sector}
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), unix.BLKDISCARD,
+		uintptr(unsafe.Pointer(&rng)))
+	if errno != 0 {
+		return fmt.Errorf("disk: discard %s: %w", dev, errno)
+	}
+	return nil
 }
 
 // PreReadMain is the preread kind, it reads the data ranges of one file and drops the bytes
