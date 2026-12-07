@@ -37,7 +37,7 @@ func (c *Core) idle(now time.Time) {
 		if busy || v.calls > 0 {
 			v.active = now
 		}
-		// a degraded VM stays running for the sweep's pings, an owed record's pause write would fail
+		// a degraded VM runs on for the sweep's pings, an owed record's pause write would fail
 		due := known && now.Sub(v.active) >= c.cfg.Admission.IdleAfter && !v.unsaved &&
 			v.rec.State != records.StateDegraded
 		since := v.active
@@ -88,7 +88,7 @@ func (c *Core) pause(v *vm, since time.Time) {
 	c.mu.Unlock()
 	// a wake while the balloon filled deflates it again and leaves the VM running
 	if woken {
-		_ = vm.SetBalloon(ctx, 0)
+		_ = c.deflate(ctx, v)
 		return
 	}
 	// the record says paused first, so a crash between leaves a running VM a tick resumes (3.2)
@@ -124,7 +124,7 @@ func (c *Core) unpause(ctx context.Context, v *vm, api VMM, tried bool) {
 		// a pause call that failed may still have taken, a resume makes sure the VM runs
 		_ = api.Resume(ctx)
 	}
-	_ = api.SetBalloon(ctx, 0)
+	_ = c.deflate(ctx, v)
 	c.mu.Lock()
 	if v.ending {
 		c.mu.Unlock()
@@ -228,7 +228,7 @@ func (c *Core) tick(v *vm) {
 		_ = vm.Resume(ctx)
 	}
 	// a real wake deflates and counts as activity
-	_ = vm.SetBalloon(ctx, 0)
+	_ = c.deflate(ctx, v)
 	c.mu.Lock()
 	if v.ending {
 		c.mu.Unlock()

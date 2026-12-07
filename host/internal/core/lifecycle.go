@@ -161,6 +161,8 @@ type vm struct {
 	flips uint64
 	// unsaved is true while the disk lacks the record as the core holds it, a sweep writes it
 	unsaved bool
+	// owed is a deflate that failed, which each wake and sweep make again until it is made
+	owed bool
 	// calls counts the agent calls open on the VM, any of which keeps it from an idle pause
 	calls int
 	// torn is true once an ended VM's slot is torn down, its number freed when the disk says so
@@ -192,6 +194,8 @@ type Core struct {
 	pendingDisks []uint32
 	// helperGroups are helpers' groups a Close left, each sweep removes them again
 	helperGroups map[string]bool
+	// setups are the live VMs whose helpers last failed their setup, a line while any does
+	setups map[string]bool
 	// tombs are ended VMs whose tombstone the disk has not taken yet, each sweep writes them
 	tombs map[string]*vm
 	// recordHolds names the record each number is held for until recovery adopts or ends it
@@ -270,7 +274,7 @@ func NewCore(d CoreDeps) *Core {
 		pool: map[string][]*slot{}, building: map[string]int{}, cordons: map[string]string{},
 		devSources: map[netip.Addr]time.Time{}, cuts: map[string]string{},
 		cutAt: map[string]time.Time{}, tombs: map[string]*vm{}, closing: make(chan struct{}),
-		helperGroups: map[string]bool{}, recordHolds: map[int]string{},
+		helperGroups: map[string]bool{}, setups: map[string]bool{}, recordHolds: map[int]string{},
 		holds: map[string]func() error{},
 		// admission refuses until the first sweep read real use and the templates (R26)
 		useErr: errNotRead, templatesErr: errNotRead}
@@ -619,33 +623,63 @@ func (c *Core) Wake(ctx context.Context, id string) error {
 	return c.resume(ctx, v, true)
 }
 
-// resume runs a paused VM again, deflating unless an idle tick only looks at it
+// resume runs a paused VM again and deflates it, or makes a deflate a running VM owes
 func (c *Core) resume(ctx context.Context, v *vm, deflate bool) error {
 	v.ops.Lock()
 	defer v.ops.Unlock()
 	c.mu.Lock()
-	paused, ending := v.paused, v.ending
+	paused, ending, owed := v.paused, v.ending, v.owed
 	c.mu.Unlock()
-	if ending || !paused {
+	if ending || !paused && !(deflate && owed) {
 		return nil
 	}
 	ctx, cancel := joinCtx(ctx, v.ctx)
 	defer cancel()
-	if err := v.slot.vmm.Resume(ctx); err != nil {
-		return fmt.Errorf("resume %s: %w", v.id, err)
+	if paused {
+		if err := v.slot.vmm.Resume(ctx); err != nil {
+			return fmt.Errorf("resume %s: %w", v.id, err)
+		}
+		c.mu.Lock()
+		v.paused, v.rec.Paused = false, false
+		v.active, v.heard = c.now(), c.now()
+		v.flips++
+		c.mu.Unlock()
 	}
-	c.mu.Lock()
-	v.paused, v.rec.Paused = false, false
-	v.active, v.heard = c.now(), c.now()
-	v.flips++
-	c.mu.Unlock()
 	var derr error
 	if deflate {
-		if err := v.slot.vmm.SetBalloon(ctx, 0); err != nil {
-			derr = fmt.Errorf("deflate %s: %w", v.id, err)
-		}
+		derr = c.deflate(ctx, v)
+	}
+	if !paused {
+		return derr
 	}
 	return errors.Join(derr, c.save(v))
+}
+
+// deflate empties a running VM's balloon under its ops lock, a failure owed for later
+func (c *Core) deflate(ctx context.Context, v *vm) error {
+	err := v.slot.vmm.SetBalloon(ctx, 0)
+	c.mu.Lock()
+	v.owed = err != nil
+	c.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("deflate %s: %w", v.id, err)
+	}
+	return nil
+}
+
+// retryDeflates makes each deflate a running VM owes, its wake line kept until it is made
+func (c *Core) retryDeflates() {
+	for _, v := range c.running() {
+		c.mu.Lock()
+		owed := v.owed && !v.paused
+		c.mu.Unlock()
+		if !owed {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), wakeWait)
+		c.note("wake "+v.id, c.resume(ctx, v, true))
+		cancel()
+	}
 }
 
 // joinCtx ends with either context

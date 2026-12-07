@@ -492,16 +492,31 @@ func TestCoreNeverImportsAgentwireReader(t *testing.T) {
 		if local == "" {
 			continue
 		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			sel, ok := n.(*ast.SelectorExpr)
-			if !ok {
-				return true
+		banned := func(pos token.Pos, name string) {
+			switch name {
+			case "NewReader", "DecodeJSON", "Reader":
+				t.Errorf("%s uses agentwire.%s, the core reads no agent frame or JSON",
+					fset.Position(pos), name)
 			}
-			if x, ok := sel.X.(*ast.Ident); ok && x.Name == local {
-				switch sel.Sel.Name {
-				case "NewReader", "DecodeJSON", "Reader":
-					t.Errorf("%s uses agentwire.%s, the core reads no agent frame or JSON",
-						fset.Position(sel.Pos()), sel.Sel.Name)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.SelectorExpr:
+				if x, ok := n.X.(*ast.Ident); ok && x.Name == local {
+					banned(n.Pos(), n.Sel.Name)
+				}
+				// a selector's own name is never the dot import's
+				ast.Inspect(n.X, func(m ast.Node) bool {
+					if id, ok := m.(*ast.Ident); ok && local == "." {
+						banned(id.Pos(), id.Name)
+					}
+					return true
+				})
+				return false
+			case *ast.Ident:
+				// a dot import names its functions bare
+				if local == "." {
+					banned(n.Pos(), n.Name)
 				}
 			}
 			return true

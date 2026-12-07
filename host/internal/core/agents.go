@@ -62,8 +62,9 @@ func (a *Agents) Call(ctx context.Context, rec records.Record, req agentwire.Req
 	if err := a.check(rec); err != nil {
 		return failedCall, err
 	}
-	if err := helper.CheckRequest(req); err != nil {
-		return failedCall, err
+	// a call no envelope carries starts no helper, its size checked once as the helper sends it
+	if !helper.Callable(req.Call) {
+		return failedCall, fmt.Errorf("the envelopes carry no %q call", req.Call)
 	}
 	deadline, ok := ctx.Deadline()
 	if !ok {
@@ -89,12 +90,14 @@ func (a *Agents) Call(ctx context.Context, rec records.Record, req agentwire.Req
 	return h.Call(ctx, req, in, out)
 }
 
-// check refuses a record that names no VMM, or a jail or slot no VM of this host has
+// check refuses agents NewAgents did not make, and a record naming no VMM, jail or slot of the host
 func (a *Agents) check(rec records.Record) error {
 	switch {
+	case a.dial == nil || a.start == nil:
+		return errors.New("the agents have no dial or start, NewAgents makes them")
 	case rec.PID <= 0:
 		return fmt.Errorf("VM %s has no VMM pid", rec.ID)
-	case rec.Slot < 0 || a.MaxVMs > 0 && rec.Slot >= a.MaxVMs:
+	case rec.Slot < 0 || rec.Slot >= a.MaxVMs:
 		return fmt.Errorf("VM %s names slot %d of %d", rec.ID, rec.Slot, a.MaxVMs)
 	case rec.Jail == "" || !filepath.IsAbs(rec.Jail):
 		return fmt.Errorf("VM %s names jail %q", rec.ID, rec.Jail)

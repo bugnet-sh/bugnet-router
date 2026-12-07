@@ -91,24 +91,53 @@ func (c *Core) callAgent(ctx context.Context, v *vm, req agentwire.Request, in i
 	c.mu.Unlock()
 	end, err := c.d.Agents.Call(ctx, rec, req, in, out)
 	var ce *helper.CloseError
-	var fe *helper.FailError
-	switch {
-	case err == nil:
-		// a helper that set itself up clears the line of one that could not
-		c.note("helper setup", nil)
-	case errors.As(err, &ce):
-		// the call ended as its end says, only the helper's group stayed for the sweep
+	if errors.As(err, &ce) {
+		// the helper's group stayed, alone or after a failed call, for the sweep to remove
 		c.mu.Lock()
 		c.helperGroups[ce.Group] = true
 		c.noteGroupsLocked(ce.Err)
 		c.mu.Unlock()
-		return end, nil
+		if _, alone := err.(*helper.CloseError); alone {
+			// the call ended as its end says
+			err = nil
+		}
+	}
+	var fe *helper.FailError
+	switch {
+	case err == nil:
+		// a helper of this VM that set itself up clears what its own failures raised
+		c.setupFailed(v.id, nil)
 	case errors.As(err, &fe) && fe.Reason == envelope.FailSetup:
-		c.note("helper setup", err)
+		c.setupFailed(v.id, err)
 	case errors.Is(err, jail.ErrPeerMismatch):
 		c.EscapeSuspected(v.id, err)
 	}
 	return end, err
+}
+
+// setupFailed keeps the helper setup line while a live VM's helpers fail their setup
+func (c *Core) setupFailed(id string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		c.setups[id] = true
+		c.noteLocked("helper setup", err)
+		return
+	}
+	delete(c.setups, id)
+	c.dropSetupsLocked()
+}
+
+// dropSetupsLocked forgets ended VMs' setup failures, the line going once no live VM has one
+func (c *Core) dropSetupsLocked() {
+	for id := range c.setups {
+		if c.vms[id] == nil {
+			delete(c.setups, id)
+		}
+	}
+	if len(c.setups) == 0 {
+		c.noteLocked("helper setup", nil)
+	}
 }
 
 // endRefusal answers an agent's failed end, its code a refusal and internal a plain internal
@@ -134,11 +163,17 @@ func errKind(call string, kind byte) error {
 func (s *Server) call(ctx context.Context, c Caller, id string, wait time.Duration,
 	req agentwire.Request, in io.Reader, out func(envelope.Envelope) error) (envelope.End,
 	error) {
-	if err := helper.CheckRequest(req); err != nil {
-		return failedCall, invalid("%v", err)
-	}
 	if _, err := s.mine(c, id); err != nil {
 		return failedCall, answer(err)
+	}
+	return s.run(ctx, id, wait, req, in, out)
+}
+
+// run runs one agent call for a VM mine found the caller's, the one check of its request
+func (s *Server) run(ctx context.Context, id string, wait time.Duration, req agentwire.Request,
+	in io.Reader, out func(envelope.Envelope) error) (envelope.End, error) {
+	if err := helper.CheckRequest(req); err != nil {
+		return failedCall, invalid("%v", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
@@ -160,12 +195,16 @@ func (s *Server) Exec(ctx context.Context, req *connect.Request[hostv1.ExecReque
 		return err
 	}
 	m := req.Msg
+	// another caller's id answers not found whatever the input holds
+	if _, err := s.mine(c, m.GetId()); err != nil {
+		return answer(err)
+	}
 	if len(m.GetArgv()) == 0 {
 		return invalid("argv must name a command")
 	}
 	areq := agentwire.Request{Call: agentwire.CallExec, Argv: m.GetArgv(), Cwd: m.GetCwd(),
 		Env: m.GetEnv()}
-	end, err := s.call(ctx, c, m.GetId(), streamWait, areq, nil, func(e envelope.Envelope) error {
+	end, err := s.run(ctx, m.GetId(), streamWait, areq, nil, func(e envelope.Envelope) error {
 		if e.Kind != envelope.KindOut {
 			return errKind(areq.Call, e.Kind)
 		}

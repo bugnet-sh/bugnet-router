@@ -59,10 +59,14 @@ func (c *Core) Sweep() {
 	c.watchNetwork(now)
 	c.idle(now)
 	c.ping(now)
+	c.retryDeflates()
 	c.retrySaves()
 	c.prune(now)
 	c.retryLeftovers()
 	c.retryTombs()
+	c.mu.Lock()
+	c.dropSetupsLocked()
+	c.mu.Unlock()
 	c.computeProblems(now)
 }
 

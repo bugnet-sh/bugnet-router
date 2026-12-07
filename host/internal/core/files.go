@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"time"
@@ -59,6 +60,10 @@ func (s *Server) ReadFile(ctx context.Context, req *connect.Request[hostv1.ReadF
 		return nil, err
 	}
 	m := req.Msg
+	// another caller's id answers not found whatever the input holds
+	if _, err := s.mine(c, m.GetId()); err != nil {
+		return nil, answer(err)
+	}
 	off, err := offsetOf(m.GetOffset())
 	if err != nil {
 		return nil, err
@@ -67,9 +72,12 @@ func (s *Server) ReadFile(ctx context.Context, req *connect.Request[hostv1.ReadF
 	areq := agentwire.Request{Call: agentwire.CallRead, Path: m.GetPath(), Offset: off,
 		Length: length}
 	var data []byte
-	end, err := s.call(ctx, c, m.GetId(), fileWait, areq, nil, func(e envelope.Envelope) error {
-		if e.Kind != envelope.KindData || int64(len(data)+len(e.Body)) > length {
+	end, err := s.run(ctx, m.GetId(), fileWait, areq, nil, func(e envelope.Envelope) error {
+		if e.Kind != envelope.KindData {
 			return errKind(areq.Call, e.Kind)
+		}
+		if n := int64(len(data) + len(e.Body)); n > length {
+			return fmt.Errorf("a read of %d bytes past its length %d", n, length)
 		}
 		data = append(data, e.Body...)
 		return nil
@@ -163,13 +171,17 @@ func (s *Server) OpenReader(ctx context.Context, req *connect.Request[hostv1.Ope
 		return err
 	}
 	m := req.Msg
+	// another caller's id answers not found whatever the input holds
+	if _, err := s.mine(c, m.GetId()); err != nil {
+		return answer(err)
+	}
 	off, err := offsetOf(m.GetOffset())
 	if err != nil {
 		return err
 	}
 	areq := agentwire.Request{Call: agentwire.CallOpenRead, Path: m.GetPath(), Offset: off}
 	sent := false
-	_, err = s.call(ctx, c, m.GetId(), streamWait, areq, nil, func(e envelope.Envelope) error {
+	_, err = s.run(ctx, m.GetId(), streamWait, areq, nil, func(e envelope.Envelope) error {
 		if !sent {
 			fe, err := entryOf(areq.Call, e)
 			if err != nil {
@@ -210,6 +222,10 @@ func (s *Server) OpenWriter(ctx context.Context,
 	if h == nil {
 		return nil, invalid("the stream's first message must be its header")
 	}
+	// another caller's id answers not found whatever the header holds
+	if _, err := s.mine(c, h.GetId()); err != nil {
+		return nil, answer(err)
+	}
 	if h.GetSize() > math.MaxInt64 {
 		return nil, invalid("size %d is past the largest file", h.GetSize())
 	}
@@ -225,7 +241,7 @@ func (s *Server) OpenWriter(ctx context.Context,
 		Size: int64(h.GetSize()), Mode: h.GetMode(), SHA256: want}
 	in := &chunks{stream: stream}
 	var entry *hostv1.FileEntry
-	_, err = s.call(ctx, c, h.GetId(), streamWait, areq, in, func(e envelope.Envelope) error {
+	_, err = s.run(ctx, h.GetId(), streamWait, areq, in, func(e envelope.Envelope) error {
 		if entry != nil {
 			return errKind(areq.Call, e.Kind)
 		}

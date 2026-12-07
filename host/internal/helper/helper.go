@@ -97,7 +97,7 @@ func (e *FailError) Error() string {
 	return fmt.Sprintf("helper: the call failed as internal, reason %d", e.Reason)
 }
 
-// CloseError is a call that ended as its end says, whose helper's group then stayed
+// CloseError is a helper's group that stayed after its call, alone or joined to the call's error
 type CloseError struct {
 	// Group is the helper's group, which RemoveGroup takes again once it drained
 	Group string
@@ -113,11 +113,16 @@ var failed = envelope.End{Code: envelope.CodeInternal}
 
 // CheckRequest refuses a request no helper carries, its call unknown or its JSON over the cap
 func CheckRequest(req agentwire.Request) error {
-	if !callable[req.Call] {
+	if !Callable(req.Call) {
 		return fmt.Errorf("helper: the envelopes carry no %q call", req.Call)
 	}
 	_, err := encodeCall(time.Time{}, req)
 	return err
+}
+
+// Callable says whether the envelopes carry call, a check with no encode
+func Callable(call string) bool {
+	return callable[call]
 }
 
 // Call sends req for the helper to encode as agentwire JSON and gets back envelopes alone
@@ -126,15 +131,18 @@ func (h *Helper) Call(ctx context.Context, req agentwire.Request, in io.Reader,
 	defer func() {
 		// the end stands when only the helper's own removal failed, which CloseError names
 		if cerr := h.Close(); cerr != nil {
+			ce := &CloseError{Group: h.group, Err: cerr}
 			if err == nil {
-				err = &CloseError{Group: h.group, Err: cerr}
+				err = ce
 			} else {
-				err = errors.Join(err, cerr)
+				// a failed call keeps its own error and still names the group left
+				err = errors.Join(err, ce)
 			}
 		}
 	}()
-	if err := CheckRequest(req); err != nil {
-		return failed, err
+	// the request's size is checked as encodeCall makes the body, once for the call
+	if !Callable(req.Call) {
+		return failed, fmt.Errorf("helper: the envelopes carry no %q call", req.Call)
 	}
 	if err := ctx.Err(); err != nil {
 		return failed, err

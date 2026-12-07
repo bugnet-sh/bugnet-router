@@ -240,6 +240,31 @@ func TestCallReturnsTheCloseError(t *testing.T) {
 	}
 }
 
+// TestAFailedCallNamesTheGroupItLeft joins the group a failed call's helper left to its error
+func TestAFailedCallNamesTheGroupItLeft(t *testing.T) {
+	group := t.TempDir()
+	if err := os.WriteFile(filepath.Join(group, "left"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ca, ch := pair(t)
+	// the helper reads the call and dies with no end
+	go func() {
+		_, _ = envelope.Read(ch)
+		_ = ch.Close()
+	}()
+	exited := make(chan struct{})
+	close(exited)
+	h := &Helper{core: ca, deadline: time.Now().Add(time.Minute), cmd: &exec.Cmd{},
+		exited: exited, group: group}
+	end, err := h.Call(context.Background(), ping(), nil, (&collect{}).out)
+	var ce *CloseError
+	if end.Code != envelope.CodeInternal || !errors.As(err, &ce) || ce.Group != group ||
+		err == error(ce) {
+		t.Fatalf("the call ended %+v: %v, want internal with the call's error and its group",
+			end, err)
+	}
+}
+
 func TestSeccompNeedsNoCgo(t *testing.T) {
 	for _, cgo := range []bool{false, true} {
 		ctx := build.Default

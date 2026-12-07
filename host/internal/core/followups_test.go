@@ -4,6 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -13,8 +19,11 @@ import (
 	"connectrpc.com/connect"
 
 	hostv1 "github.com/bugnet-sh/bugnet-proto/gen/go/bugnet/host/v1"
+	"github.com/bugnet-sh/bugnet-run/agentwire"
 
 	"github.com/bugnet-sh/bugnet-router/host/internal/admit"
+	"github.com/bugnet-sh/bugnet-router/host/internal/envelope"
+	"github.com/bugnet-sh/bugnet-router/host/internal/helper"
 	"github.com/bugnet-sh/bugnet-router/host/internal/records"
 )
 
@@ -311,5 +320,260 @@ func TestVMForRefusesARecordOfAnotherCaller(t *testing.T) {
 	_, err = cl.WaitVM(context.Background(), connect.NewRequest(&hostv1.WaitVMRequest{Id: id}))
 	if connect.CodeOf(err) != connect.CodeInternal {
 		t.Errorf("WaitVM answering a foreign VM gives %v", err)
+	}
+}
+
+// noOut takes no envelope
+func noOut(envelope.Envelope) error { return nil }
+
+// TestAFailedCallKeepsItsErrorAndItsGroup records the group a failed call's helper left
+func TestAFailedCallKeepsItsErrorAndItsGroup(t *testing.T) {
+	r := newRig(t)
+	rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+	group := filepath.Join(t.TempDir(), "helper-201000-ab")
+	if err := os.MkdirAll(filepath.Join(group, "busy"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.agents.script(agentwire.CallStat, func(context.Context, records.Record, agentwire.Request,
+		io.Reader, func(envelope.Envelope) error) (envelope.End, error) {
+		return failedEnd, errors.Join(errors.New("helper: EOF"),
+			&helper.CloseError{Group: group, Err: errors.New("remove: busy")})
+	})
+	_, err := r.core.Call(context.Background(), rec.ID, agentwire.Request{
+		Call: agentwire.CallStat, Path: "/a"}, nil, noOut)
+	if err == nil || !strings.Contains(err.Error(), "EOF") {
+		t.Errorf("a failed call whose group stayed answered %v", err)
+	}
+	if !swept(r, "core helper groups: 1 left") {
+		t.Errorf("no line names the group the failed call left: %q", r.core.Problems())
+	}
+	if err := os.Remove(filepath.Join(group, "busy")); err != nil {
+		t.Fatal(err)
+	}
+	if swept(r, "core helper groups") {
+		t.Errorf("the sweep kept the group's line: %q", r.core.Problems())
+	}
+}
+
+// TestAFailedDeflateIsMadeAgain retries a deflate a wake could not make until it is made
+func TestAFailedDeflateIsMadeAgain(t *testing.T) {
+	for _, by := range []string{"the next call", "the sweep"} {
+		t.Run(by, func(t *testing.T) {
+			r := newRig(t)
+			rec := pausedVM(t, r)
+			ping := agentwire.Request{Call: agentwire.CallPing}
+			r.mu.Lock()
+			r.fail = "balloon 0"
+			r.mu.Unlock()
+			r.clearLog()
+			if _, err := r.core.Call(context.Background(), rec.ID, ping, nil,
+				noOut); err != nil {
+				t.Fatalf("a call after a failed deflate: %v", err)
+			}
+			if !swept(r, "core wake "+rec.ID) {
+				t.Fatalf("no line for the failed deflate: %q", r.core.Problems())
+			}
+			r.mu.Lock()
+			r.fail = ""
+			r.mu.Unlock()
+			r.clearLog()
+			if by == "the next call" {
+				if _, err := r.core.Call(context.Background(), rec.ID, ping, nil,
+					noOut); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if swept(r, "core wake "+rec.ID) || !slices.Contains(r.steps(), "balloon 0") {
+				t.Errorf("%s made no deflate, steps %v, lines %q", by, r.steps(),
+					r.core.Problems())
+			}
+			r.clearLog()
+			r.core.Sweep()
+			if slices.Contains(r.steps(), "balloon 0") {
+				t.Errorf("a deflate made once ran again: %v", r.steps())
+			}
+		})
+	}
+}
+
+// TestAPeerMismatchInACreateEndsItAsAnEscape ends the create vmm_crash and cordons the host
+func TestAPeerMismatchInACreateEndsItAsAnEscape(t *testing.T) {
+	r := newRig(t)
+	r.core.d.Agents = peerAgents(t)
+	q := req("k1", "2x2", time.Hour)
+	_, err := r.core.Create(context.Background(), r.prod(), q)
+	if codeOf(err) != hostv1.RefusalCode_REFUSAL_CODE_CREATE_FAILED {
+		t.Fatalf("the create answered %v, want create_failed", err)
+	}
+	id := records.VMID(SelfClient, MainDeployment, "k1")
+	if got := r.record(id); got.State != records.StateGone ||
+		got.EndReason != records.EndVMMCrash {
+		t.Errorf("the VM reads %s %s, want gone vmm_crash", got.State, got.EndReason)
+	}
+	r.core.Sweep()
+	host := r.core.Host(r.prod(), testVersion)
+	if !host.GetCordoned() || !hasLine(host.GetProblems(), "escape suspected: VM "+id) {
+		t.Errorf("cordoned %v, lines %q", host.GetCordoned(), host.GetProblems())
+	}
+	if left := r.left(); len(left) != 0 {
+		t.Errorf("the create's end left %v", left)
+	}
+}
+
+// TestAnotherCallersIDIsNotFoundWhateverItsInput checks the VM before the input
+func TestAnotherCallersIDIsNotFoundWhateverItsInput(t *testing.T) {
+	r, h := coreHarness(t)
+	rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+	cl := h.streamClient(t, "dev-client")
+	ctx := context.Background()
+	errs := map[string]error{}
+	exec := func(q *hostv1.ExecRequest) error {
+		s, err := cl.Exec(ctx, connect.NewRequest(q))
+		if err != nil {
+			return err
+		}
+		defer func() { _ = s.Close() }()
+		for s.Receive() {
+		}
+		return s.Err()
+	}
+	errs["exec with no argv"] = exec(&hostv1.ExecRequest{Id: rec.ID})
+	errs["exec over 64 KiB"] = exec(&hostv1.ExecRequest{Id: rec.ID,
+		Argv: []string{strings.Repeat("a", envelope.MaxRequest)}})
+	_, errs["read past the largest file"] = cl.ReadFile(ctx, connect.NewRequest(
+		&hostv1.ReadFileRequest{Id: rec.ID, Path: "/a", Offset: 1 << 63, Length: 1}))
+	or, err := cl.OpenReader(ctx, connect.NewRequest(&hostv1.OpenReaderRequest{Id: rec.ID,
+		Path: "/a", Offset: 1 << 63}))
+	if err == nil {
+		for or.Receive() {
+		}
+		err = or.Err()
+		_ = or.Close()
+	}
+	errs["open_read past the largest file"] = err
+	ow := cl.OpenWriter(ctx)
+	_ = ow.Send(&hostv1.OpenWriterRequest{Frame: &hostv1.OpenWriterRequest_Header{
+		Header: &hostv1.WriterHeader{Id: rec.ID, Path: "/a", Sha256: []byte{1, 2, 3}}}})
+	_, errs["open_write with a short sum"] = ow.CloseAndReceive()
+	for name, err := range errs {
+		if _, code := refusal(t, err); code != hostv1.RefusalCode_REFUSAL_CODE_NOT_FOUND {
+			t.Errorf("%s on another caller's VM answered %v, want not_found", name, err)
+		}
+	}
+	if _, ok := r.agents.last(agentwire.CallExec); ok {
+		t.Error("another caller's exec reached the agent")
+	}
+}
+
+// TestRequestsAreCheckedOnce finds one CheckRequest in the core's code, and none in Agents
+func TestRequestsAreCheckedOnce(t *testing.T) {
+	fset := token.NewFileSet()
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var where []string
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "CheckRequest" {
+					where = append(where, fn.Name.Name)
+				}
+				return true
+			})
+		}
+	}
+	if !slices.Equal(where, []string{"run"}) {
+		t.Errorf("CheckRequest runs in %v, want the server's run alone", where)
+	}
+}
+
+// TestHelperSetupClearsByItsOwnSlot keeps the setup line until a call of the failing slot works
+func TestHelperSetupClearsByItsOwnSlot(t *testing.T) {
+	r := newRig(t)
+	a := r.create(r.prod(), "a", "2x2", time.Hour)
+	b := r.create(r.prod(), "b", "2x2", time.Hour)
+	var mu sync.Mutex
+	failing := map[string]bool{a.ID: true}
+	setup := func(_ context.Context, rec records.Record, _ agentwire.Request, _ io.Reader,
+		_ func(envelope.Envelope) error) (envelope.End, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if failing[rec.ID] {
+			return failedEnd, &helper.FailError{Reason: envelope.FailSetup}
+		}
+		return envelope.End{}, nil
+	}
+	r.agents.script(agentwire.CallStat, setup)
+	r.agents.script(agentwire.CallPing, setup)
+	stat := agentwire.Request{Call: agentwire.CallStat, Path: "/a"}
+	_, _ = r.core.Call(context.Background(), a.ID, stat, nil, noOut)
+	if _, err := r.core.Call(context.Background(), b.ID, stat, nil, noOut); err != nil {
+		t.Fatal(err)
+	}
+	r.core.mu.Lock()
+	_, noted := r.core.notes["helper setup"]
+	r.core.mu.Unlock()
+	if !noted || !swept(r, "core helper setup: ") {
+		t.Errorf("another slot's call cleared the setup line: %q", r.core.Problems())
+	}
+	mu.Lock()
+	failing[a.ID] = false
+	mu.Unlock()
+	if swept(r, "core helper setup: ") {
+		t.Errorf("the slot's own calls work and the line stays: %q", r.core.Problems())
+	}
+}
+
+// TestAReadPastItsLengthSaysSo names the fault of a read the agent sent too much for
+func TestAReadPastItsLengthSaysSo(t *testing.T) {
+	r, h := coreHarness(t)
+	rec := r.create(r.prod(), "k1", "2x2", time.Hour)
+	r.agents.script(agentwire.CallRead, func(_ context.Context, _ records.Record,
+		_ agentwire.Request, _ io.Reader, out func(envelope.Envelope) error) (envelope.End,
+		error) {
+		for _, s := range []string{"abc", "de"} {
+			if err := out(envelope.Envelope{Kind: envelope.KindData,
+				Body: []byte(s)}); err != nil {
+				return failedEnd, err
+			}
+		}
+		return envelope.End{}, nil
+	})
+	_, err := h.client(t, "self-client").ReadFile(context.Background(), connect.NewRequest(
+		&hostv1.ReadFileRequest{Id: rec.ID, Path: "/a", Length: 4}))
+	if err == nil || !strings.Contains(err.Error(), "past its length 4") {
+		t.Errorf("a read of 5 bytes for 4 answered %v", err)
+	}
+}
+
+// TestAgentsMadeWithoutNewAgentsFailClosed refuses a call with no dial, start or slot bound
+func TestAgentsMadeWithoutNewAgentsFailClosed(t *testing.T) {
+	rec := records.Record{ID: "vm-0123456789abcdef0123", PID: 4001, Slot: 0,
+		Jail: "/run/bugnet-host/jail/bn0-00000001/firecracker/bn0-00000001/root"}
+	ping := agentwire.Request{Call: agentwire.CallPing}
+	if _, err := (&Agents{MaxVMs: 512}).Call(context.Background(), rec, ping, nil,
+		noOut); err == nil {
+		t.Error("Agents with no dial or start answered nil")
+	}
+	a := NewAgents(prodConfig(t), "/opt/bugnet/host/current/bugnet-host", "/helpers")
+	a.MaxVMs = 0
+	a.dial = func(context.Context, records.Record) (*os.File, error) {
+		t.Error("Agents with no slot bound dialed")
+		return nil, errors.New("no dial")
+	}
+	if _, err := a.Call(context.Background(), rec, ping, nil, noOut); err == nil {
+		t.Error("Agents with no slot bound answered nil")
 	}
 }

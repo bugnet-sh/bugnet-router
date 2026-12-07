@@ -1301,6 +1301,8 @@ func TestStalledDrainNeverHoldsACreate(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	fresh := conn.(*net.UnixConn)
+	// no drain is taken here, so a create's time is its own record fsyncs, slow on a busy disk
+	const ownWork = 2 * time.Second
 	for i := 0; time.Since(stalledAt) < stalled/2; i++ {
 		r.core.logMu.Lock()
 		took := r.core.drain != nil
@@ -1310,8 +1312,9 @@ func TestStalledDrainNeverHoldsACreate(t *testing.T) {
 		}
 		start := time.Now()
 		rec := r.create(r.prod(), fmt.Sprintf("b%d", i), "canary", time.Hour)
-		if took := time.Since(start); took >= r.core.passWait {
-			t.Errorf("create b%d took %v while the drain waits, a pass deadline", i, took)
+		// under stallWait, so a create never waited out the stall
+		if took := time.Since(start); took >= ownWork {
+			t.Errorf("create b%d took %v while the drain waits, near the stall", i, took)
 		}
 		if err := r.core.Destroy(context.Background(), r.prod(), rec.ID,
 			records.EndDestroyed); err != nil {
