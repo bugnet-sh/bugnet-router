@@ -2368,7 +2368,7 @@ func rowX402A(t *testing.T, s *stack) {
 	s.x402Change(t, h, false)
 	// grep -c exits 1 on no line, which the wait must retry, as the worker applies the change later
 	s.waitScript(t, h, hosts+" || true", "1")
-	s.waitScript(t, h, env, "1 "+x402LiveHost+" ")
+	s.waitScript(t, h, env, "1 "+x402LiveHost)
 	s.x402Change(t, h, true)
 	s.waitScript(t, h, hosts+" || true", "0")
 	s.waitScript(t, h, env+" || true", "")
