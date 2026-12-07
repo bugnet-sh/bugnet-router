@@ -1,0 +1,10 @@
+# The slice of every VM scope (R7), its memory throttled near the host's floor (Task 33 SELF22)
+# 87% of the server's 15,958 MiB is 13,883 MiB, under MemTotal less host_floor_mib's 2,048, so a
+# guest that touches memory faster than reclaim ends VMs is slowed before the host's OOM killer
+[Unit]
+Description=Bugnet self host VMs
+Before=slices.target
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=87%

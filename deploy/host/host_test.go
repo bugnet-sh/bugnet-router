@@ -1552,7 +1552,7 @@ func TestCheckHostUnitFilesBeforeShip(t *testing.T) {
 		"bugnet-host-relay.service", "bugnet-host-logs.service", `run-bugnet\x2dhost-jail.mount`}
 	shipped := []string{"bugnet-host-window.service", "bugnet-host-window.timer",
 		"bugnet-host-ping.service", "bugnet-host-ping.timer", "bugnet-host-fcwatch.service",
-		"bugnet-host-fcwatch.timer"}
+		"bugnet-host-fcwatch.timer", "bugnet-vms.slice"}
 	installed := func(names []string) map[string]string {
 		files := map[string]string{}
 		for _, u := range names {
@@ -1812,11 +1812,11 @@ func TestShipHostDryRunOrder(t *testing.T) {
 			t.Errorf("the dry run lacks %q:\n%s", want, out)
 		}
 	}
-	// R54 and S30, every service, socket and timer is installed, the mounts stay setup-host's
+	// R54 and S30, every service, socket, timer and slice is installed, the mounts stay setup's
 	for _, u := range []string{"bugnet-host.service", "bugnet-host-relay.socket",
 		"bugnet-host-relay.service", "bugnet-host-logs.service", "bugnet-host-window.service",
 		"bugnet-host-window.timer", "bugnet-host-ping.service", "bugnet-host-ping.timer",
-		"bugnet-host-fcwatch.service", "bugnet-host-fcwatch.timer"} {
+		"bugnet-host-fcwatch.service", "bugnet-host-fcwatch.timer", "bugnet-vms.slice"} {
 		if !has(ls, "+ install -m 0644 -o root -g root "+rel+"/deploy/host/systemd/"+u+
 			" /etc/systemd/system/"+u) {
 			t.Errorf("the dry run does not install %s:\n%s", u, out)
