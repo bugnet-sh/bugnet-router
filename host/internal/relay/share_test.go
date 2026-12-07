@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -785,7 +786,11 @@ func TestIdleConnectionsLeaveRoomForOtherVMs(t *testing.T) {
 			Addr: netip.AddrFrom4([4]byte{10, 12, 0, byte(2*i + 1)}), Port: GatePort,
 			TokenHash: hash}
 	}
-	gate := httptest.NewServer(okGate)
+	// the gate reads each upload before it answers, so it resets no socket the relay then closes
+	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		okGate(w, r)
+	}))
 	t.Cleanup(gate.Close)
 	held := newBudget(heldBudget, vmBudget)
 	addr, cfg := relayConfig(t, newHandler(rc, toGate(gate), held))
@@ -959,4 +964,325 @@ func TestIdleConnectionsLeaveRoomForOtherVMs(t *testing.T) {
 		_ = c.Close()
 	}
 	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+}
+
+func TestIdleConnectionGivesBackItsChargeAsItIsReused(t *testing.T) {
+	rc, tokA, _ := twoVMs(t)
+	gate := httptest.NewServer(okGate)
+	t.Cleanup(gate.Close)
+	held := newBudget(heldBudget, vmBudget)
+	addr, cfg := relayConfig(t, newHandler(rc, toGate(gate), held))
+	c, err := tls.Dial("tcp", addr, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	br := bufio.NewReader(c)
+	// more requests than idle connections may hold, each on the one connection the last one left
+	n := int(held.idleMax/idleCost) + 100
+	for i := range n {
+		_, err := io.WriteString(c, "GET /x HTTP/1.1\r\nHost: h1.hosts.bugnet.sh\r\nBugnet-Vm: "+
+			vmA+"\r\nBugnet-Route-Token: "+tokA+"\r\n\r\n")
+		if err != nil {
+			t.Fatalf("request %d on the kept connection: %v", i, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("request %d on the kept connection: %v", i, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || resp.Close {
+			t.Fatalf("request %d on the kept connection gave %d, closing %v", i, resp.StatusCode,
+				resp.Close)
+		}
+	}
+	waitFor(t, "the last request to go idle", func() bool {
+		held.mu.Lock()
+		defer held.mu.Unlock()
+		return len(held.byVM) == 0 && held.idle > 0
+	})
+	held.mu.Lock()
+	idle, used := held.idle, held.used
+	held.mu.Unlock()
+	if idle != idleCost || used != idleCost {
+		t.Errorf("after %d requests on one connection the relay holds %d, idle %d, want one "+
+			"idle charge of %d", n, used, idle, idleCost)
+	}
+	_ = c.Close()
+	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+}
+
+// stallListener hands out connections whose writes wait once stalled, as toward visitors who
+// read nothing, until release is closed
+type stallListener struct {
+	net.Listener
+	release chan struct{}
+	mu      sync.Mutex
+	conns   []*stallConn
+}
+
+func (l *stallListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	s := &stallConn{Conn: c, release: l.release, closed: make(chan struct{})}
+	l.mu.Lock()
+	l.conns = append(l.conns, s)
+	l.mu.Unlock()
+	return s, nil
+}
+
+// stall makes every connection accepted so far wait in each write from now on
+func (l *stallListener) stall() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, c := range l.conns {
+		c.stalled.Store(true)
+	}
+}
+
+// stallConn is a connection from the edge whose writes wait while it is stalled
+type stallConn struct {
+	net.Conn
+	stalled atomic.Bool
+	release chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (c *stallConn) Write(p []byte) (int, error) {
+	if c.stalled.Load() {
+		select {
+		case <-c.release:
+		case <-c.closed:
+			return 0, net.ErrClosed
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *stallConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// stallRelay serves h through Server and Serve on a loopback listener whose connections stall
+func stallRelay(t *testing.T, h http.Handler) (string, *tls.Config, *stallListener) {
+	t.Helper()
+	dir := t.TempDir()
+	chain, key, leaf := testPair(t, 7)
+	writePair(t, dir, chain, key)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sl := &stallListener{Listener: ln, release: make(chan struct{})}
+	srv := Server(h, CertSource(dir))
+	go func() { _ = Serve(srv, sl) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	return ln.Addr().String(), &tls.Config{RootCAs: pool, ServerName: "h1.hosts.bugnet.sh"}, sl
+}
+
+// heldEndGate answers one VM at once and every other with a chunk, whose end waits for release
+type heldEndGate struct {
+	quick   string
+	release chan struct{}
+	mu      sync.Mutex
+	conns   []net.Conn
+}
+
+func (g *heldEndGate) closeAll() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, c := range g.conns {
+		_ = c.Close()
+	}
+}
+
+func (g *heldEndGate) dial(context.Context, netip.Addr) (net.Conn, error) {
+	relaySide, gateSide := net.Pipe()
+	g.mu.Lock()
+	g.conns = append(g.conns, gateSide)
+	g.mu.Unlock()
+	go func() {
+		br := bufio.NewReader(gateSide)
+		id := ""
+		for {
+			l, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if v, ok := strings.CutPrefix(l, HeaderVM+": "); ok {
+				id = strings.TrimSpace(v)
+			}
+			if l == "\r\n" {
+				break
+			}
+		}
+		if id == g.quick {
+			_, _ = io.WriteString(gateSide, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+		} else {
+			_, err := io.WriteString(gateSide, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked"+
+				"\r\n\r\n5\r\nhello\r\n")
+			if err != nil {
+				return
+			}
+			<-g.release
+			_, _ = io.WriteString(gateSide, "0\r\n\r\n")
+		}
+		_, _ = io.Copy(io.Discard, br)
+	}()
+	return relaySide, nil
+}
+
+// TestRelayEndsARequestHeldPastItsHandler fills the relay from one tenant's VMs with answers whose
+// handlers returned while Go's server waits on visitors who read nothing to write the answers' end
+func TestRelayEndsARequestHeldPastItsHandler(t *testing.T) {
+	const attackers, perVM = 6, 64
+	rc := &fakeRoutes{b: &book{}, routes: map[string]routes.Route{}}
+	ids := make([]string, attackers+1)
+	toks := make([]string, attackers+1)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("vm-%020x", i+1)
+		tok, hash := mint(t)
+		toks[i] = tok
+		rc.routes[ids[i]] = routes.Route{ID: ids[i], Slot: i + 1,
+			Addr: netip.AddrFrom4([4]byte{10, 12, 0, byte(2*i + 1)}), Port: GatePort,
+			TokenHash: hash}
+	}
+	victim := attackers
+	g := &heldEndGate{quick: ids[victim], release: make(chan struct{})}
+	releaseGates := sync.OnceFunc(func() { close(g.release) })
+	t.Cleanup(g.closeAll)
+	t.Cleanup(releaseGates)
+	held := newBudget(heldBudget, vmBudget)
+	addr, cfg, ln := stallRelay(t, newHandler(rc, g.dial, held))
+	releaseEdges := sync.OnceFunc(func() { close(ln.release) })
+	t.Cleanup(releaseEdges)
+	clients := &conns{}
+	t.Cleanup(func() {
+		for _, c := range clients.all() {
+			_ = c.Close()
+		}
+	})
+	get := func(vm int) string {
+		return "GET /x HTTP/1.1\r\nHost: h1.hosts.bugnet.sh\r\nBugnet-Vm: " + ids[vm] +
+			"\r\nBugnet-Route-Token: " + toks[vm] + "\r\n\r\n"
+	}
+	// each visitor reads the answer's header and first chunk, and then nothing
+	var wg sync.WaitGroup
+	var cmu sync.Mutex
+	codes := map[int]int{}
+	next := make(chan int)
+	for range 16 {
+		wg.Go(func() {
+			for i := range next {
+				c, err := tls.Dial("tcp", addr, cfg)
+				if err != nil {
+					t.Error(err)
+					continue
+				}
+				clients.add(c)
+				code := 0
+				if _, err := io.WriteString(c, get(i%attackers)); err == nil {
+					_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+					resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+					if err == nil {
+						code = resp.StatusCode
+						_, _ = io.ReadFull(resp.Body, make([]byte, 5))
+					}
+				}
+				cmu.Lock()
+				codes[code]++
+				cmu.Unlock()
+			}
+		})
+	}
+	for i := range attackers * perVM {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+	// the visitors stall, and then every gate ends its answer, so every handler returns
+	ln.stall()
+	releaseGates()
+	waitFor(t, "every handler to return", func() bool {
+		held.mu.Lock()
+		defer held.mu.Unlock()
+		return len(held.live) == 0
+	})
+	qv, err := http.ReadRequest(bufio.NewReader(strings.NewReader(get(victim))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	need := requestCost + downloadCost + requestBytes(qv)
+	held.mu.Lock()
+	used, fair, lingering := held.used, (held.total-held.idle)/(attackers+1), 0
+	for _, ts := range held.lingering {
+		lingering += len(ts)
+	}
+	var shares, kib []int64
+	for _, id := range ids[:attackers] {
+		shares = append(shares, held.byVM[id])
+		kib = append(kib, held.byVM[id]>>10)
+	}
+	held.mu.Unlock()
+	t.Logf("the tenant's %d requests gave %v; %d held past their handlers, %d KiB of %d KiB, "+
+		"shares KiB %v", attackers*perVM, codes, lingering, used>>10, heldBudget>>10, kib)
+	if heldBudget-used >= 4*need || slices.ContainsFunc(shares, func(s int64) bool {
+		return s <= fair
+	}) {
+		t.Fatalf("the tenant left %d of the relay with shares %v, want it full and each past %d",
+			heldBudget-used, shares, fair)
+	}
+	// a VM holding nothing gets 200 though no handler of the tenant runs any more
+	victims := map[int]int{}
+	for range 16 {
+		wg.Go(func() {
+			c, err := tls.Dial("tcp", addr, cfg)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer func() { _ = c.Close() }()
+			code := 0
+			if _, err := io.WriteString(c, get(victim)); err == nil {
+				_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+				resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+				if err == nil {
+					code = resp.StatusCode
+					_, _ = io.ReadAll(resp.Body)
+				}
+			}
+			cmu.Lock()
+			victims[code]++
+			cmu.Unlock()
+		})
+	}
+	wg.Wait()
+	if victims[http.StatusOK] != 16 {
+		t.Errorf("16 GETs of a VM holding nothing beside answers held past their handlers gave %v",
+			victims)
+	}
+	// the requests ended for room close their connections, so their charges go at once
+	waitFor(t, "the ended requests to let go", func() bool {
+		held.mu.Lock()
+		defer held.mu.Unlock()
+		return held.ending == 0
+	})
+	releaseEdges()
+	for _, c := range clients.all() {
+		_ = c.Close()
+	}
+	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+	held.mu.Lock()
+	defer held.mu.Unlock()
+	if len(held.live) != 0 || len(held.lingering) != 0 || len(held.byVM) != 0 {
+		t.Errorf("the empty budget keeps %d live, %d held and %d shares", len(held.live),
+			len(held.lingering), len(held.byVM))
+	}
 }

@@ -316,6 +316,8 @@ type target struct {
 	live bool
 	done bool
 	seq  uint64
+	// lingers is set while Go's server holds the request past its handler, which room may end
+	lingers bool
 	// out is set once the relay ended the request to make room, its charge then outside its share
 	out bool
 }
@@ -363,10 +365,10 @@ func (t *target) finish() {
 	}
 }
 
-// abort ends a request the budget took back for a VM under its fair share, while its handler runs
+// abort ends a request the budget took back for a VM under its fair share
 func (t *target) abort() {
 	t.mu.Lock()
-	// finish sets ended as the handler returns, after which there is nothing left to end
+	// finish sets ended as the handler returns, after which Go's server alone holds the request
 	returned := t.ended
 	t.ended = true
 	if t.failed == nil {
@@ -389,7 +391,11 @@ func (t *target) abort() {
 		}
 	}
 	t.mu.Unlock()
-	if !returned && t.cancel != nil {
+	switch {
+	case returned && t.edge != nil:
+		// Go's server may wait on an edge that takes nothing to write the answer's end
+		t.edge.endHeld(t)
+	case !returned && t.cancel != nil:
 		t.cancel()
 	}
 }
@@ -870,7 +876,9 @@ type budget struct {
 	idle int64
 	// live is each VM's requests whose handlers run, which a VM under its fair share may end
 	live map[string]map[*target]struct{}
-	seq  uint64
+	// lingering is each VM's requests Go's server holds past their handlers, ended after live ones
+	lingering map[string]map[*target]struct{}
+	seq       uint64
 	// ends is the line due for each VM whose requests the relay ended
 	ends map[string]*endLine
 	// shut is the line due for the connections closed as they went idle past idleMax
@@ -889,7 +897,8 @@ func newBudget(total, perVM int64) *budget {
 	// a quarter of the budget may sit in idle connections, so the shares can reach the rest
 	return &budget{total: total, perVM: perVM, endMax: endingBudget, idleMax: total / 4,
 		now: time.Now, after: endWait, byVM: map[string]int64{},
-		live: map[string]map[*target]struct{}{}, ends: map[string]*endLine{}}
+		live: map[string]map[*target]struct{}{}, lingering: map[string]map[*target]struct{}{},
+		ends: map[string]*endLine{}}
 }
 
 // take charges n bytes to request t, or to the relay alone for nil, or answers why it will not
@@ -948,10 +957,7 @@ func (b *budget) takeLocked(t *target, n int64) ([]*target, []string, error) {
 		if !t.live && !t.done {
 			b.seq++
 			t.live, t.seq = true, b.seq
-			if b.live[id] == nil {
-				b.live[id] = map[*target]struct{}{}
-			}
-			b.live[id][t] = struct{}{}
+			enter(b.live, t)
 		}
 	}
 	return ended, lines, nil
@@ -998,7 +1004,7 @@ func (b *budget) fair(held map[string]int64, id string) int64 {
 	return (b.total - b.idle) / vms
 }
 
-// oldest is the first live request of the VM furthest past fair, ties to the lower id, or nil
+// oldest is the first request of the VM furthest past fair, ties to the lower id, or nil
 func (b *budget) oldest(held map[string]int64, fair int64, id string,
 	picked map[*target]bool) *target {
 	var best *target
@@ -1011,17 +1017,27 @@ func (b *budget) oldest(held map[string]int64, fair int64, id string,
 		if best != nil && (c-fair < over || c-fair == over && vm > best.id) {
 			continue
 		}
-		var first *target
-		for v := range b.live[vm] {
-			if !picked[v] && (first == nil || v.seq < first.seq) {
-				first = v
-			}
+		first := firstOf(b.live[vm], picked)
+		if first == nil {
+			// a request Go's server holds past its handler ends once the VM has no live one left
+			first = firstOf(b.lingering[vm], picked)
 		}
 		if first != nil {
 			best, over = first, c-fair
 		}
 	}
 	return best
+}
+
+// firstOf is the request of set that started first and is not picked yet, or nil
+func firstOf(set map[*target]struct{}, picked map[*target]bool) *target {
+	var first *target
+	for v := range set {
+		if !picked[v] && (first == nil || v.seq < first.seq) {
+			first = v
+		}
+	}
+	return first
 }
 
 // end moves the charges of requests ended for room out of their shares, and answers the lines due
@@ -1094,7 +1110,7 @@ func (b *budget) flushEnds() {
 	}
 }
 
-// unlive takes a request whose handler returned off those a VM under its fair share may end
+// unlive takes a request whose handler returned off the live ones
 func (b *budget) unlive(t *target) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1102,14 +1118,43 @@ func (b *budget) unlive(t *target) {
 	b.drop(t)
 }
 
-func (b *budget) drop(t *target) {
-	if !t.live {
+// lingers puts a request Go's server holds past its handler among those room may end
+func (b *budget) lingers(t *target) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// a request whose charge went back, or which the relay ended already, leaves nothing to end
+	if t.charged == 0 || t.out || t.live {
 		return
 	}
-	t.live = false
-	delete(b.live[t.id], t)
-	if len(b.live[t.id]) == 0 {
-		delete(b.live, t.id)
+	t.lingers = true
+	enter(b.lingering, t)
+}
+
+// drop takes t off the requests room may end
+func (b *budget) drop(t *target) {
+	if t.live {
+		t.live = false
+		forget(b.live, t)
+	}
+	if t.lingers {
+		t.lingers = false
+		forget(b.lingering, t)
+	}
+}
+
+// enter adds t to its VM's set in m
+func enter(m map[string]map[*target]struct{}, t *target) {
+	if m[t.id] == nil {
+		m[t.id] = map[*target]struct{}{}
+	}
+	m[t.id][t] = struct{}{}
+}
+
+// forget takes t out of its VM's set in m, and the set out of m once it is empty
+func forget(m map[string]map[*target]struct{}, t *target) {
+	delete(m[t.id], t)
+	if len(m[t.id]) == 0 {
+		delete(m, t.id)
 	}
 }
 
@@ -1155,6 +1200,8 @@ func (b *budget) keep(t *target, k int64) (int64, bool) {
 	b.idle += k
 	b.release(t, t.charged)
 	t.charged = 0
+	// nothing of the request is left in a share for room to end
+	b.drop(t)
 	b.mu.Unlock()
 	for _, l := range lines {
 		logf("%s", l)
@@ -1417,8 +1464,20 @@ func (c *gatedConn) hold(t *target) {
 	prev := c.req
 	c.req, c.budget = t, t.held
 	c.mu.Unlock()
+	// Go's server may still wait on the edge to write the answer's end, so room may end it
+	t.held.lingers(t)
 	if prev != nil {
 		prev.free()
+	}
+}
+
+// endHeld closes the connection while it holds t, which the relay ended past its handler
+func (c *gatedConn) endHeld(t *target) {
+	c.mu.Lock()
+	holds := c.req == t
+	c.mu.Unlock()
+	if holds {
+		_ = c.Close()
 	}
 }
 
