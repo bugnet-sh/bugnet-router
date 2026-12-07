@@ -615,13 +615,20 @@ mode_helper() {
 	done
 	h1=$(cpu_us "$helpers_cg")
 	c1=$(cpu_us "$core_cg")
-	peak=$(cat "$helpers_cg/memory.peak" 2>/dev/null || echo 0)
+	# one helper's memory, read while a call holds it open, less the folder's own at rest
+	local rest held
+	rest=$(cat "$helpers_cg/memory.current")
+	guest "$id" "sleep 4" >/dev/null &
+	sleep 2
+	held=$(cat "$helpers_cg/memory.current")
+	wait
+	peak=$((held - rest))
 	destroy "$id"
 	write helper "$(jq -n "$stats_jq"' {calls: $n, exec_true_ms: ($e | stats),
 		status_ms: ($s | stats),
 		helper_cpu_ms_per_call: (($h1 - $h0) / 1000 / $n * 100 | round / 100),
 		core_cpu_ms_per_call: (($c1 - $c0) / 1000 / $n * 100 | round / 100),
-		helpers_peak_mib: ($peak / 1048576 * 10 | round / 10)}' --argjson n "$n" \
+		helper_held_mib: ($peak / 1048576 * 10 | round / 10)}' --argjson n "$n" \
 		--argjson e "$(printf '%s\n' "${calls[@]}" | jq -sc .)" \
 		--argjson s "$(printf '%s\n' "${base[@]}" | jq -sc .)" --argjson h0 "$h0" \
 		--argjson h1 "$h1" --argjson c0 "$c0" --argjson c1 "$c1" --argjson peak "$peak")"
@@ -651,7 +658,10 @@ mode_overhead() {
 		fill=$((gmib < 2048 ? gmib : 2048))
 		oom0=$(awk '$1 == "oom_kill" { print $2 }' "$d/memory.events")
 		rc=0
-		guest "$id" "python3 -c 'b = bytearray($touch << 20)
+		# the guest takes all it has free but 96 MiB, its own kernel's share left out of touch
+		guest "$id" "python3 -c 'import re
+m = re.search(r\"MemAvailable: +([0-9]+)\", open(\"/proc/meminfo\").read())
+b = bytearray(min(int(m.group(1)) * 1024 - (96 << 20), $touch << 20))
 for i in range(0, len(b), 4096): b[i] = 1
 print(len(b))' && dd if=/dev/zero of=/root/fill bs=1M count=$fill conv=fsync status=none &&
 			sync" >/dev/null 2>&1 || rc=$?
