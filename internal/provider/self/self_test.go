@@ -305,6 +305,11 @@ func TestErrorMap(t *testing.T) {
 			Labels: ownedLabels, Lifetime: 15 * time.Minute,
 		})
 		requireError(t, c.name+" on CreateVM", err, c.code, c.failOver, c.unmade)
+		// Only the daemon's admission refusals stay out of the router's breaker
+		admission := c.code == provider.CodeCapacity
+		if e, _ := provider.AsError(err); e.Admission != admission {
+			t.Fatalf("%s: Admission %v, want %v", c.name, e.Admission, admission)
+		}
 		if n := f.count("CreateVM"); n != i+1 {
 			t.Fatalf("%s: the fake saw %d creates, want %d", c.name, n, i+1)
 		}
