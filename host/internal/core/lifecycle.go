@@ -764,7 +764,10 @@ func (c *Core) cordonedLocked() (bool, string) {
 	slices.Sort(keys)
 	var why []string
 	for _, k := range keys {
-		why = append(why, c.cordons[k])
+		// holds that wait alike read as one reason, so the line keeps its words while they drain
+		if !slices.Contains(why, c.cordons[k]) {
+			why = append(why, c.cordons[k])
+		}
 	}
 	return true, strings.Join(why, "; ")
 }

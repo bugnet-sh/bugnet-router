@@ -24,6 +24,9 @@ const (
 	cordonHold     = "hold "
 )
 
+// HoldTemplates is recovery's hold on the templates' reload, which removes builds' temp folders
+const HoldTemplates = "templates"
+
 // ErrNotTaken is an EndRecord whose slot the core did not take, so nothing retries its teardown
 var ErrNotTaken = errors.New("the core did not take the record's slot")
 
@@ -234,12 +237,16 @@ func (c *Core) Sweeps() uint64 {
 	return c.sweeps.Load()
 }
 
-// Recovered answers an error until EndRecovery, the orphan step then done for good
+// Recovered answers an error until EndRecovery and while the templates' reload is held
 func (c *Core) Recovered() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, waits := c.cordons[cordonRecovery]; waits {
 		return errors.New("recovery has not finished, its orphan step may still run")
+	}
+	// a sweep's reload removes every build's temp folders, so no build runs while it may
+	if _, waits := c.cordons[cordonHold+HoldTemplates]; waits {
+		return errors.New("the templates did not read back, a sweep's reload may still run")
 	}
 	return nil
 }

@@ -496,6 +496,10 @@ func TestTemplatesReloadBeforeAdmission(t *testing.T) {
 		if admits(r) {
 			t.Fatal("admission opened with the templates unread")
 		}
+		// a sweep's reload removes every build's temp folders, so no build starts meanwhile
+		if err := r.core.Recovered(); err == nil {
+			t.Error("a template build may run while a sweep's reload may clear its folder")
+		}
 		r.tpls.mu.Lock()
 		r.tpls.reloadErr = nil
 		r.tpls.mu.Unlock()
@@ -503,6 +507,9 @@ func TestTemplatesReloadBeforeAdmission(t *testing.T) {
 		if !admits(r) {
 			t.Errorf("admission stays closed once the templates read back: %v",
 				r.core.Problems())
+		}
+		if err := r.core.Recovered(); err != nil {
+			t.Errorf("once the templates read back a build is refused: %v", err)
 		}
 	})
 	t.Run("a base that does not attach keeps admission closed", func(t *testing.T) {

@@ -419,6 +419,10 @@ func TestKeysFoldOnlyIDsAndNumbers(t *testing.T) {
 		{"window: open /run/bugnet-host/.window.json.tmp-1956313991: read-only file system",
 			"window: open /run/bugnet-host/.window.json.tmp-301122: read-only file system"},
 		{"heartbeat stamp 1796659200 unread", "heartbeat stamp 1796659260 unread"},
+		// a count that ends a sentence, and the shortest run that folds inside a name
+		{"core helper groups: 3.", "core helper groups: 12."},
+		{"window: open /run/bugnet-host/.window.json.tmp-12345: read-only file system",
+			"window: open /run/bugnet-host/.window.json.tmp-67890: read-only file system"},
 	}
 	// a failed write prints its temp file's name, a random number each time
 	gone := filepath.Join(t.TempDir(), "gone")
@@ -447,6 +451,9 @@ func TestKeysFoldOnlyIDsAndNumbers(t *testing.T) {
 		{"Firecracker v1.19.0 is out, v1.18.0 is shipped",
 			"Firecracker v1.20.0 is out, v1.18.0 is shipped"},
 		{"core teardown bn3-0a1b2c3d: busy", "core teardown bn4-0a1b2c3d: busy"},
+		// the longest run that a name keeps, a slot number on a dense host
+		{"core teardown bn1234-0a1b2c3d: busy", "core teardown bn1235-0a1b2c3d: busy"},
+		{"template missing: 2026.12.1 2x2.", "template missing: 2026.12.2 2x2."},
 		{"disk error: dm-3: I/O error", "disk error: dm-4: I/O error"},
 		{"memory 12288 MiB for 4x12", "memory 12288 MiB for 4x8"},
 		{"", "reboot required"},

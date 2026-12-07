@@ -237,7 +237,7 @@ func Run(ctx context.Context, d Deps) (Report, error) {
 	r.orphanLeftovers()
 	// 8, the bases and templates read back, then the clock, before admission opens
 	r.hold("origins", r.attachOrigins)
-	r.hold("templates", r.reload)
+	r.hold(core.HoldTemplates, r.reload)
 	r.hold("chrony", r.checkClock)
 	r.rep.Reason = strings.Join(r.reasons, "; ")
 	if stepped {
@@ -770,36 +770,45 @@ func (r *recov) take(rec records.Record, now time.Time) error {
 func (r *recov) later(rec records.Record) {
 	id, first := rec.ID, true
 	r.hold("vm "+id, func() error {
-		// a sweep's check reports to no one, so the report Run answered stays as it was
-		l := r
-		if first {
-			first = false
-		} else {
-			l = r.fresh()
-		}
-		got, ok, err := l.d.Records.Get(id)
-		switch {
-		case err != nil:
-			return fmt.Errorf("VM %s unread: %w", id, err)
-		case !ok || got.State != records.StateRunning && got.State != records.StateDegraded:
-			return nil
-		}
-		now := l.d.Now()
-		f := l.fateOf(got, now)
-		if errors.Is(f.unread, errBudget) {
-			// a status the shared wait cut short may still name an end before the expiry
-			return f.unread
-		}
-		switch ended, err := l.overdue(got, f, now); {
-		case ended:
+		// a wait the sweep cut short names no VM, so VMs held alike share one cordon reason
+		if err := r.decide(id, &first); !errors.Is(err, errBudget) {
 			return err
-		case f.unread != nil:
-			return f.unread
-		case f.alive:
-			return l.take(got, now)
 		}
-		return l.end(got, f.reason, f.at)
+		return errBudget
 	})
+}
+
+// decide reads a held VM again, ending, adopting or holding it, its first call the start's own
+func (r *recov) decide(id string, first *bool) error {
+	// a sweep's check reports to no one, so the report Run answered stays as it was
+	l := r
+	if *first {
+		*first = false
+	} else {
+		l = r.fresh()
+	}
+	got, ok, err := l.d.Records.Get(id)
+	switch {
+	case err != nil:
+		return fmt.Errorf("VM %s unread: %w", id, err)
+	case !ok || got.State != records.StateRunning && got.State != records.StateDegraded:
+		return nil
+	}
+	now := l.d.Now()
+	f := l.fateOf(got, now)
+	if errors.Is(f.unread, errBudget) {
+		// a status the shared wait cut short may still name an end before the expiry
+		return f.unread
+	}
+	switch ended, err := l.overdue(got, f, now); {
+	case ended:
+		return err
+	case f.unread != nil:
+		return f.unread
+	case f.alive:
+		return l.take(got, now)
+	}
+	return l.end(got, f.reason, f.at)
 }
 
 // held is what the records that still hold parts name, every part of the host besides orphaned

@@ -149,8 +149,8 @@ func key(line string) string {
 				j++
 			}
 			// a size, a version or a device such as 2x2, 1.18.1 or nvme0n1 pages on its own
-			lone := (i == 0 || !inName(rs[i-1])) && (j == len(rs) || !inName(rs[j]) &&
-				!(rs[j] == '.' && j+1 < len(rs) && isDigit(rs[j+1])))
+			lone := (i == 0 || !inName(rs[i-1])) && (j == len(rs) || !inName(rs[j]) ||
+				rs[j] == '.' && (j+1 == len(rs) || !inName(rs[j+1])))
 			// a long run is a temp file's random number, a stamp or an inode, never a name
 			if lone || j-i >= longRun {
 				b.WriteByte('#')

@@ -691,3 +691,46 @@ func TestAStrayVMMHoldsAdmissionAcrossRestarts(t *testing.T) {
 		t.Errorf("admission stays closed once the stray VMM ended: %v", r.core.Problems())
 	}
 }
+
+// TestHeldVMsDrainUnderOneLine keeps the cordon line the same while held VMs end one a sweep
+func TestHeldVMsDrainUnderOneLine(t *testing.T) {
+	r := newRig(t)
+	var recs []records.Record
+	for i := range 5 {
+		recs = append(recs, r.vm(spec{key: "k" + strconv.Itoa(i), slot: i, alive: true}))
+	}
+	r.start()
+	d := r.deps()
+	start := &flaky{n: -1}
+	d.Waiters = &flakyWaiters{Waiters: r.waiters, start: start}
+	if _, err := Run(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	// every VMM ends, each waiter holding its scope and writing nothing
+	for _, rec := range recs {
+		r.waiters.end(rec, nil)
+	}
+	start.set(0)
+	cordon := func() string {
+		for _, l := range r.core.Problems() {
+			if strings.HasPrefix(l, "cordoned") {
+				return l
+			}
+		}
+		return ""
+	}
+	var lines []string
+	for range len(recs) - 1 {
+		r.core.Sweep()
+		lines = append(lines, cordon())
+	}
+	for _, l := range lines[1:] {
+		if l != lines[0] || l == "" {
+			t.Fatalf("the cordon line changed while held VMs drained: %q", lines)
+		}
+	}
+	r.core.Sweep()
+	if l := cordon(); l != "" {
+		t.Errorf("a cordon line stays once every held VM ended: %q", l)
+	}
+}
