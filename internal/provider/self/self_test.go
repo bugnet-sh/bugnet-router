@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -613,6 +614,64 @@ func TestExecSendsCwdAndEnv(t *testing.T) {
 	}
 	if code, err := stream.Wait(); code != 0 || err != nil {
 		t.Errorf("Wait gave %d, %v", code, err)
+	}
+}
+
+func TestExecLongArgvExact(t *testing.T) {
+	f := newFakeHost(t)
+	p := f.provider(t, pollOff())
+	ref := mustCreate(t, p, "key-long")
+	dir := t.TempDir()
+	var b strings.Builder
+	for b.Len() < 100_000 {
+		b.WriteString("it's \"quoted\" \\ $HOME `id` && <in >out é ✓ '' \n\t")
+	}
+	word := b.String()
+	short := []string{"sh", "-c", `printf '%s' "$1"`, "sh", "short"}
+	for _, c := range []struct {
+		argv    []string
+		want    string
+		spilled bool
+	}{
+		{short, "short", false},
+		{[]string{"sh", "-c", `printf '%s|%s|%s' "$(pwd -P)" "$GREETING" "$1"`, "sh", word},
+			"|hi|" + word, true},
+		{[]string{"sh", "-c", "printf '%s' '" + strings.ReplaceAll(word, "'", `'\''`) + "'"},
+			word, true},
+	} {
+		stream, err := p.Exec(t.Context(), ref, provider.ExecSpec{
+			Argv: c.argv, Cwd: dir, Env: map[string]string{"GREETING": "hi"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(stream)
+		code, werr := stream.Wait()
+		_ = stream.Close()
+		want := c.want
+		if strings.HasPrefix(want, "|") {
+			resolved, _ := filepath.EvalSymlinks(dir)
+			want = resolved + want
+		}
+		if err != nil || werr != nil || code != 0 || string(got) != want {
+			t.Fatalf("an exec of %d argv bytes gave %d bytes, exit %d, %v, %v, want %d bytes",
+				len(strings.Join(c.argv, "")), len(got), code, err, werr, len(want))
+		}
+		f.mu.Lock()
+		sent := f.execs[len(f.execs)-1]
+		f.mu.Unlock()
+		if spilled := !slices.Equal(sent, c.argv); spilled != c.spilled {
+			t.Fatalf("the daemon got %d words, spilled %v, want spilled %v", len(sent), spilled,
+				c.spilled)
+		}
+		if c.spilled && (len(sent) != 2 || sent[0] != "/bin/sh" ||
+			!strings.HasPrefix(sent[1], spillDir+"/")) {
+			t.Fatalf("a spilled exec ran %q", sent)
+		}
+	}
+	if left, err := os.ReadDir(f.spills); err != nil || len(left) != 0 {
+		t.Fatalf("the spill folder holds %d files, %v, want none once each script ran", len(left),
+			err)
 	}
 }
 
