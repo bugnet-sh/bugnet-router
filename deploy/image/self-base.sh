@@ -161,5 +161,8 @@ jq --arg digest "sha256:$BLOB_SHA" --arg base "$BASE_SHA" --arg blob "$BLOB_SHA"
     --arg kernel "$KERNEL" \
     '.self = {digest: $digest, base_sha256: $base, blob_sha256: $blob, kernel_sha256: $kernel,
               templates: {}}' "$RECORD" >"$tmp"
+# The job's next step reads the record as the runner, so it keeps the owner and mode it had
+chown --reference="$RECORD" "$tmp"
+chmod --reference="$RECORD" "$tmp"
 mv "$tmp" "$RECORD"
 echo "sha256:$BLOB_SHA"
