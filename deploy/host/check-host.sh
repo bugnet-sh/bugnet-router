@@ -455,7 +455,7 @@ check_mining_pools() {
 }
 
 check_unit_files() {
-	local u why bad= all=("${units[@]}") note=
+	local u why bad='' all=("${units[@]}") note=''
 	if daemon_shipped; then
 		all+=("${ship_units[@]}")
 	else
