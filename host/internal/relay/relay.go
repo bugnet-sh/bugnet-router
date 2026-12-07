@@ -679,29 +679,31 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer hold(r, t)
+	// every answer from here on passes flushed, which may end its connection with it
+	fw := flushed{w, t}
 	rt, found, err := h.rc.Lookup(id)
 	if err != nil {
 		h.lines.logf("relay: lookup %s: %v", id, err)
-		refuse(w, r, http.StatusBadGateway, "no such sandbox")
+		refuse(fw, r, http.StatusBadGateway, "no such sandbox")
 		return
 	}
 	if !found || rt.ID != id || !rt.Addr.Is4() {
-		refuse(w, r, http.StatusBadGateway, "no such sandbox")
+		refuse(fw, r, http.StatusBadGateway, "no such sandbox")
 		return
 	}
 	if !tokenMatches(r.Header, rt.TokenHash) {
-		refuse(w, r, http.StatusForbidden, "the route token does not match")
+		refuse(fw, r, http.StatusForbidden, "the route token does not match")
 		return
 	}
 	if rt.Paused {
 		if err := h.rc.Wake(id); err != nil {
 			h.lines.logf("relay: wake %s: %v", id, err)
-			refuse(w, r, http.StatusBadGateway, "no such sandbox")
+			refuse(fw, r, http.StatusBadGateway, "no such sandbox")
 			return
 		}
 	}
 	t.rt = rt
-	h.proxy.ServeHTTP(flushed{w, t}, r.WithContext(context.WithValue(ctx, targetKey{}, t)))
+	h.proxy.ServeHTTP(fw, r.WithContext(context.WithValue(ctx, targetKey{}, t)))
 }
 
 // flushed sends a final answer's header at once, as the proxy flushes only after a body write
@@ -714,6 +716,10 @@ func (f flushed) WriteHeader(code int) {
 	// the proxy forwards each 1xx of the gate here, which an end closes the edge for once written
 	if code < http.StatusOK && !f.t.hint() {
 		return
+	}
+	// past the bound on idle connections the edge learns the connection ends before it reuses it
+	if code >= http.StatusOK && f.Header().Get("Connection") != "close" && f.t.held.closes() {
+		f.Header().Set("Connection", "close")
 	}
 	f.ResponseWriter.WriteHeader(code)
 	// an empty body never flushes, and the proxy's close of an idle upload holds its handler
@@ -1054,8 +1060,8 @@ func (b *budget) endLines() []string {
 		}
 	}
 	if n, _ := b.due(&b.shut, now); n > 0 {
-		lines = append(lines, fmt.Sprintf("relay: closed %d connections from the edge as they "+
-			"went idle, past the %d MiB idle connections may hold", n, b.idleMax>>20))
+		lines = append(lines, fmt.Sprintf("relay: closed %d connections from the edge after their "+
+			"answers, past the %d MiB idle connections may hold", n, b.idleMax>>20))
 	}
 	return lines
 }
@@ -1116,6 +1122,22 @@ func (b *budget) give(t *target, n int64) {
 		t.charged -= n
 		b.release(t, n)
 	}
+}
+
+// closes answers whether a connection going idle now would pass idleMax, and counts its close
+func (b *budget) closes() bool {
+	b.mu.Lock()
+	full := b.idle+idleCost > b.idleMax
+	var lines []string
+	if full {
+		b.shut.n++
+		lines = b.endLines()
+	}
+	b.mu.Unlock()
+	for _, l := range lines {
+		logf("%s", l)
+	}
+	return full
 }
 
 // keep gives back all t holds but k, kept for the relay alone unless idle would pass idleMax
@@ -1423,7 +1445,7 @@ func (c *gatedConn) settle(s http.ConnState) {
 	// Go keeps the connection and its last line while it idles, and the kernel its last answer
 	k, ok := req.idle(idleCost)
 	if !ok {
-		// no share holds an idle charge, so past the bound the connection closes with its answer
+		// the bound filled after the answer's header went, so the connection closes with its answer
 		_ = c.Close()
 		return
 	}

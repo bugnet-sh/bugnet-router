@@ -708,7 +708,7 @@ func TestIdleConnectionsHaveABound(t *testing.T) {
 	if got := b.fair(map[string]int64{vmA: 1}, vmB); got != 15*mib {
 		t.Errorf("two VMs beside 10 MiB of idle connections have shares of %d, want 15 MiB", got)
 	}
-	want := "relay: closed 1 connections from the edge as they went idle, past the 10 MiB " +
+	want := "relay: closed 1 connections from the edge after their answers, past the 10 MiB " +
 		"idle connections may hold"
 	if !slices.Equal(lines, []string{want}) {
 		t.Errorf("the close wrote %q, want %q", lines, want)
@@ -718,13 +718,26 @@ func TestIdleConnectionsHaveABound(t *testing.T) {
 		t.Errorf("a full bound kept %d (%v) of a second connection", k, ok)
 	}
 	if len(lines) != 1 || !slices.Equal(waits, []time.Duration{time.Minute}) {
-		t.Fatalf("the second close wrote %q and set waits %v, want none and one of 1m", lines[1:],
-			waits)
+		t.Fatalf("the second close wrote %q and set waits %v, want one line and one wait of 1m",
+			lines, waits)
 	}
 	clk.add(time.Minute)
 	flushes[0]()
 	if len(lines) != 2 || lines[1] != want {
-		t.Errorf("the minute's wait wrote %q, want %q", lines[1:], want)
+		t.Errorf("the minute's wait wrote %q, want a second %q", lines, want)
+	}
+	// an answer written while the bound is full ends its connection, and its close is counted
+	if !b.closes() {
+		t.Error("an answer at the full bound keeps its connection")
+	}
+	if len(lines) != 2 || len(waits) != 2 || waits[1] != time.Minute {
+		t.Fatalf("an answer's close inside the minute wrote %q and set waits %v, want a second "+
+			"wait of 1m", lines, waits)
+	}
+	clk.add(time.Minute)
+	flushes[1]()
+	if len(lines) != 3 || lines[2] != want {
+		t.Errorf("the second minute's wait wrote %q, want a third %q", lines, want)
 	}
 	// three VMs at 10 MiB fill the relay beside the idle connections, past shares of 7.5 MiB
 	const vmC, vmD = "vm-cccccccccccccccccccc", "vm-dddddddddddddddddddd"
@@ -744,6 +757,9 @@ func TestIdleConnectionsHaveABound(t *testing.T) {
 	if b.idle != 0 || b.used != 0 || b.ending != 0 || len(b.byVM) != 0 {
 		t.Errorf("once every request and idle connection let go the budget holds %d, idle %d, "+
 			"ending %d, shares %v", b.used, b.idle, b.ending, b.byVM)
+	}
+	if n := len(lines); b.closes() || len(lines) != n {
+		t.Errorf("an answer under the bound ends its connection, or wrote %q", lines[n:])
 	}
 }
 
@@ -873,6 +889,60 @@ func TestIdleConnectionsLeaveRoomForOtherVMs(t *testing.T) {
 	wg.Wait()
 	if victim[http.StatusOK] != 16 {
 		t.Errorf("16 GETs of a VM holding nothing beside the idle connections gave %v", victim)
+	}
+	// the edge's transport sends a POST once, so none may land on a connection the relay closes
+	tr := &http.Transport{TLSClientConfig: cfg, DisableCompression: true, MaxIdleConnsPerHost: 64}
+	t.Cleanup(tr.CloseIdleConnections)
+	edge := &http.Client{Transport: tr}
+	send := func(method, tok string) (int, bool, error) {
+		var body io.Reader
+		if method == http.MethodPost {
+			body = io.NopCloser(strings.NewReader(strings.Repeat("p", 512)))
+		}
+		q, err := http.NewRequest(method, "https://"+addr+"/x", body)
+		if err != nil {
+			return 0, false, err
+		}
+		if body != nil {
+			q.ContentLength = 512
+		}
+		q.Host = "h1.hosts.bugnet.sh"
+		q.Header.Set(HeaderVM, ids[attackers])
+		q.Header.Set(HeaderToken, tok)
+		resp, err := edge.Do(q)
+		if err != nil {
+			return 0, false, err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.Close, nil
+	}
+	posts := map[string]int{}
+	var failed error
+	for range 16 {
+		wg.Go(func() {
+			for range 50 {
+				code, _, err := send(http.MethodPost, toks[attackers])
+				cmu.Lock()
+				if err != nil {
+					posts["error"]++
+					failed = err
+				} else {
+					posts[fmt.Sprint(code)]++
+				}
+				cmu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if posts["200"] != 800 {
+		t.Errorf("800 POSTs of a VM holding nothing beside the idle connections gave %v, last "+
+			"error %v", posts, failed)
+	}
+	// the relay's own refusal ends its connection too while the bound is full
+	if code, closing, err := send(http.MethodGet, "x"); code != http.StatusForbidden || !closing {
+		t.Errorf("a bad token at the full bound gave %d, closing %v (%v), want 403 and a close",
+			code, closing, err)
 	}
 	mu.Lock()
 	var shut []string
