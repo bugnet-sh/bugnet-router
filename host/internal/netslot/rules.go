@@ -29,7 +29,7 @@ const (
 // MaxMiningSet is the most mining pool ranges a slot drops (spec 3.7)
 const MaxMiningSet = 10_000
 
-// seenSize caps the 5-minute destination set, far above the scan threshold of 300
+// seenSize caps the 5-minute destination set, above the scan threshold of 2000
 const seenSize = 4096
 
 // The server's one interface and address, and the range every slot's veth pair is taken from

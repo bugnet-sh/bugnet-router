@@ -213,8 +213,8 @@ func TestRefusals(t *testing.T) {
 
 func TestConcurrentCreatesHoldTheLine(t *testing.T) {
 	r := newRig(t)
-	// room under the start line for three starting charges of 64 MiB
-	r.cgroups.use["/helpers"] = (startLine - 3*64 - 10) << 20
+	// room under the start line for three starting charges of host.toml's start_charge_mib
+	r.cgroups.use["/helpers"] = (startLine - 3*r.core.cfg.Admission.StartChargeMiB - 10) << 20
 	r.core.Sweep()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
