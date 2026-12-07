@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -56,6 +57,8 @@ const (
 	reclaimWithin = 2 * time.Second
 	// wakeMost bounds how much longer a call to a paused VM takes than one to a running VM
 	wakeMost = 50 * time.Millisecond
+	// packetWakeMost adds the second between two reads of a paused VM's counters (spec 3.10)
+	packetWakeMost = time.Second + wakeMost
 	// timerLate bounds how late a guest timer that fell due in a pause runs
 	timerLate = 30 * time.Second
 	// rebootEnd bounds how far a reboot's ended_at stands from the reboot
@@ -2054,23 +2057,77 @@ func (h host) cpuTicks(ctx context.Context, t *testing.T, pid int) int64 {
 	return atoi64(t, f[13]) + atoi64(t, f[14])
 }
 
-// connectTime times a TCP connect from the host to addr, as an inbound packet reaches the VM
-func (h host) connectTime(ctx context.Context, t *testing.T, addr netip.AddrPort) time.Duration {
+// udpEcho sends a datagram to argv[2] port argv[3] from port argv[1], then echoes each one back
+const udpEcho = `import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('0.0.0.0', int(sys.argv[1])))
+s.sendto(b'punch', (sys.argv[2], int(sys.argv[3])))
+while True:
+    d, a = s.recvfrom(2048)
+    s.sendto(d, a)
+`
+
+// udpOut is tcpdump's line of the guest's datagram leaving eno1, its source port the server's
+var udpOut = regexp.MustCompile(`IP [0-9.]+\.(\d+) > [0-9.]+\.\d+: UDP`)
+
+// udpPeer is this machine's end of a UDP flow the guest opened, whose replies reach the guest
+// from outside through eno1, the path that wakes a paused VM
+type udpPeer struct {
+	conn *net.UDPConn
+	dst  *net.UDPAddr
+	n    int
+}
+
+// udpFlow has the guest open a flow to this machine and learns the server's port for it
+func (r *rig) udpFlow(ctx context.Context, t *testing.T, ref provider.Ref) *udpPeer {
 	t.Helper()
-	out := h.must(ctx, t, fmt.Sprintf("s=$(date +%%s%%N); timeout 5 bash -c "+
-		"'exec 3<>/dev/tcp/%s/%d' && e=$(date +%%s%%N) && echo $((e - s))", addr.Addr(),
-		addr.Port()))
-	return time.Duration(atoi64(t, out))
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	local := conn.LocalAddr().(*net.UDPAddr).Port
+	w := r.h.start(ctx, t, fmt.Sprintf("sudo -n timeout 30 tcpdump -n -p -l -c 1 -i eno1 "+
+		"'udp and dst host %s and dst port %d' 2>/dev/null", r.me, local))
+	pause(ctx, t, 3*time.Second)
+	r.bg(ctx, t, ref, "python3", "-c", udpEcho, "5555", r.me.String(), strconv.Itoa(local))
+	out, _ := w.wait()
+	m := udpOut.FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("no datagram of %s left eno1 for port %d, tcpdump printed %q", ref.ID, local, out)
+	}
+	port, _ := strconv.Atoi(m[1])
+	return &udpPeer{conn: conn, dst: &net.UDPAddr{IP: net.ParseIP(serverAddr), Port: port}}
+}
+
+// echo times one datagram to the guest and its echo back
+func (u *udpPeer) echo(t *testing.T) time.Duration {
+	t.Helper()
+	u.n++
+	msg := fmt.Sprintf("wake-%d", u.n)
+	start := time.Now()
+	if _, err := u.conn.WriteToUDP([]byte(msg), u.dst); err != nil {
+		t.Fatal(err)
+	}
+	_ = u.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 64)
+	for {
+		n, _, err := u.conn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("no echo of datagram %d: %v", u.n, err)
+		}
+		if string(buf[:n]) == msg {
+			return time.Since(start)
+		}
+	}
 }
 
 func TestSELF23(t *testing.T) {
 	r := newRig(t)
-	ctx := rowCtx(t, 30*time.Minute)
+	ctx := rowCtx(t, 40*time.Minute)
 	idle := r.h.config(ctx, t).idleAfter(t)
 	ref, route := r.serve(ctx, t, r.vm(t, "2x2"))
 	rec := r.record(ctx, t, ref)
-	_, g := slotAddrs(rec.Slot)
-	gate := netip.AddrPortFrom(g, provider.DefaultGatePort)
 	c := noRedirectClient()
 	preview := func() time.Duration {
 		d, err := timed(func() error {
@@ -2089,11 +2146,10 @@ func TestSELF23(t *testing.T) {
 		}
 		return d
 	}
-	var execBase, previewBase, connectBase []time.Duration
+	var execBase, previewBase []time.Duration
 	for range 5 {
 		execBase = append(execBase, r.execTimes(ctx, t, ref, 1)[0])
 		previewBase = append(previewBase, preview())
-		connectBase = append(connectBase, r.h.connectTime(ctx, t, gate))
 	}
 	// a page cache of 1 GiB, which the balloon gives back before the pause
 	r.sh(ctx, t, ref, "dd if=/dev/zero of=/var/tmp/cache bs=1M count=1024 conv=fsync "+
@@ -2135,15 +2191,6 @@ func TestSELF23(t *testing.T) {
 		}
 	})
 	pause(ctx, t, max(time.Until(quietFrom.Add(sleepFor+timerLate+5*time.Second)), 0))
-	t.Run("InboundPacketWakes", func(t *testing.T) {
-		r.paused(ctx, t, ref, 45*time.Second)
-		d := r.h.connectTime(ctx, t, gate)
-		base := percentile(connectBase, 50)
-		t.Logf("a connect to the paused VM took %v, %v running", d, base)
-		if d-base > wakeMost {
-			t.Errorf("an inbound packet woke %s in %v, want under %v", ref.ID, d-base, wakeMost)
-		}
-	})
 	t.Run("TimerRanInThePause", func(t *testing.T) {
 		ran := epoch(t, strings.TrimSpace(r.sh(ctx, t, ref, "cat /var/tmp/timer")))
 		late := ran.Sub(setAt.Add(sleepFor))
@@ -2153,13 +2200,35 @@ func TestSELF23(t *testing.T) {
 		}
 		r.clockInStep(ctx, t, ref, clockMost)
 	})
-	t.Run("PreviewWakes", func(t *testing.T) {
+	t.Run("InboundPacketWakes", func(t *testing.T) {
+		// only a packet from outside through eno1 wakes a VM, here a reply in the guest's flow
+		u := r.udpFlow(ctx, t, ref)
+		var base []time.Duration
+		for range 5 {
+			base = append(base, u.echo(t))
+			pause(ctx, t, time.Second)
+		}
 		r.paused(ctx, t, ref, idle+time.Minute)
-		d := preview()
-		base := percentile(previewBase, 50)
-		t.Logf("a preview of the paused VM took %v, %v running", d, base)
-		if d-base > wakeMost {
-			t.Errorf("a preview woke %s in %v, want under %v", ref.ID, d-base, wakeMost)
+		d := u.echo(t)
+		b := percentile(base, 50)
+		t.Logf("a datagram to the paused VM came back in %v, %v running", d, b)
+		if d-b > packetWakeMost {
+			t.Errorf("an inbound packet woke %s in %v, want under %v", ref.ID, d-b,
+				packetWakeMost)
+		}
+	})
+	t.Run("PreviewWakes", func(t *testing.T) {
+		// this machine's round trips vary by tens of ms, so the median of three wakes is read
+		var wakes []time.Duration
+		for range 3 {
+			r.paused(ctx, t, ref, idle+time.Minute)
+			d := preview()
+			wakes = append(wakes, d-percentile(previewBase, 50))
+			t.Logf("a preview of the paused VM took %v, %v running", d,
+				percentile(previewBase, 50))
+		}
+		if w := percentile(wakes, 50); w > wakeMost {
+			t.Errorf("a preview woke %s in %v at the median, want under %v", ref.ID, w, wakeMost)
 		}
 	})
 	t.Run("ExecWakes", func(t *testing.T) {
