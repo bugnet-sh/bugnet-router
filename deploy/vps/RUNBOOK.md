@@ -1455,11 +1455,12 @@ then uploads the runner over the VPS link (about 10 MB), so rebuild soon after a
    the lab's 2 VMs free (13.11). Each size prints `check <image> <size>: ok`.
 4. Run the image rows: `scripts/live-test.sh --suite image self`, IMG1 to IMG10 (spec 4.4), with a
    dev entry for the Mac (13.8).
-5. In `config/router.toml` set `[images.self] version = "<image>"`. While `[images] accept` is set
-   (stages 1 and 2), put `<image>` at its front too, or `self` is kept out of every start. From
-   stage 3 `accept` is empty and `exempt` is `["local"]`: leave both so, since a version added
-   to an empty `accept` keeps every other provider's image version out. Commit the settings and
-   the record, and ship (5.3).
+5. In `config/router.toml` set `[images.self] version = "<image>"`, and copy `os` and
+   `[images.self.tools]` from the record's `self` section (`TestSelfImageTools` fails until they
+   match). While `[images] accept` is set (stages 1 and 2), put `<image>` at its front too, or
+   `self` is kept out of every start. From stage 3 `accept` is empty and `exempt` is
+   `["local"]`: leave both so, since a version added to an empty `accept` keeps every other
+   provider's image version out. Commit the settings and the record, and ship (5.3).
 6. VMs of the old version keep mapping its templates until they end, up to 24 hours 7 minutes.
    Until it is retired, its templates' bytes also come off the sandbox budget (13.10). Retire
    it once its VMs have ended. The command refuses while a VM of the version lives:

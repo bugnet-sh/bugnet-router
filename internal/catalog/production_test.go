@@ -1,7 +1,11 @@
 package catalog_test
 
 import (
+	"encoding/json"
+	"fmt"
 	"io"
+	"maps"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -154,6 +158,45 @@ func TestProductionSettingsAtTheCut(t *testing.T) {
 		if !s.ok {
 			t.Errorf("production misses %s", s.name)
 		}
+	}
+}
+
+// TestSelfImageTools holds [images.self]'s os and tools to the build record of its version
+func TestSelfImageTools(t *testing.T) {
+	cfg, err := config.LoadFile("../../deploy/vps/config/router.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := cfg.Images.Self
+	name := fmt.Sprintf("../../deploy/image/builds/%s-%s.json", cfg.Images.Channel, self.Version)
+	raw, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		Version string `json:"version"`
+		Self    struct {
+			OS    string            `json:"os"`
+			Tools map[string]string `json:"tools"`
+		} `json:"self"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Version != self.Version || rec.Self.OS == "" || len(rec.Self.Tools) == 0 {
+		t.Fatalf("%s names no self os and tools for %s", name, self.Version)
+	}
+	if self.OS != rec.Self.OS {
+		t.Errorf("[images.self] os is %q, the record's %q", self.OS, rec.Self.OS)
+	}
+	if !maps.Equal(self.Tools, rec.Self.Tools) {
+		t.Errorf("[images.self.tools] is %v, the record's %v", self.Tools, rec.Self.Tools)
+	}
+	r := rec.Self.Tools
+	want := config.ImageTools{Git: r["git"], Tar: r["tar"], Python3: r["python3"],
+		Node: r["node"], Docker: r["docker"]}
+	if got := cfg.ImageTools["self"]; got != want {
+		t.Errorf("the estimator reads self's tools as %+v, want %+v", got, want)
 	}
 }
 

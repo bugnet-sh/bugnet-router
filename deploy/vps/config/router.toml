@@ -252,7 +252,21 @@ exempt = ["local", "lium"]
 
 [images.self]                 # the templates the daemon builds and keeps by version
 version = "2026.12.1"
-# os and tools come from deploy/image/builds/prod-2026.12.1.json in Task 35b
+os = "ubuntu-24.04"           # os and tools from deploy/image/builds/prod-2026.12.1.json
+[images.self.tools]
+git = "2.43"
+tar = "1.35"
+python3 = "3.12"
+node = "24.22"
+docker = "none"
+pnpm = "12.18"
+uv = "0.13"
+hf = "2.4"
+gcc = "13.3"
+make = "4.3"
+sshd = "9.6"
+nft = "1.0"
+curl = "8.5"
 
 [images.lium]                 # from deploy/image/builds/prod-2026.11.3.json, as images.e2b
 version = "2026.11.3"

@@ -2268,6 +2268,8 @@ One connection carries every call, with a ping after 30 s idle.
 `[images.self] version` is the image whose templates the daemon restores. It takes no `ref` or
 `refs`, since the daemon keeps its templates by version, and every create and every `Host`
 reading names it. An empty version reads every size as not ready, so `self` sells nothing.
+`os` and `[images.self.tools]` are copied from the `self` section of that version's build
+record, and the estimator reads the tools as it does every provider's.
 
 Each `[[self.sizes]]` table is one template on the daemon, `name`, `vcpu`, `memory_mib` and
 `disk_gib`. The example lists the five the server builds: `canary` (1, 512, 4) for canaries and
