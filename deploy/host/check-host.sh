@@ -6,8 +6,8 @@
 #   sudo ./check-host.sh kernel host-table the named items only
 #
 # It prints one ok, skip or fail line per item
-# The pool reads skip until /var/lib/bugnet-host/thin.json exists, and the daemon units until
-# /opt/bugnet/host/current exists, both made by ship-host.sh --first
+# The pool reads skip until /var/lib/bugnet-host/thin.json exists, and the daemon's units, folders
+# and route until /opt/bugnet/host/current exists, both made by ship-host.sh --first
 # lab-removed, bugnet-groups and host-table read skip while the lab-open marker exists (ruling R1)
 # Once /opt/bugnet/host/current exists an open lab fails them instead (ruling R18)
 # Every installed file it compares needs its shipped copy beside this script, else the item fails
@@ -25,12 +25,18 @@ revert=bugnet-host-nft-revert
 # every VM runs in a scope of its own under bugnet-vms.slice, never in the core's unit (R7)
 vm_scopes=0::/bugnet.slice/bugnet-vms.slice/bugnet-vm-
 units=(bugnet-host.service bugnet-host-relay.socket bugnet-host-relay.service
-	bugnet-host-logs.service 'run-bugnet\x2dhost-jail.mount')
+	bugnet-host-logs.service bugnet-host-window.service bugnet-host-window.timer
+	bugnet-host-ping.service bugnet-host-ping.timer bugnet-host-fcwatch.service
+	bugnet-host-fcwatch.timer 'run-bugnet\x2dhost-jail.mount')
+# The timers ship-host.sh enables, the patch window, the outside heartbeat, the release check
+timers=(bugnet-host-window.timer bugnet-host-ping.timer bugnet-host-fcwatch.timer)
+# The route a slot's address meets once its slot is torn down (R47), host.toml's slot_prefix
+slots=10.12.0.0/16
 old_templates='run-bugnet\x2dhost-templates.mount'
 items=(kernel swap chrony smartd needrestart ufw-off nftables host-table nft-revert sysctls ksm
 	thp kvm-halt-poll udev-thin watchdog users uid-ranges state-dirs templates-dir mount-jail
-	mining-pools unit-files units pool ipv6-listeners firecracker-outside-core bugnet-groups
-	lab-removed unattended-upgrades)
+	mining-pools unit-files units daemon-dirs blackhole pool ipv6-listeners
+	firecracker-outside-core bugnet-groups lab-removed unattended-upgrades)
 failed=0
 scratch=
 
@@ -378,7 +384,7 @@ check_uid_ranges() {
 check_state_dirs() {
 	local d want got bad=
 	for d in "$state 750 root:bugnet-host" "$state/keys 700 root:root" \
-		"$state/logs 750 bnlogs:bnlogs"; do
+		"$state/logs 750 bnlogs:bnlogs" "$state/relay 750 root:bnrelay"; do
 		want=${d#* }
 		got=$(stat -c '%a %U:%G' "$root${d%% *}" 2>/dev/null)
 		if [[ $got != "$want" ]]; then
@@ -467,7 +473,8 @@ check_units() {
 		skip units "$current does not exist until ship-host.sh --first"
 		return
 	fi
-	for u in bugnet-host.service bugnet-host-relay.socket bugnet-host-logs.service; do
+	for u in bugnet-host.service bugnet-host-relay.socket bugnet-host-logs.service \
+		"${timers[@]}"; do
 		if ! systemctl is-enabled -q "$u" || ! systemctl is-active -q "$u"; then
 			bad="$bad $u is $(systemctl is-enabled "$u" 2>/dev/null) and \
 $(systemctl is-active "$u" 2>/dev/null);"
@@ -477,6 +484,40 @@ $(systemctl is-active "$u" 2>/dev/null);"
 		fail units "${bad# }"
 	else
 		ok units
+	fi
+}
+
+# check_daemon_dirs wants the folders the core makes as it starts (R54)
+check_daemon_dirs() {
+	local got bad='' helpers=/sys/fs/cgroup/bugnet-host-helpers
+	if ! daemon_shipped; then
+		skip daemon-dirs "$current does not exist until ship-host.sh --first"
+		return
+	fi
+	got=$(stat -c '%a %U:%G' "$root$state/images" 2>/dev/null)
+	if [[ $got != '711 root:root' ]]; then
+		bad="$bad $state/images is ${got:-missing}, want 711 root:root;"
+	fi
+	if [[ ! -d $root$helpers ]]; then
+		bad="$bad $helpers is missing, the core makes it as it starts;"
+	fi
+	if [[ -n $bad ]]; then
+		fail daemon-dirs "${bad# }"
+	else
+		ok daemon-dirs "$state/images, $helpers"
+	fi
+}
+
+# check_blackhole wants the route the core unit adds before it starts (R47)
+check_blackhole() {
+	if ! daemon_shipped; then
+		skip blackhole "$current does not exist until ship-host.sh --first"
+		return
+	fi
+	if [[ -n $(ip route show type blackhole "$slots" 2>/dev/null) ]]; then
+		ok blackhole "$slots"
+	else
+		fail blackhole "no blackhole route for $slots, so a torn down slot's address leaves eno1"
 	fi
 }
 

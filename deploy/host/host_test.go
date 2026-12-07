@@ -296,6 +296,14 @@ func TestCoreUnitShape(t *testing.T) {
 	if !after {
 		t.Error("bugnet-host.service is not After=nftables.service")
 	}
+	// R47, a dial to a slot torn down meets the blackhole, never the default route out of eno1
+	m := regexp.MustCompile(`(?m)^slot_prefix = "([0-9./]+)"$`).FindStringSubmatch(
+		read(t, "host.toml"))
+	if m == nil {
+		t.Fatal("host.toml has no [network] slot_prefix")
+	}
+	wantLines(t, "bugnet-host.service", unitLines(t, "systemd/bugnet-host.service"),
+		"ExecStartPre=/usr/sbin/ip route replace blackhole "+m[1])
 }
 
 func TestRelayUnitSandbox(t *testing.T) {
@@ -389,7 +397,7 @@ var freshHost = map[string]string{
 var forbidden = []string{"apt-get", "swapoff", "useradd", "groupadd", "usermod", "gpasswd",
 	"modprobe", "systemd-run", "systemd-tmpfiles", "install", "rm", "rmdir", "mv", "cp", "mkdir",
 	"chmod", "chown", "ln", "tee", "touch", "mount", "umount", "logger", "bugnet-hostctl",
-	"udevadm"}
+	"udevadm", "wipefs", "sgdisk", "partprobe", "go", "curl", "gh", "tar", "scp"}
 
 // nftFake lists a table as the text loaded into it, the live one being the file $NFT_LIVE names
 // A scratch netns lists what its nft -f loaded, with includes read under the fake root
@@ -542,8 +550,7 @@ func script(t *testing.T, root string, over map[string]string, args ...string) (
 		if strings.HasPrefix(l, "FORBIDDEN ") {
 			t.Errorf("%v started %q", args, strings.TrimPrefix(l, "FORBIDDEN "))
 		}
-		f := strings.Fields(l)
-		if len(f) > 1 && writes(f[0], f[1]) {
+		if f := strings.Fields(l); len(f) > 1 && writes(f) {
 			t.Errorf("%v changed the host with %q", args, l)
 		}
 	}
@@ -551,7 +558,8 @@ func script(t *testing.T, root string, over map[string]string, args ...string) (
 }
 
 // writes tells a reading call of a dual-use command from one that changes the host
-func writes(cmd, verb string) bool {
+func writes(f []string) bool {
+	cmd, verb := f[0], f[1]
 	switch cmd {
 	case "systemctl":
 		return verb != "is-enabled" && verb != "is-active" && verb != "show" && verb != "cat"
@@ -562,6 +570,9 @@ func writes(cmd, verb string) bool {
 	case "sysctl":
 		return verb != "-n"
 	case "ip":
+		if verb == "route" {
+			return len(f) < 3 || f[2] != "show"
+		}
 		return verb != "-br" && verb != "link" && verb != "addr"
 	}
 	return false
@@ -646,17 +657,19 @@ func TestSetupLeavesPoolAndUnits(t *testing.T) {
 	if !has(lines(out), `+ systemctl enable --now run-bugnet\x2dhost-jail.mount`) {
 		t.Errorf("the dry run does not mount the jail tmpfs:\n%s", out)
 	}
+	// R37, the relay's folder is its group's alone, made once the user exists
+	ls := lines(out)
+	relay := "+ install -d -m 0750 -o root -g bnrelay /var/lib/bugnet-host/relay"
+	if !has(ls, relay) || index(ls, relay) < index(ls, "+ useradd --system --user-group "+
+		"--no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin bnrelay") {
+		t.Errorf("the dry run does not make the relay's folder after its user:\n%s", out)
+	}
 
 	if out, err := script(t, fixture(t, nil), nil, "setup-host.sh", "--dry-run", "--pool"); err ==
 		nil || !strings.Contains(out, "/opt/bugnet/host/current/bugnet-hostctl") {
 		t.Errorf("--pool without the daemon passed (%v):\n%s", err, out)
 	}
 	hostctl := "opt/bugnet/host/current/bugnet-hostctl"
-	shipped := fixture(t, map[string]string{hostctl: "#!/bin/sh\n"})
-	out = dryRun(t, shipped, nil, "--pool")
-	if !has(lines(out), "+ /opt/bugnet/host/current/bugnet-hostctl pool init") {
-		t.Errorf("--pool does not run pool init from current:\n%s", out)
-	}
 	made := fixture(t, map[string]string{hostctl: "#!/bin/sh\n",
 		"var/lib/bugnet-host/thin.json": "{}\n"})
 	if out = dryRun(t, made, nil, "--pool"); strings.Contains(out, "pool init") {
@@ -785,6 +798,21 @@ func TestUdevKeepsOffThinDevices(t *testing.T) {
 		`OPTIONS:="nowatch"`} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("56-bugnet-thin.rules lacks %s", want)
+		}
+	}
+	// The pool's partitions are never probed and keep a link of their own (R36, Task 11)
+	var part string
+	for _, l := range strings.Split(joined, "\n") {
+		if strings.Contains(l, `ENV{PARTNAME}`) {
+			part = l
+		}
+	}
+	for _, want := range []string{`ENV{DEVTYPE}=="partition"`,
+		`ENV{PARTNAME}=="bugnet-thin-meta|bugnet-thin-data"`,
+		`ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1"`, `OPTIONS:="nowatch"`,
+		`SYMLINK+="disk/by-id/$env{PARTNAME}"`} {
+		if !strings.Contains(part, want) {
+			t.Errorf("the rule for the pool's partitions lacks %s:\n%s", want, part)
 		}
 	}
 	const path = "/etc/udev/rules.d/56-bugnet-thin.rules"
@@ -1335,5 +1363,607 @@ func TestWatchdogDriverLoadsAtBoot(t *testing.T) {
 	if got = afterWrite(out, unit); strings.Contains(out, "+ modprobe sp5100_tco") ||
 		!has(lines(got), "ExecStart=/sbin/modprobe iTCO_wdt") {
 		t.Errorf("an earlier pick is not kept:\n%s", out)
+	}
+}
+
+// poolDisk is the disk the installer left, with one empty ext4 partition mounted on /sdb
+var poolDisk = map[string]string{
+	"lsblk": `echo "/dev/sdb disk "; echo "/dev/sdb1 part "; echo "/dev/sdb2 part /sdb"`,
+}
+
+func TestPoolLaysOutTheDisk(t *testing.T) {
+	const (
+		hostctl = "opt/bugnet/host/current/bugnet-hostctl"
+		meta    = "/dev/disk/by-id/bugnet-thin-meta"
+		data    = "/dev/disk/by-id/bugnet-thin-data"
+		fstab   = "UUID=a / ext4 defaults 0 1\n" +
+			"/dev/disk/by-uuid/f63c /sdb ext4 defaults 0 1\n"
+	)
+	blank := map[string]string{hostctl: "#!/bin/sh\n", "sdb/lost+found/": "", "etc/fstab": fstab}
+	out := dryRun(t, fixture(t, blank), poolDisk, "--pool")
+	inOrder(t, out, `^\+ write /etc/udev/rules\.d/56-bugnet-thin\.rules `,
+		`^\+ umount /sdb$`, `^\+ write /etc/fstab `,
+		`^\+ wipefs -a /dev/sdb2 /dev/sdb1 /dev/sdb$`, `^\+ sgdisk --zap-all /dev/sdb$`,
+		`^\+ sgdisk -n 1:1MiB:\+1GiB -t 1:8300 -c 1:bugnet-thin-meta -n 2:0:-1M -t 2:8300 `+
+			`-c 2:bugnet-thin-data /dev/sdb$`,
+		`^\+ udevadm settle$`, `^\+ wipefs -a `+meta+` `+data+`$`,
+		`^\+ /opt/bugnet/host/current/bugnet-hostctl pool init --meta `+meta+` --data `+
+			data+`$`)
+	if got := afterWrite(out, "/etc/fstab"); strings.Contains(got, "/sdb") ||
+		!strings.Contains(got, "UUID=a /") {
+		t.Errorf("/etc/fstab still mounts /sdb or lost the root line:\n%s", got)
+	}
+
+	// A disk laid out before keeps its partitions, which get a fresh pool
+	laid := with(blank, map[string]string{strings.TrimPrefix(meta, "/"): "",
+		strings.TrimPrefix(data, "/"): ""})
+	out = dryRun(t, fixture(t, laid), poolDisk, "--pool")
+	if strings.Contains(out, "sgdisk") || strings.Contains(out, "umount") ||
+		!has(lines(out), "+ /opt/bugnet/host/current/bugnet-hostctl pool init --meta "+meta+
+			" --data "+data) {
+		t.Errorf("a laid out disk is wiped again or gets no pool:\n%s", out)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		lsblk string
+		want  string
+	}{
+		{"a file on /sdb", with(blank, map[string]string{"sdb/keep.txt": "x"}), poolDisk["lsblk"],
+			"keep.txt"},
+		{"the root disk", blank, `echo "/dev/sdb disk "; echo "/dev/sdb1 part /"`, "/dev/sdb1"},
+		{"swap", blank, `echo "/dev/sdb disk "; echo "/dev/sdb1 part [SWAP]"`, "swap"},
+		{"an LVM volume", blank, `echo "/dev/sdb disk "; echo "/dev/sdb1 part "; ` +
+			`echo "/dev/mapper/vg-x lvm "`, "lvm"},
+	} {
+		out, err := script(t, fixture(t, tc.files), map[string]string{"lsblk": tc.lsblk},
+			"setup-host.sh", "--dry-run", "--pool")
+		if err == nil || !strings.Contains(out, tc.want) || strings.Contains(out, "+ sgdisk") {
+			t.Errorf("%s: --pool passed (%v) or wiped:\n%s", tc.name, err, out)
+		}
+	}
+}
+
+// inOrder fails unless each pattern matches a line of out, each after the one before
+func inOrder(t *testing.T, out string, pats ...string) {
+	t.Helper()
+	ls := strings.Split(out, "\n")
+	at := -1
+	for _, p := range pats {
+		re := regexp.MustCompile(p)
+		found := -1
+		for i := at + 1; i < len(ls); i++ {
+			if re.MatchString(ls[i]) {
+				found = i
+				break
+			}
+		}
+		if found < 0 {
+			t.Errorf("no line matches %q after line %d:\n%s", p, at+1, out)
+			return
+		}
+		at = found
+	}
+}
+
+func TestCheckHostDaemonItems(t *testing.T) {
+	units := `log; case "$1" in is-enabled|is-active) exit 0;; esac; exit 0`
+	routes := `case "$*" in "route show type blackhole 10.12.0.0/16") ` +
+		`echo "blackhole 10.12.0.0/16";; esac; exit 0`
+	shipped := map[string]string{"opt/bugnet/host/current/": "",
+		"var/lib/bugnet-host/images/": "", "sys/fs/cgroup/bugnet-host-helpers/": ""}
+
+	out, err := checkHost(t, fixture(t, nil), nil, "units", "daemon-dirs", "blackhole")
+	for _, it := range []string{"units", "daemon-dirs", "blackhole"} {
+		if err != nil || !strings.Contains(out, "skip "+it+": ") {
+			t.Errorf("%s does not skip before the first ship (%v):\n%s", it, err, out)
+		}
+	}
+	out, err = checkHost(t, fixture(t, shipped), map[string]string{"systemctl": units,
+		"ip": routes}, "units", "blackhole")
+	if err != nil || !strings.Contains(out, "ok units") || !strings.Contains(out, "ok blackhole") {
+		t.Errorf("a shipped host does not read ok (%v):\n%s", err, out)
+	}
+	// R54, each of the three timers must be enabled and active
+	for _, timer := range []string{"bugnet-host-window.timer", "bugnet-host-ping.timer",
+		"bugnet-host-fcwatch.timer"} {
+		off := `log; [ "$2" = ` + timer + ` ] || [ "$3" = ` + timer + ` ] && exit 3; exit 0`
+		out, err = checkHost(t, fixture(t, shipped), map[string]string{"systemctl": off},
+			"units")
+		if err == nil || !strings.Contains(out, "fail units: ") || !strings.Contains(out, timer) {
+			t.Errorf("units passed with %s off (%v):\n%s", timer, err, out)
+		}
+	}
+	out, err = checkHost(t, fixture(t, shipped), map[string]string{"ip": `exit 0`}, "blackhole")
+	if err == nil || !strings.Contains(out, "fail blackhole: ") {
+		t.Errorf("blackhole passed with no route (%v):\n%s", err, out)
+	}
+	for _, gone := range []string{"var/lib/bugnet-host/images/",
+		"sys/fs/cgroup/bugnet-host-helpers/"} {
+		files := with(shipped, nil)
+		delete(files, gone)
+		out, err = checkHost(t, fixture(t, files), nil, "daemon-dirs")
+		if err == nil || !strings.Contains(out, "fail daemon-dirs: ") ||
+			!strings.Contains(out, strings.TrimSuffix(gone, "/")) {
+			t.Errorf("daemon-dirs passed with %s missing (%v):\n%s", gone, err, out)
+		}
+	}
+	// R54 and R37, check-host knows every unit ship-host installs and the relay's folder
+	src := read(t, "check-host.sh")
+	for _, u := range []string{"bugnet-host-window.service", "bugnet-host-window.timer",
+		"bugnet-host-ping.service", "bugnet-host-ping.timer", "bugnet-host-fcwatch.service",
+		"bugnet-host-fcwatch.timer", `"$state/relay 750 root:bnrelay"`,
+		`"$root$state/images"`, `!= '711 root:root'`} {
+		if !strings.Contains(src, u) {
+			t.Errorf("check-host.sh does not check %s", u)
+		}
+	}
+}
+
+// The releases of the ship-host.sh tests, one before the running one, the running one, a new one
+const (
+	prevRelease = "20261130-0900-0000000"
+	oldRelease  = "20261201-1200-0000001"
+	newRelease  = "20261207-0300-0000002"
+)
+
+// shipStubs run ssh's command here as root would, and keep a ship's builds and copies out
+var shipStubs = map[string]string{
+	"ssh":  `log; eval "cmd=\${$#}"; exec sh -c "$cmd"`,
+	"sudo": `[ "$1" = -n ] && shift; exec "$@"`,
+	"systemctl": `log; case "$1" in is-enabled) echo disabled; exit 1;; is-active) exit 0;; ` +
+		`esac; exit 0`,
+}
+
+// copyTree copies a folder's files but its Go tests
+func copyTree(t *testing.T, from, to string) {
+	t.Helper()
+	ents, err := os.ReadDir(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		src, dst := filepath.Join(from, e.Name()), filepath.Join(to, e.Name())
+		if e.IsDir() {
+			copyTree(t, src, dst)
+			continue
+		}
+		if strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(to, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		info, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, b, info.Mode().Perm()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func gitIn(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t",
+		"-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}, args...)...)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, b)
+	}
+}
+
+// pinHostToml gives the identities that call over TCP a certificate pin each
+func pinHostToml(src string) string {
+	var out []string
+	name := ""
+	for _, l := range strings.Split(src, "\n") {
+		if v, ok := strings.CutPrefix(l, "name = "); ok {
+			name = strings.Trim(v, `"`)
+		}
+		if l == `cert_sha256 = ""` && name != "lab" {
+			l = fmt.Sprintf(`cert_sha256 = "%064x"`, len(name))
+		}
+		out = append(out, l)
+	}
+	return strings.Join(out, "\n")
+}
+
+// shipRepo makes a router checkout on deploy/prod with its proto and run beside it, all clean
+func shipRepo(t *testing.T, pinned bool) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	base := t.TempDir()
+	router := filepath.Join(base, "router")
+	copyTree(t, ".", filepath.Join(router, "deploy/host"))
+	toml := read(t, "host.toml")
+	if pinned {
+		toml = pinHostToml(toml)
+	}
+	tag := regexp.MustCompile(`(?m)^KERNEL_TAG=(.+)$`).FindStringSubmatch(read(t, "pins.conf"))
+	for name, body := range map[string]string{
+		"deploy/host/host.toml":              toml,
+		"deploy/vps/config/mining-pools.txt": read(t, "../vps/config/mining-pools.txt"),
+		"deploy/kernel/builds/" + tag[1] + ".json": read(t,
+			"../kernel/builds/"+tag[1]+".json"),
+		"host/go.mod": "module github.com/bugnet-sh/bugnet-router/host\n",
+	} {
+		p := filepath.Join(router, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dir := range []string{router, filepath.Join(base, "proto"),
+		filepath.Join(base, "run")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, dir, "init", "-q", "-b", "deploy/prod")
+		gitIn(t, dir, "add", "-A")
+		gitIn(t, dir, "commit", "-q", "-m", "init")
+	}
+	return router
+}
+
+// shipHost is a server whose core runs oldRelease, with its keys, relay pair and host.env
+// A file of extra whose content is - is removed
+func shipHost(t *testing.T, extra map[string]string) string {
+	t.Helper()
+	rel := "opt/bugnet/host/" + oldRelease + "/"
+	files := map[string]string{
+		rel + "bugnet-hostctl":                         "#!/bin/sh\n",
+		rel + "deploy/host/pins.conf":                  "FC_VERSION=v1.18.0\n",
+		"var/lib/bugnet-host/keys/host-ca.pem":         "x\n",
+		"var/lib/bugnet-host/keys/host-server.pem":     "x\n",
+		"var/lib/bugnet-host/keys/host-server-key.pem": "x\n",
+		"var/lib/bugnet-host/relay/gate.pem":           "x\n",
+		"var/lib/bugnet-host/vms/":                     "",
+		"var/lib/bugnet-host/fc-shipped":               "1.18.0\n",
+		"etc/bugnet-host/host.env": "BUGNET_HOST_PING_URL=https://ping.example/ok\n" +
+			"BUGNET_HOST_FAIL_URL=https://ping.example/fail\n",
+	}
+	root := fixture(t, with(files, extra))
+	for f, v := range extra {
+		if v == "-" {
+			if err := os.Remove(filepath.Join(root, f)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.Symlink(oldRelease, filepath.Join(root, "opt/bugnet/host/current")); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// ship runs a router checkout's ship-host.sh against the server root through the ssh stub
+func ship(t *testing.T, router, root string, over map[string]string, args ...string) (string,
+	error) {
+	t.Helper()
+	env := map[string]string{"env:BUGNET_HOST_SSH": "tester@self-host",
+		"env:BUGNET_HOST_CACHE": t.TempDir()}
+	return script(t, root, with(shipStubs, env, over),
+		append([]string{filepath.Join(router, "deploy/host/ship-host.sh")}, args...)...)
+}
+
+func shipDry(t *testing.T, router, root string, over map[string]string, args ...string) string {
+	t.Helper()
+	out, err := ship(t, router, root, over, append([]string{"--dry-run"}, args...)...)
+	if err != nil {
+		t.Fatalf("ship-host.sh --dry-run %v: %v\n%s", args, err, out)
+	}
+	return out
+}
+
+func TestShipHostDryRunOrder(t *testing.T) {
+	router := shipRepo(t, true)
+	out := shipDry(t, router, shipHost(t, nil), nil, "--version", newRelease)
+	rel := "/opt/bugnet/host/" + newRelease
+	inOrder(t, out,
+		// R36, the daemon is built without cgo, which its seccomp filter needs
+		`^\+ env GOWORK=off GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -C `+
+			regexp.QuoteMeta(router)+`/host -trimpath -o <stage>/ \./cmd/bugnet-host `+
+			`\./cmd/bugnet-hostctl$`,
+		`^\+ write <stage>/SHA256SUMS, bugnet-host bugnet-hostctl firecracker jailer vmlinux$`,
+		`^\+ tar -C <stage> -cf - \. \| ssh tester@self-host`,
+		`^\+ install -d -m 0755 -o root -g root `+rel+`$`,
+		// R36, bugnet-host is executable by others, so its memory copier runs as nobody
+		`^\+ install -m 0755 -o root -g root <stage>/bugnet-host <stage>/bugnet-hostctl `+
+			`<stage>/firecracker <stage>/jailer `+rel+`/$`,
+		`^\+ cd `+rel+` && sha256sum --strict --quiet -c SHA256SUMS$`,
+		`^\+ ln -sfn `+newRelease+` /opt/bugnet/host/current\.new$`,
+		`^\+ mv -T /opt/bugnet/host/current\.new /opt/bugnet/host/current$`,
+		`^\+ /opt/bugnet/host/`+oldRelease+`/bugnet-hostctl cordon --reason ship-host$`,
+		`^\+ wait up to 60 s while a record in /var/lib/bugnet-host/vms reads creating$`,
+		`^\+ systemctl restart bugnet-host\.service bugnet-host-relay\.service `+
+			`bugnet-host-logs\.service$`,
+		`^\+ wait up to [0-9]+ s for /opt/bugnet/host/current/bugnet-hostctl status to read ok$`,
+		`^\+ /opt/bugnet/host/current/bugnet-hostctl uncordon$`)
+	ls := lines(out)
+	for _, want := range []string{
+		"+ ln -sfn " + oldRelease + " /opt/bugnet/host/previous.new",
+		// R36, bnlogs reads host.toml through the group bugnet-host
+		"+ install -m 0640 -o root -g bugnet-host " + rel + "/deploy/host/host.toml " +
+			"/etc/bugnet-host/host.toml",
+		// R36 and S4, the mining list beside check-host.sh is the one the slots read
+		"+ install -m 0644 -o root -g root " + rel + "/deploy/vps/config/mining-pools.txt " +
+			"/etc/bugnet-host/mining-pools.txt",
+		"+ systemctl daemon-reload",
+		// R54, the window, heartbeat and release check timers run
+		"+ systemctl enable --now bugnet-host-window.timer bugnet-host-ping.timer " +
+			"bugnet-host-fcwatch.timer",
+	} {
+		if !has(ls, want) {
+			t.Errorf("the dry run lacks %q:\n%s", want, out)
+		}
+	}
+	// R54 and S30, every service, socket and timer is installed, the mounts stay setup-host's
+	for _, u := range []string{"bugnet-host.service", "bugnet-host-relay.socket",
+		"bugnet-host-relay.service", "bugnet-host-logs.service", "bugnet-host-window.service",
+		"bugnet-host-window.timer", "bugnet-host-ping.service", "bugnet-host-ping.timer",
+		"bugnet-host-fcwatch.service", "bugnet-host-fcwatch.timer"} {
+		if !has(ls, "+ install -m 0644 -o root -g root "+rel+"/deploy/host/systemd/"+u+
+			" /etc/systemd/system/"+u) {
+			t.Errorf("the dry run does not install %s:\n%s", u, out)
+		}
+	}
+	if strings.Contains(out, ".mount") || strings.Contains(out, "setup-host.sh --pool") ||
+		strings.Contains(out, "enable --now bugnet-host.service") {
+		t.Errorf("a ship touches the mounts, the pool or the core's enablement:\n%s", out)
+	}
+	if index(ls, "+ systemctl daemon-reload") > index(ls,
+		"+ systemctl restart bugnet-host.service bugnet-host-relay.service "+
+			"bugnet-host-logs.service") {
+		t.Errorf("the units are reloaded after the restart:\n%s", out)
+	}
+}
+
+func TestShipHostRollback(t *testing.T) {
+	prev := "opt/bugnet/host/" + prevRelease + "/"
+	root := shipHost(t, map[string]string{
+		prev + "SHA256SUMS":                                         "",
+		prev + "bugnet-hostctl":                                     "#!/bin/sh\n",
+		prev + "deploy/host/pins.conf":                              "FC_VERSION=v1.17.0\n",
+		prev + "deploy/host/host.toml":                              "",
+		prev + "deploy/host/systemd/bugnet-host.service":            "",
+		prev + "deploy/host/systemd/run-bugnet\\x2dhost-jail.mount": "",
+		prev + "deploy/vps/config/mining-pools.txt":                 "",
+	})
+	if err := os.Symlink(prevRelease, filepath.Join(root, "opt/bugnet/host/previous")); err !=
+		nil {
+		t.Fatal(err)
+	}
+	// a rollback ships nothing from here, so it needs no clean tree
+	router := shipRepo(t, true)
+	if err := os.WriteFile(filepath.Join(router, "README.md"), []byte("dirty\n"),
+		0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := shipDry(t, router, root, nil, "--rollback")
+	rel := "/opt/bugnet/host/" + prevRelease
+	inOrder(t, out,
+		`^\+ cd `+rel+` && sha256sum --strict --quiet -c SHA256SUMS$`,
+		`^\+ ln -sfn `+prevRelease+` /opt/bugnet/host/current\.new$`,
+		`^\+ mv -T /opt/bugnet/host/current\.new /opt/bugnet/host/current$`,
+		`^\+ install -m 0640 -o root -g bugnet-host `+rel+`/deploy/host/host\.toml `+
+			`/etc/bugnet-host/host\.toml$`,
+		`^\+ install -m 0644 -o root -g root `+rel+`/deploy/host/systemd/bugnet-host\.service `+
+			`/etc/systemd/system/bugnet-host\.service$`,
+		`^\+ /opt/bugnet/host/`+oldRelease+`/bugnet-hostctl cordon --reason ship-host$`,
+		`^\+ wait up to 60 s while a record in /var/lib/bugnet-host/vms reads creating$`,
+		`^\+ systemctl restart bugnet-host\.service bugnet-host-relay\.service `+
+			`bugnet-host-logs\.service$`,
+		`^\+ write /var/lib/bugnet-host/fc-shipped \(0644 root:root\)$`, `^  \| 1\.17\.0$`,
+		`^\+ wait up to [0-9]+ s for /opt/bugnet/host/current/bugnet-hostctl status to read ok$`,
+		`^\+ /opt/bugnet/host/current/bugnet-hostctl uncordon$`)
+	if !has(lines(out), "+ ln -sfn "+oldRelease+" /opt/bugnet/host/previous.new") {
+		t.Errorf("a rollback does not keep the version it leaves as previous:\n%s", out)
+	}
+	for _, not := range []string{"go build", "+ tar ", ".mount"} {
+		if strings.Contains(out, not) {
+			t.Errorf("a rollback runs %q:\n%s", not, out)
+		}
+	}
+	// the version it leaves ran Firecracker 1.18.0, so its templates go not ready (R65)
+	if !strings.Contains(out, "every template of every image version goes not ready") {
+		t.Errorf("a rollback to Firecracker 1.17.0 does not warn:\n%s", out)
+	}
+
+	out, err := ship(t, router, shipHost(t, nil), nil, "--dry-run", "--rollback")
+	if err == nil || !strings.Contains(out, "no previous version") {
+		t.Errorf("a rollback with no previous version passed (%v):\n%s", err, out)
+	}
+}
+
+func TestShipHostRefusesDirtyTree(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, want string
+		args             []string
+		tracked          bool
+	}{
+		{"a changed host.toml", "deploy/host/host.toml", "uncommitted", nil, true},
+		{"a new Go file", "host/extra.go", "untracked", nil, false},
+		{"a new unit", "deploy/host/systemd/extra.service", "untracked", nil, false},
+		{"a changed proto", "../proto/README.md", "proto", nil, true},
+		{"a changed run", "../run/README.md", "run", nil, true},
+	} {
+		router := shipRepo(t, true)
+		p := filepath.Join(router, tc.file)
+		if err := os.WriteFile(p, []byte("changed\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, err := ship(t, router, shipHost(t, nil), nil, "--dry-run")
+		if err == nil || !strings.Contains(out, tc.want) || strings.Contains(out, "+ tar ") ||
+			strings.Contains(out, "+ install ") {
+			t.Errorf("%s: the ship went on (%v):\n%s", tc.name, err, out)
+		}
+	}
+
+	// production ships from deploy/prod, another branch only with --allow-branch
+	router := shipRepo(t, true)
+	gitIn(t, router, "checkout", "-q", "-b", "feat/x")
+	out, err := ship(t, router, shipHost(t, nil), nil, "--dry-run")
+	if err == nil || !strings.Contains(out, "deploy/prod") || strings.Contains(out, "+ tar ") {
+		t.Errorf("a ship from feat/x went on (%v):\n%s", err, out)
+	}
+	out = shipDry(t, router, shipHost(t, nil), nil, "--allow-branch")
+	if !strings.Contains(out, "WARNING") || !strings.Contains(out, "+ tar ") {
+		t.Errorf("--allow-branch does not ship with a warning:\n%s", out)
+	}
+
+	// S13, a core with an identity unpinned serves no TCP, so that ship is refused
+	out, err = ship(t, shipRepo(t, false), shipHost(t, nil), nil, "--dry-run")
+	if err == nil || !strings.Contains(out, "self-client") ||
+		!strings.Contains(out, "dev-client") || strings.Contains(out, "+ tar ") {
+		t.Errorf("a ship with unpinned identities went on (%v):\n%s", err, out)
+	}
+}
+
+// firstFiles are what the Mac holds for a first ship, the server pair, host.env lines, relay pair
+func firstFiles(t *testing.T) (keys, env, relay string) {
+	t.Helper()
+	dir := t.TempDir()
+	keys, relay = filepath.Join(dir, "server"), filepath.Join(dir, "relay")
+	for name, body := range map[string]string{
+		"server/host-ca.pem": "x\n", "server/host-server.pem": "x\n",
+		"server/host-server-key.pem": "secret-key\n",
+		"relay/fullchain.pem":        "x\n", "relay/key.pem": "secret-relay-key\n",
+		"host.env": "# heartbeat\nBUGNET_HOST_PING_URL=https://ping.example/secret-ok\n" +
+			"BUGNET_HOST_FAIL_URL=https://ping.example/secret-fail\n",
+	} {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return keys, filepath.Join(dir, "host.env"), relay
+}
+
+func TestShipHostFirst(t *testing.T) {
+	router := shipRepo(t, true)
+	keys, env, relay := firstFiles(t)
+	fresh := map[string]string{"var/lib/bugnet-host/relay/": "", "var/lib/bugnet-host/keys/": "",
+		"etc/bugnet-host/": ""}
+	inactive := map[string]string{"systemctl": freshHost["systemctl"]}
+	out := shipDry(t, router, fixture(t, fresh), inactive, "--first", "--version", newRelease,
+		"--keys", keys, "--env", env, "--relay", relay)
+	rel := "/opt/bugnet/host/" + newRelease
+	inOrder(t, out,
+		`^\+ tar -C <stage> -cf - \. \| ssh tester@self-host`,
+		`^\+ cd `+rel+` && sha256sum --strict --quiet -c SHA256SUMS$`,
+		`^\+ mv -T /opt/bugnet/host/current\.new /opt/bugnet/host/current$`,
+		`^\+ install -m 0600 -o root -g root <stage>/keys/host-server-key\.pem `+
+			`/var/lib/bugnet-host/keys/$`,
+		`^\+ write /etc/bugnet-host/host\.env \(0600 root:root\), the lines `+
+			`BUGNET_HOST_PING_URL BUGNET_HOST_FAIL_URL, values not shown$`,
+		`^\+ bash `+rel+`/deploy/host/setup-host\.sh --pool$`,
+		`^\+ systemctl enable --now bugnet-host\.service bugnet-host-relay\.socket `+
+			`bugnet-host-relay\.service bugnet-host-logs\.service$`,
+		`^\+ systemctl enable --now bugnet-host-window\.timer bugnet-host-ping\.timer `+
+			`bugnet-host-fcwatch\.timer$`,
+		// R54, the release check runs once, so its line never holds the first status
+		`^\+ /opt/bugnet/host/current/bugnet-hostctl fc-watch$`,
+		`^\+ write /var/lib/bugnet-host/fc-shipped \(0644 root:root\)$`,
+		`^\+ /opt/bugnet/host/current/bugnet-hostctl certs put `,
+		`^\+ wait up to [0-9]+ s for /opt/bugnet/host/current/bugnet-hostctl status to read ok$`)
+	for _, not := range []string{"cordon", "previous.new", "secret"} {
+		if strings.Contains(out, not) {
+			t.Errorf("the first ship's dry run shows %q:\n%s", not, out)
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		root  map[string]string
+		args  []string
+		want  string
+		setup func(t *testing.T) string
+	}{
+		{"a shipped host", nil, []string{"--keys", keys, "--env", env, "--relay", relay},
+			"already", func(t *testing.T) string { return shipHost(t, nil) }},
+		{"no host.env lines", fresh, []string{"--keys", keys, "--relay", relay},
+			"BUGNET_HOST_PING_URL", nil},
+		{"no server pair", fresh, []string{"--env", env, "--relay", relay},
+			"host-server.pem", nil},
+		{"no relay pair", fresh, []string{"--keys", keys, "--env", env}, "--relay", nil},
+	} {
+		root := ""
+		if tc.setup != nil {
+			root = tc.setup(t)
+		} else {
+			root = fixture(t, tc.root)
+		}
+		out, err := ship(t, router, root, inactive,
+			append([]string{"--dry-run", "--first"}, tc.args...)...)
+		if err == nil || !strings.Contains(out, tc.want) || strings.Contains(out, "+ tar ") {
+			t.Errorf("%s: the first ship went on (%v):\n%s", tc.name, err, out)
+		}
+	}
+
+	// host.env takes the heartbeat and image token lines alone, and never shows a value
+	bad := filepath.Join(t.TempDir(), "host.env")
+	if err := os.WriteFile(bad, []byte("BUGNET_HOST_PING_URL=https://a/secret-x\n"+
+		"AWS_SECRET=secret-y\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := ship(t, router, fixture(t, fresh), inactive, "--dry-run", "--first",
+		"--keys", keys, "--env", bad, "--relay", relay)
+	if err == nil || !strings.Contains(out, "AWS_SECRET") || strings.Contains(out, "secret-") {
+		t.Errorf("a host.env line outside the list passed or showed a value (%v):\n%s", err, out)
+	}
+}
+
+func TestShipHostRecordsFC(t *testing.T) {
+	router := shipRepo(t, true)
+	root := shipHost(t, map[string]string{"var/lib/bugnet-host/fc-shipped": "-"})
+	out := shipDry(t, router, root, nil, "--version", newRelease)
+	// R54, fc-shipped follows the restart, so the old core never sees a version it does not run
+	inOrder(t, out,
+		`^\+ systemctl restart bugnet-host\.service bugnet-host-relay\.service `+
+			`bugnet-host-logs\.service$`,
+		`^\+ write /var/lib/bugnet-host/fc-shipped \(0644 root:root\)$`, `^  \| 1\.18\.0$`,
+		`^\+ wait up to [0-9]+ s for /opt/bugnet/host/current/bugnet-hostctl status to read ok$`)
+}
+
+func TestShipHostFirecrackerChange(t *testing.T) {
+	router := shipRepo(t, true)
+	const warn = "every template of every image version goes not ready"
+	root := shipHost(t, map[string]string{"var/lib/bugnet-host/fc-shipped": "1.17.0\n"})
+	out := shipDry(t, router, root, nil, "--version", newRelease)
+	ls := lines(out)
+	at := -1
+	for i, l := range ls {
+		if strings.Contains(l, warn) {
+			at = i
+			break
+		}
+	}
+	// R65, the line comes before the ship changes anything and names the steps
+	if at < 0 || at > index(ls, "+ install -d -m 0755 -o root -g root /opt/bugnet/host/"+
+		newRelease) || !strings.Contains(out, "1.17.0") ||
+		!strings.Contains(out, "scripts/image.sh build self") ||
+		!strings.Contains(out, "[images] accept") {
+		t.Errorf("a Firecracker change does not warn first with the steps:\n%s", out)
+	}
+	root = shipHost(t, map[string]string{
+		"var/lib/bugnet-host/fc-shipped": "Firecracker v1.18.0 \n"})
+	if out = shipDry(t, router, root, nil); strings.Contains(out, warn) {
+		t.Errorf("the same Firecracker, padded, warns:\n%s", out)
 	}
 }
