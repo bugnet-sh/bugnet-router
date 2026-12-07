@@ -10,6 +10,7 @@
 #   honest         a 2x2's detector inputs through a load test, pip, npm, a git clone, a crawler
 #   counters       the cost of the core's counter reads at the lab VMs alive now
 #   helper         the cost of one agent call, the helper's start included
+#   overhead       per size, host memory past the guest's own once the guest fills its memory
 #   clean          destroys every lab VM and writes no results file
 #
 # Every VM is a lab VM bugnet-hostctl lab makes, never raw Firecracker (spec 3.12)
@@ -21,7 +22,8 @@
 set -euo pipefail
 
 usage="usage: lab-measure.sh <mode> [--out DIR] [--version V] [--size S] [--max N] [--keep]
-       modes template-size, touched, density-s, density-c, honest, counters, helper, clean"
+       modes template-size, touched, density-s, density-c, honest, counters, helper, overhead,
+       clean"
 hostctl=${BUGNET_HOSTCTL:-/opt/bugnet/host/current/bugnet-hostctl}
 etc=/etc/bugnet-host
 state=/var/lib/bugnet-host
@@ -579,6 +581,63 @@ mode_helper() {
 		--argjson h1 "$h1" --argjson c0 "$c0" --argjson c1 "$c1" --argjson peak "$peak")"
 }
 
+# mode_overhead fills a guest's memory with its own pages and then its page cache (LR dirty)
+mode_overhead() {
+	local rows='[]' s id d gmib touch fill rc oom0 oom1 sizes st
+	if [[ -n $only_size ]]; then
+		sizes=("$only_size")
+	else
+		sizes=(canary "$small" 4x8)
+	fi
+	for s in "${sizes[@]}"; do
+		say "overhead $s"
+		if ! make_vm "$s"; then
+			rows=$(jq -c --arg s "$s" --arg e "$create_err" '. + [{size: $s, refused: $e}]' \
+				<<<"$rows")
+			continue
+		fi
+		id=$new_id
+		boot "$id"
+		d=$(cgdir "$id")
+		gmib=$("$hostctl" template list | jq -r --arg v "$version" --arg s "$s" \
+			'select(.version == $v and .size == $s) | .memory_mib')
+		touch=$((gmib - 192))
+		fill=$((gmib < 2048 ? gmib : 2048))
+		oom0=$(awk '$1 == "oom_kill" { print $2 }' "$d/memory.events")
+		rc=0
+		guest "$id" "python3 -c 'b = bytearray($touch << 20)
+for i in range(0, len(b), 4096): b[i] = 1
+print(len(b))' && dd if=/dev/zero of=/root/fill bs=1M count=$fill conv=fsync status=none &&
+			sync" >/dev/null 2>&1 || rc=$?
+		oom1=$(awk '$1 == "oom_kill" { print $2 }' "$d/memory.events" 2>/dev/null || echo gone)
+		st=$(awk '{ printf "\"%s\":%.0f,", $1, $2 }' "$d/memory.stat" 2>/dev/null | sed 's/,$//')
+		rows=$(jq -c --arg s "$s" --argjson g "$gmib" --argjson t "$touch" --argjson f "$fill" \
+			--argjson rc "$rc" --arg o0 "$oom0" --arg o1 "$oom1" \
+			--arg cur "$(cat "$d/memory.current" 2>/dev/null || echo 0)" \
+			--arg peak "$(cat "$d/memory.peak" 2>/dev/null || echo 0)" \
+			--arg max "$(cat "$d/memory.max" 2>/dev/null || echo 0)" \
+			--arg wt "$(cat "$d/waiter/memory.peak" 2>/dev/null || echo 0)" \
+			--argjson st "{${st}}" \
+			'def mib: tonumber / 1048576 * 10 | round / 10;
+			. + [{size: $s, guest_mib: $g, touched_mib: $t, fill_mib: $f, rc: $rc,
+			oom_kill: (if $o1 == "gone" then "gone" else ($o1 | tonumber) - ($o0 | tonumber) end),
+			current_mib: ($cur | mib), peak_mib: ($peak | mib), max_mib: ($max | mib),
+			past_guest_peak_mib: (($peak | mib) - $g), waiter_peak_mib: ($wt | mib),
+			kernel_mib: (($st.kernel // 0) | tostring | mib),
+			pagetables_mib: (($st.pagetables // 0) | tostring | mib),
+			sec_pagetables_mib: (($st.sec_pagetables // 0) | tostring | mib),
+			shmem_mib: (($st.shmem // 0) | tostring | mib),
+			anon_mib: (($st.anon // 0) | tostring | mib),
+			file_mib: (($st.file // 0) | tostring | mib)}]' <<<"$rows")
+		destroy "$id" || true
+	done
+	write overhead "$(jq -n --argjson r "$rows" \
+		--arg base "$(awk -F '=' '/^overhead_base_mib/ { gsub(/[ \t]/, "", $2); print $2 }' \
+		"$etc/host.toml")" \
+		--arg div "$(awk -F '=' '/^overhead_divisor/ { gsub(/[ \t]/, "", $2); print $2 }' \
+		"$etc/host.toml")" '{overhead_base_mib: $base, overhead_divisor: $div, sizes: $r}')"
+}
+
 mode_clean() {
 	local id n=0
 	while IFS= read -r id; do
@@ -610,7 +669,7 @@ while [[ $# -gt 0 ]]; do
 	shift
 done
 case $mode in
-template-size | touched | density-s | density-c | honest | counters | helper | clean) ;;
+template-size | touched | density-s | density-c | honest | counters | helper | overhead | clean) ;;
 *)
 	printf '%s\n' "$usage" >&2
 	exit 2
@@ -628,5 +687,6 @@ density-c) mode_density false density-c ;;
 honest) mode_honest ;;
 counters) mode_counters ;;
 helper) mode_helper ;;
+overhead) mode_overhead ;;
 clean) mode_clean ;;
 esac
