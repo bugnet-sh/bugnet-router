@@ -141,8 +141,8 @@ all_pps = 60000
 device = "sdb"
 read_bps = 50000000
 write_bps = 50000000
-read_iops = 200
-write_iops = 200
+read_iops = 4000
+write_iops = 4000
 weight = 100
 
 # The network abuse detector (spec 3.13), each fires when its count passes the value
