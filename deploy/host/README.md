@@ -4,16 +4,20 @@ The scripts, settings and units of Bugnet's own sandbox server, 62.210.129.131, 
 `bugnet-host` daemon (spec 3.12 and 8). Every setting goes through git and a ship; nothing is
 edited by hand on the server.
 
-| File | What it does |
-| --- | --- |
-| `setup-host.sh` | Sets the host up: kernel, swap, clock, firewall, sysctls, users, folders, units, udev. `--pool` makes the thin pool once (below). Safe to run again |
-| `check-host.sh` | Reads back every item `setup-host.sh` and a ship make, one `ok`, `skip` or `fail` line each |
-| `ship-host.sh` | Ships the daemon, rolls it back, or makes the first ship (below) |
-| `host.toml` | The daemon's settings, installed as `/etc/bugnet-host/host.toml` |
-| `pins.conf` | The SHA-256 pins of Firecracker, the jailer and the guest kernel, read by `ship-host.sh` and `host/scripts/host-test.sh` |
-| `systemd/` | The core, relay, log drain, patch window, heartbeat and release check units, and the jail tmpfs |
-| `bugnet_host.nft`, `sysctl.conf`, `56-bugnet-thin.rules` | The host table, kernel settings and udev rule `setup-host.sh` installs |
-| `host_test.go`, `units_test.go` | Dry-run tests of the three scripts and the units, `GOWORK=off go test ./deploy/host/` |
+- `setup-host.sh` sets the host up: kernel, swap, clock, firewall, sysctls, users, folders,
+  units, udev. `--pool` makes the thin pool once (below). It is safe to run again.
+- `check-host.sh` reads back every item `setup-host.sh` and a ship make, one `ok`, `skip` or
+  `fail` line each.
+- `ship-host.sh` ships the daemon, rolls it back, or makes the first ship (below).
+- `host.toml` holds the daemon's settings, installed as `/etc/bugnet-host/host.toml`.
+- `pins.conf` holds the SHA-256 pins of Firecracker, the jailer and the guest kernel, read by
+  `ship-host.sh` and `host/scripts/host-test.sh`.
+- `systemd/` holds the core, relay, log drain, patch window, heartbeat and release check units,
+  and the jail tmpfs.
+- `bugnet_host.nft`, `sysctl.conf` and `56-bugnet-thin.rules` are the host table, the kernel
+  settings and the udev rule `setup-host.sh` installs.
+- `host_test.go` and `units_test.go` are dry-run tests of the three scripts and the units:
+  `GOWORK=off go test ./deploy/host/`.
 
 ## On the server
 
@@ -24,8 +28,9 @@ edited by hand on the server.
 /etc/bugnet-host/host.toml    settings, 0640 root:bugnet-host so the log drain reads it
 /etc/bugnet-host/host.env     secrets only, 0600 root:root
 /etc/bugnet-host/mining-pools.txt   the ranges each slot drops
-/var/lib/bugnet-host/         records, images, templates, keys/ (0700), relay/ (0750 root:bnrelay),
-                              fc-shipped, release/fc-release.json
+/var/lib/bugnet-host/         records, images, templates, keys/ (0700),
+                              relay/ (0750 root:bnrelay), fc-shipped, release/fc-release.json
+/var/log/bugnet-ship-host.log every line of each ship's server half, 0600 root
 ```
 
 Each release keeps its own `deploy/host` and `deploy/vps/config/mining-pools.txt`, so
@@ -37,7 +42,8 @@ Each release keeps its own `deploy/host` and `deploy/vps/config/mining-pools.txt
    (`deploy/host` and `deploy/vps/config` side by side), then run `sudo ./setup-host.sh`. A run
    that changes the host table arms a revert timer (ruling R4): log in again over SSH and stop
    it, as the script says. Reboot once if it asks for kernel 6.8, then `sudo ./check-host.sh`
-   reads `ok` or `skip` for every item.
+   reads `ok` or `skip` for every item. `sudo ./setup-host.sh --dry-run --pool` shows what the
+   pool step of the first ship will wipe (below).
 2. On the Mac, issue the daemon's certificates with `bugnet-dev mtls init --host --out DIR`.
    Commit the `cert_sha256` it prints for `self-client` and `dev-client` into `host.toml`
    (a ship refuses an identity called over TCP with no pin, whose core would serve no TCP).
@@ -77,8 +83,11 @@ would ship (Go files, `host/`, `deploy/host/`), and a router off `deploy/prod` u
 In order, a ship:
 
 1. Checks on the server, before anything is built: `current`, the core unit, the API's keys,
-   the relay's `gate.pem`, the two heartbeat lines of `host.env`, and that the version is new.
-   It says so when the Firecracker version changes (below).
+   the relay's `gate.pem`, the two heartbeat lines of `host.env`, and that the version is new
+   (never `current`, `previous` or a name ending in `.new`). It says so when the Firecracker
+   version changes (below). It refuses while the patch window cordons the core or the core's
+   `drain_by` comes within 15 minutes: a ship's own cordon hides the window from the router,
+   and its uncordon would call the window off. Ship once the window's reboot is done.
 2. Builds `bugnet-host` and `bugnet-hostctl` for linux/amd64 with `CGO_ENABLED=0` (their
    seccomp filters assume no cgo), takes Firecracker, the jailer and the guest kernel from the
    cache `host-test.sh` fills, each checked against `pins.conf`, and the committed
@@ -90,22 +99,34 @@ In order, a ship:
    any `--keys` or `--env` given, then reloads systemd. The jail mount stays `setup-host.sh`'s,
    which remounts it when it changes.
 6. Reads the running core's problem lines and cordon, cordons it, and waits while a VM record
-   reads `creating`, at most 60 s (the router's `ready_timeout`).
-7. Restarts the core, the relay and the log drain. VMs keep running. A core forgets its
-   cordons as it restarts, so the new core is cordoned at once, with the old reason if there
-   was one.
+   reads `creating`, at most 60 s (the router's `ready_timeout`). Of the old cordon it keeps
+   the parts a restart forgets, an operator's reason and a suspected escape. The parts the core
+   sets itself (recovery, disk, host table, Firecracker, the window) it sets again on its own.
+7. Restarts the core, the relay and the log drain, and the relay's socket too when its unit
+   changed. VMs keep running. A core forgets its cordons as it restarts, so the new core is
+   cordoned at once, with the kept reason if there is one, as soon as it answers (up to
+   10 minutes while it adopts its VMs).
 8. Writes `fc-shipped` after the restart, so the old core never reads a version it does not
    run, puts a `--relay` pair through `bugnet-hostctl certs put`, and enables the patch window,
    heartbeat and release check timers.
-9. Waits up to 180 s for `bugnet-hostctl status` to read ok: an unread certificate, release
-   check or `fc-shipped` and an old Firecracker still running must be gone even when the old
-   core had them, and every other problem line must be one the old core already had. If not,
-   the core stays cordoned and the script stops with the lines.
-10. Uncordons, unless the old core was cordoned before the ship, whose cordon it keeps.
+9. Waits up to 180 s for `bugnet-hostctl status` to read ok. Every cordon part but the ship's
+   own and the kept reason holds it, so a core that cordons itself (an unread Firecracker, a
+   changed host table) fails the ship. An unread certificate, release check or `fc-shipped`
+   and an old Firecracker still running must be gone even when the old core had them, and
+   every other problem line must be one the old core already had. If not, the core stays
+   cordoned for the kept reason and `ship-host status not ok`, and the script stops with the
+   lines. A later ship or `--rollback` keeps that kept reason. A window that comes due during
+   the wait stops it at once, leaving the cordon for the window's reboot to clear.
+10. Uncordons and reads the core take creates, unless a reason was kept, whose cordon stays.
+
+The server half holds `/run/lock/bugnet-ship-host.lock`, so a second ship waits its turn, and
+writes every line to `/var/log/bugnet-ship-host.log`, so a dropped SSH session leaves the ship
+going to its end. Read that log after a drop.
 
 `--first` has no core to cordon: after step 5 it runs the release's `setup-host.sh --pool`,
-enables and starts the units and the timers, and runs `bugnet-hostctl fc-watch` once, so the
-release check's line never holds the first status. Every problem line then holds it.
+enables and starts the units and the timers, and starts `bugnet-host-fcwatch.service` once
+(`bugnet-hostctl fc-watch` in its confined unit), so the release check's line never holds the
+first status. Every problem line then holds it.
 
 `--rollback` builds and copies nothing: it checks the previous release's sums, swaps
 `current` and `previous`, installs that release's settings and units, and restarts the same
@@ -129,16 +150,22 @@ create succeeds; the ship does not wait on those lines.
 in the `host.toml` beside it (`sdb`):
 
 - It refuses a disk that holds swap, an LVM or RAID volume, or a mount with anything but
-  `lost+found` in it, so the root disk and any data are never wiped.
+  `lost+found` in it, so the root disk and any mounted data are never wiped. A filesystem on
+  the disk that is not mounted is wiped without a look: read `--dry-run --pool` first.
 - It drops the disk from grub-pc's install devices, refusing a disk grub boots from alone.
 - It unmounts the disk's empty mounts, drops their `/etc/fstab` lines, wipes the disk and lays
   out two GPT partitions: `bugnet-thin-meta` (1 GiB) and `bugnet-thin-data`, which ends 1 MiB
   before the disk does, so a boot's probe of the whole disk reads no guest byte at either end.
-- `56-bugnet-thin.rules` keeps udev's probe, LVM and md off both partitions by their GPT names,
-  and links them as `/dev/disk/by-id/bugnet-thin-meta` and `-data`. `bugnet-hostctl pool init`
-  gets those paths, which survive a reboot.
+- `56-bugnet-thin.rules` keeps udev's probe, LVM, md and bcache off both partitions by their
+  GPT names, and links them as `/dev/disk/by-id/bugnet-thin-meta` and `-data`.
+  `bugnet-hostctl pool init` gets those paths, which survive a reboot.
 
 A disk already laid out keeps its partitions and gets a new pool.
+
+The layout leaves the pool disk with a protective MBR and no boot code, and grub stays on the
+other disk alone. Before the first `--first` on a server, check in the provider's console that
+the BIOS boots the disk holding `/boot` first: a BIOS that tries the pool disk first stops
+there, and the weekly patch window reboots the host unattended.
 
 ## Other settings the ship carries
 
@@ -148,12 +175,18 @@ A disk already laid out keeps its partitions and gets a new pool.
 - `check-host.sh` reads the window, heartbeat and release check units and timers, the core's
   `images` folder (0711) and `/sys/fs/cgroup/bugnet-host-helpers` once a release is shipped,
   and the relay's folder (0750 root:bnrelay, ruling R37) from `setup-host.sh` on.
+- A ship carries `host.toml`, the mining list and the units, not the rest of what
+  `setup-host.sh` installs. After a ship that changes `bugnet_host.nft`, `sysctl.conf`,
+  `56-bugnet-thin.rules` or the jail mount, the core cordons for its host table and the ship
+  stops cordoned. Run `sudo /opt/bugnet/host/current/deploy/host/setup-host.sh`, then
+  `sudo /opt/bugnet/host/current/bugnet-hostctl uncordon` once `status` reads ok.
 
 ## Environment
 
 - `BUGNET_HOST_SSH`: the ssh arguments with the destination last, by default
   `-i ~/.ssh/bugnet_sandbox -o BatchMode=yes bugnet@62.210.129.131`.
-- `BUGNET_HOST_CACHE`: the cache of pinned binaries, by default `~/.cache/bugnet-host-test`.
+- `BUGNET_HOST_TEST_CACHE`: the cache of pinned binaries, by default
+  `~/.cache/bugnet-host-test`, shared with `host-test.sh`.
 - `BUGNET_HOST_ROOT`: moves every server path under a test folder, with `--dry-run` only.
 
 The tests run on macOS's bash 3.2 and in a Linux container with bash 5.

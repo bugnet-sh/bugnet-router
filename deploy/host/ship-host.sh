@@ -19,7 +19,7 @@
 # Production ships run from the router on deploy/prod in lanes/c1, clean, like ship.sh
 # --dry-run prints each step, reading the server over SSH and changing nothing anywhere
 # BUGNET_HOST_SSH holds the ssh arguments with the destination last
-# BUGNET_HOST_CACHE moves the cache of pinned binaries, the one host-test.sh fills
+# BUGNET_HOST_TEST_CACHE moves the cache of pinned binaries, which host-test.sh fills too
 # BUGNET_HOST_ROOT moves every server path under a test folder, with --dry-run only
 set -euo pipefail
 
@@ -111,8 +111,7 @@ pin() {
 	printf '%s' "${line%\"}"
 }
 
-# checkouts refuses a router, proto or run checkout with changes that would ship, or off
-# deploy/prod unless --allow-branch
+# checkouts refuses changes that would ship, and a router off deploy/prod without --allow-branch
 checkouts() {
 	local name dir bad='' new branch
 	for name in router proto run; do
@@ -143,8 +142,7 @@ checkouts() {
 	fi
 }
 
-# check_pins refuses a host.toml with an identity called over TCP and no pin, whose core would
-# serve no TCP (S13)
+# check_pins refuses an identity called over TCP with no pin, whose core serves no TCP (S13)
 check_pins() {
 	local missing
 	missing=$(awk -F '"' '
@@ -317,8 +315,7 @@ build() {
 	fi
 }
 
-# unit_list prints the services, sockets and timers of deploy/host/systemd, the mounts being
-# setup-host.sh's, which remounts one that changes
+# unit_list prints a systemd folder's services, sockets and timers, the mounts being setup-host's
 unit_list() {
 	local u out=''
 	for u in "$1"/*.service "$1"/*.socket "$1"/*.timer; do
@@ -403,7 +400,7 @@ bugnet@62.210.129.131"}"
 	kernel_asset=$(pin KERNEL_ASSET)
 	kernel_sha=$(pin KERNEL_SHA256)
 	fc=$(clean_version "$fc_tag")
-	cache=${BUGNET_HOST_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/bugnet-host-test}
+	cache=${BUGNET_HOST_TEST_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/bugnet-host-test}
 	commits="bugnet-router:$(git -C "$router" rev-parse HEAD) \
 $(git -C "$router" branch --show-current)
 bugnet-proto:$(git -C "$parent/proto" rev-parse HEAD)
@@ -710,8 +707,7 @@ has_part() {
 	return 1
 }
 
-# kept_cordon prints the parts of the old core's cordon a ship carries, an operator's or an escape
-# A core forgets those as it restarts, and sets its own parts and the window's again by itself
+# kept_cordon prints the old core's cordon parts a restart forgets, an operator's and an escape's
 kept_cordon() {
 	local p out=''
 	while IFS= read -r p; do
@@ -732,8 +728,7 @@ hold_reason() {
 	printf '%s' "${held:-$ship_reason}"
 }
 
-# read_core reads the running core's status before any change, refusing while the window is near
-# It keeps the old core's problem lines and the parts of its cordon the restarted core needs
+# read_core reads the running core before any change, its problem lines, cordon and window
 read_core() {
 	local ctl=$current/bugnet-hostctl out drain now at
 	if ! active bugnet-host.service; then
@@ -798,8 +793,8 @@ hold_new() {
 		sleep 1
 	done
 	die "the restarted core never answered on its control socket within $hold_wait s, so it is" \
-		"not cordoned, cordon it with bugnet-hostctl cordon --reason '$reason' once it answers," \
-		"read journalctl -u bugnet-host, then roll back with ship-host.sh --rollback"
+		"not cordoned, cordon it with $current/bugnet-hostctl cordon --reason '$reason' once it" \
+		"answers, read journalctl -u bugnet-host, then roll back with ship-host.sh --rollback"
 }
 # first_start makes the pool before the core's first start, then starts the units (Task 11)
 first_start() {
@@ -848,14 +843,12 @@ put_relay() {
 }
 
 # unexpected prints the problem lines of a status answer a ship waits out
-# Every cordon part counts but the ship's own and the ones it carried (review I1)
-# Lines the old core had and, after a Firecracker change, missing templates do not count (R65)
-# An unread certificate, release check or fc-shipped and an old binary running always count (R54)
 unexpected() {
 	local l p
 	while IFS= read -r l; do
 		case $l in
 		'problem: cordoned: '*)
+			# every cordon part counts but the ship's own and the ones it carried
 			while IFS= read -r p; do
 				if ! own_part "$p" && ! has_part "$held" "$p"; then
 					printf 'cordoned: %s\n' "$p"
@@ -866,6 +859,7 @@ unexpected() {
 		'problem: '*) l=${l#problem: } ;;
 		*) continue ;;
 		esac
+		# an unread certificate, release check or fc-shipped and an old binary always count (R54)
 		case $l in
 		'certificate unreadable'* | 'Firecracker release check unreadable'* | \
 			'fc-shipped unreadable'* | 'Firecracker v'*' runs, v'*' is shipped')
@@ -873,9 +867,11 @@ unexpected() {
 			continue
 			;;
 		esac
+		# after a Firecracker change the templates wait for a new image version (R65)
 		if [[ -n $fc_changed && $l == 'template missing: '* ]]; then
 			continue
 		fi
+		# a line the old core had is no reason to wait
 		if [[ -n $before ]] && grep -Fqx -- "$l" <<<"$before"; then
 			continue
 		fi
@@ -897,8 +893,7 @@ wait_status() {
 			if has_part "$(cordon_of "$out")" window; then
 				printf '%s\n' "$out" >&2
 				die "the patch window came due during the ship, so the core stays cordoned" \
-					"and its reboot clears that, while bugnet-hostctl uncordon would call the" \
-					"window off"
+					"and its reboot clears that, while an uncordon would call the window off"
 			fi
 			left=$(unexpected "$out")
 			if [[ -z $left ]]; then
@@ -913,7 +908,7 @@ wait_status() {
 	reason=${held:+$held; }$fail_reason
 	"$ctl" cordon --reason "$reason" </dev/null >/dev/null 2>&1 || true
 	die "status did not read ok within $status_wait s${left:+, for ${left//$'\n'/, }}, so the" \
-		"core stays cordoned for $reason, fix that, then uncordon it" \
+		"core stays cordoned for $reason, fix that, then $ctl uncordon" \
 		"${held:+(which clears $held too) }or roll back with ship-host.sh --rollback"
 }
 
@@ -939,8 +934,7 @@ open_sales() {
 	taking
 }
 
-# lock_and_log keeps a second ship out and copies every line to the log
-# A dropped SSH session then leaves the run going to its end, its lines in the log (adv M5)
+# lock_and_log keeps a second ship out and logs every line, so a dropped SSH session ends nothing
 lock_and_log() {
 	exec 9>>"$lock"
 	flock -n 9 || die "another ship-host.sh run holds $lock"

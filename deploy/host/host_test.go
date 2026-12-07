@@ -1422,6 +1422,13 @@ func TestPoolLaysOutTheDisk(t *testing.T) {
 		t.Errorf("a pool disk grub alone boots from was wiped (%v):\n%s", err, out)
 	}
 
+	// review Minor 3, a dry run before the first ship shows the layout it would make
+	unshipped := with(blank, nil)
+	delete(unshipped, hostctl)
+	out = dryRun(t, fixture(t, unshipped), poolDisk, "--pool")
+	inOrder(t, out, `bugnet-hostctl is missing until ship-host\.sh --first`,
+		`^\+ sgdisk --zap-all /dev/sdb$`, `^\+ /opt/bugnet/host/current/bugnet-hostctl pool init `)
+
 	// A disk laid out before keeps its partitions, which get a fresh pool
 	laid := with(blank, map[string]string{strings.TrimPrefix(meta, "/"): "",
 		strings.TrimPrefix(data, "/"): ""})
@@ -1729,7 +1736,7 @@ func ship(t *testing.T, router, root string, over map[string]string, args ...str
 	error) {
 	t.Helper()
 	env := map[string]string{"env:BUGNET_HOST_SSH": "tester@self-host",
-		"env:BUGNET_HOST_CACHE": t.TempDir()}
+		"env:BUGNET_HOST_TEST_CACHE": t.TempDir()}
 	return script(t, root, with(shipStubs, env, over),
 		append([]string{filepath.Join(router, "deploy/host/ship-host.sh")}, args...)...)
 }

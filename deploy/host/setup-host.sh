@@ -782,9 +782,7 @@ grub_off() {
 	run sh -c "echo 'grub-pc grub-pc/install_devices multiselect $keep' | debconf-set-selections"
 }
 
-# wipe_disk lays the pool's two partitions out on a disk that keeps nothing (Task 11 concern 2)
-# The data partition ends 1 MiB before the disk does, so a boot's probe of the disk reads no
-# guest byte at either end (Task 11 concern 3)
+# wipe_disk lays out the pool's partitions, the data one ending 1 MiB early (Task 11 concerns 2, 3)
 wipe_disk() {
 	local dev=/dev/$1 out name type mnt left mounts=() parts=() m f
 	out=$(lsblk -lnpo NAME,TYPE,MOUNTPOINT "$dev") || die "lsblk cannot read $dev"
@@ -820,6 +818,7 @@ wipe_disk() {
 	done
 	run wipefs -a ${parts[@]+"${parts[@]}"} "$dev"
 	run sgdisk --zap-all "$dev"
+	# the 1 MiB left at the end keeps a whole-disk probe at boot off every guest byte
 	run sgdisk -n 1:1MiB:+1GiB -t 1:8300 -c 1:bugnet-thin-meta -n 2:0:-1M -t 2:8300 \
 		-c 2:bugnet-thin-data "$dev"
 	run partprobe "$dev"
@@ -832,7 +831,11 @@ wipe_disk() {
 # pool makes the thin pool once, over the two partitions of the disk host.toml names
 pool() {
 	local hostctl=$current/bugnet-hostctl disk
-	[[ -x $root$hostctl ]] || die "$hostctl is missing, ship it first with ship-host.sh --first"
+	if [[ ! -x $root$hostctl ]]; then
+		((dry)) || die "$hostctl is missing, ship it first with ship-host.sh --first"
+		# a dry run before the first ship still shows what the layout wipes
+		say "$hostctl is missing until ship-host.sh --first, which runs this step"
+	fi
 	if [[ -f $root$state/thin.json ]]; then
 		say "the thin pool exists, $state/thin.json"
 		return 0
