@@ -45,8 +45,8 @@ ready_timeout=60
 hold_wait=600
 status_wait=180
 relay_wait=30
-# systemd's default TimeoutStopSec, the core unit setting none, so the old core's longest stop
-stop_wait=90
+# systemd's default TimeoutStopSec twice, as the relay and log drain stop before the core
+stop_wait=180
 # A ship refuses a drain_by this close, its longest run from the server's check to its uncordon
 window_guard=$((ready_timeout + 2 + stop_wait + hold_wait + relay_wait + status_wait + 60))
 # The window time a core saved this boot, read while no core answers status, on tmpfs
@@ -681,6 +681,11 @@ cordon_parts() {
 	fi
 }
 
+# problems_of prints the problem lines of a status answer but its cordon's
+problems_of() {
+	sed -n 's/^problem: //p' <<<"$1" | grep -v '^cordoned: ' || true
+}
+
 # cordon_of prints the cordon's reason of a status answer, empty while it takes creates
 cordon_of() {
 	sed -n 's/^cordoned: //p' <<<"$1"
@@ -693,14 +698,24 @@ own_part() {
 
 # auto_part answers whether the core sets a cordon part itself, so a restarted core reads it anew
 auto_part() {
+	local vmm_hold='^VMM [0-9]+ of [^ ]+ (unread: |runs outside its scope$)'
+	local vm_hold='^(VM [^ ]+ unread|status of [^ ]+): '
 	# a failed disk is carried, since a new core misses its kernel line once the ring wraps (adv I1)
 	case $1 in
 	'recovery has not finished' | 'the Firecracker version is unread'* | \
 		'the thin pool is full' | 'host table missing or changed: '* | window)
 		return 0
 		;;
+	# recovery's holds, each cleared by the sweep once its check passes (adv r3 M1)
+	'host table missing: '* | 'host table changed: it reads '* | 'host table unchecked: '* | \
+		'jail tmpfs: '* | 'jail tmpfs unread: '* | 'chrony unsynced' | 'chrony unsynced: '* | \
+		'origins not attached: '* | 'templates not read back: '* | 'orphans unread: '* | \
+		"the sweep's status wait ran out, the next sweep waits again" | \
+		*'the record did not read')
+		return 0
+		;;
 	esac
-	return 1
+	[[ $1 =~ $vmm_hold || $1 =~ $vm_hold ]]
 }
 
 # has_part answers whether a cordon's reason holds a part
@@ -764,6 +779,48 @@ read_saved() {
 		"--rollback goes on and brings up a core that runs the window"
 }
 
+# window_setting prints one value of host.toml's [window], empty when unread
+window_setting() {
+	awk -F '"' -v k="$1" '/^\[/ { w = $0 == "[window]" } w && $1 ~ "^" k " *= *$" { print $2 }' \
+		"$root$etc/host.toml" 2>/dev/null | tail -n 1 || true
+}
+
+# weekly_window holds a ship off host.toml's weekly window, which a fix it makes pending runs
+weekly_window() {
+	local day at want=0 d h m now wd t at_re='^([01]?[0-9]|2[0-3]):([0-5][0-9])$'
+	day=$(window_setting day)
+	at=$(window_setting at)
+	for d in sunday monday tuesday wednesday thursday friday saturday; do
+		if [[ $d == "$day" ]]; then
+			break
+		fi
+		want=$((want + 1))
+	done
+	if ((want > 6)) || [[ ! $at =~ $at_re ]]; then
+		return 0
+	fi
+	h=${BASH_REMATCH[1]} m=${BASH_REMATCH[2]}
+	now=$(date -u +%s)
+	# the epoch's first day was a Thursday, day 4 of a week from Sunday
+	wd=$(((now / 86400 + 4) % 7))
+	t=$((now - now % 86400 + (want - wd + 7) % 7 * 86400 + 10#$h * 3600 + 10#$m * 60))
+	if ((t <= now)); then
+		t=$((t + 7 * 86400))
+	fi
+	if ((t - now > window_guard)); then
+		return 0
+	fi
+	# fc-shipped or a reboot flag written during the ship makes a fix pending (adv r3 M3)
+	if [[ $mode == rollback ]]; then
+		say "the weekly patch window, $day $at UTC, comes within $window_guard s, a rollback goes" \
+			"on and stops cordoned if the window comes due during it"
+		return 0
+	fi
+	die "the weekly patch window, $day $at UTC, comes within $window_guard s, and a fix the" \
+		"ship makes pending, a Firecracker it ships or a reboot it needs, would run it mid-ship," \
+		"so ship once that time passed"
+}
+
 # read_core reads the running core before any change, its problem lines, cordon and window
 read_core() {
 	local ctl=$current/bugnet-hostctl out drain
@@ -774,10 +831,17 @@ read_core() {
 	fi
 	out=$("$root$ctl" status 2>/dev/null </dev/null) || true
 	if ! grep -q '^version ' <<<"$out"; then
+		# a core still recovering or hung would take no cordon, so a ship stops before its switch
+		if [[ $mode == ship ]]; then
+			die "the running core does not answer status, so nothing ships while it recovers or" \
+				"hangs, wait until $ctl status answers, roll back with ship-host.sh --rollback," \
+				"or stop it with systemctl stop bugnet-host.service, after which a ship starts it"
+		fi
 		say "the running core does not answer status, so no earlier cordon is read"
 		read_saved
 		return 0
 	fi
+	answered=1
 	# a ship's cordon hides the window from the router, and its uncordon calls the window off
 	if has_part "$(cordon_of "$out")" window; then
 		die "the patch window cordons the core, so nothing ships before the window's reboot"
@@ -787,7 +851,7 @@ read_core() {
 		die "the core's drain_by $drain comes within $window_guard s, so nothing ships before it" \
 			"passes"
 	fi
-	before=$(sed -n 's/^problem: //p' <<<"$out" | grep -v '^cordoned: ') || true
+	before=$(problems_of "$out")
 	held=$(reason_text "$(kept_cordon "$(cordon_of "$out")")" "$held_max")
 }
 
@@ -798,10 +862,10 @@ restart_core() {
 		ctl=$current/bugnet-hostctl
 	fi
 	if active bugnet-host.service; then
-		run "$ctl" cordon --reason "$(hold_reason)" || die "the running core took no cordon," \
-			"and $current names $version now, restart it by hand or roll back with --rollback"
-		wait_creates
-		recheck_core "$ctl"
+		if cordon_old "$ctl"; then
+			wait_creates
+			recheck_core "$ctl"
+		fi
 	else
 		say "bugnet-host.service is not running, so nothing is cordoned"
 	fi
@@ -812,6 +876,36 @@ restart_core() {
 		run systemctl restart "${restart_units[@]}"
 	fi
 	hold_new
+}
+
+# way_back names what undoes this run, never a second rollback, which brings back the release left
+way_back() {
+	case $mode in
+	ship) printf 'roll back with ship-host.sh --rollback' ;;
+	rollback) printf 'ship a fixed release, since a second --rollback brings back %s' "$old" ;;
+	*) printf 'ship a fixed release' ;;
+	esac
+}
+
+# cordon_old cordons the running core, failing for one that answers no call and so takes no create
+cordon_old() {
+	local out
+	if ((dry)); then
+		run "$1" cordon --reason "$(hold_reason)"
+		return 0
+	fi
+	if out=$("$1" cordon --reason "$(hold_reason)" 2>&1 </dev/null); then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	# the core serves its API only once its control socket listens, so a refused dial means no API
+	if ((!answered)) && [[ $out == *'does not answer on '* ]]; then
+		say "the running core answers no call, so it serves no API, and it restarts uncordoned"
+		return 1
+	fi
+	die "the running core took no cordon (${out//$'\n'/ }), and $current names $version now," \
+		"so restart ${restart_units[*]} by hand and cordon the new core until its status reads" \
+		"ok, or $(way_back)"
 }
 
 # recheck_core reads the old core again just before its restart, carrying a part raised since
@@ -828,8 +922,10 @@ recheck_core() {
 	if has_part "$(cordon_of "$out")" window; then
 		window_due
 	fi
-	# an escape or disk cordon raised during the wait for creates, which the restart would forget
-	held=$(reason_text "$(kept_cordon "${held:+$held; }$(cordon_of "$out")")" "$held_max")
+	# an escape or disk part raised during the wait for creates, ahead of the kept reason's cut
+	held=$(reason_text "$(kept_cordon "$(cordon_of "$out")${held:+; $held}")" "$held_max")
+	# a problem line the old core raised during the wait is one the old core had
+	before=${before:+$before$'\n'}$(problems_of "$out")
 }
 
 # window_due stops a ship the patch window came due in, leaving the cordon for its reboot
@@ -858,7 +954,7 @@ hold_new() {
 	done
 	die "the restarted core never answered on its control socket within $hold_wait s, so it is" \
 		"not cordoned, cordon it with $current/bugnet-hostctl cordon --reason '$reason' once it" \
-		"answers, read journalctl -u bugnet-host, then roll back with ship-host.sh --rollback"
+		"answers, read journalctl -u bugnet-host, then $(way_back)"
 }
 
 # first_start makes the pool before the core's first start, then starts the units (Task 11)
@@ -975,7 +1071,7 @@ wait_status() {
 	"$ctl" cordon --reason "$reason" </dev/null >/dev/null 2>&1 || true
 	die "status did not read ok within $status_wait s${left:+, for ${left//$'\n'/, }}, so the" \
 		"core stays cordoned for $reason, fix that, then $ctl uncordon" \
-		"${held:+(which clears $held too) }or roll back with ship-host.sh --rollback"
+		"${held:+(which clears $held too) }or $(way_back)"
 }
 
 # taking reads status once more after the uncordon, which must take creates (review I1)
@@ -1045,8 +1141,8 @@ lock_and_log() {
 
 remote_main() {
 	local mode version fc stage units keys relay names old prev fc_changed='' check=0 socket_new=0
-	# the old core's problem lines and the parts of its cordon a ship carries, read by read_core
-	local before='' held=''
+	# the old core's problem lines, the parts of its cordon a ship carries, and whether it answered
+	local before='' held='' answered=0
 
 	while [[ ${1:-} == --dry-run || ${1:-} == --check ]]; do
 		if [[ $1 == --dry-run ]]; then
@@ -1106,6 +1202,7 @@ remote_main() {
 	fc_note
 	if [[ $mode != first ]]; then
 		read_core
+		weekly_window
 	fi
 	if ((check)); then
 		return 0
