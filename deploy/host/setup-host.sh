@@ -762,6 +762,26 @@ pool_disk() {
 	printf '%s' "$d"
 }
 
+# grub_off drops a disk from grub-pc's install devices, so no grub upgrade writes the pool disk
+grub_off() {
+	local disk=$1 cur keep='' d want
+	cur=$(debconf-show grub-pc 2>/dev/null | sed -n 's|^[* ]*grub-pc/install_devices: ||p') || true
+	if [[ -z $cur ]]; then
+		return 0
+	fi
+	want=$(readlink -f "$root/dev/$disk") || want=/dev/$disk
+	for d in ${cur//,/ }; do
+		if [[ $(readlink -f "$root$d" 2>/dev/null) != "$want" ]]; then
+			keep=${keep:+$keep, }$d
+		fi
+	done
+	if [[ $keep == "$cur" ]]; then
+		return 0
+	fi
+	[[ -n $keep ]] || die "grub-pc boots from /dev/$disk alone, which the pool would wipe"
+	run sh -c "echo 'grub-pc grub-pc/install_devices multiselect $keep' | debconf-set-selections"
+}
+
 # wipe_disk lays the pool's two partitions out on a disk that keeps nothing (Task 11 concern 2)
 # The data partition ends 1 MiB before the disk does, so a boot's probe of the disk reads no
 # guest byte at either end (Task 11 concern 3)
@@ -793,6 +813,7 @@ wipe_disk() {
 			parts=("$name" ${parts[@]+"${parts[@]}"})
 		fi
 	done <<<"$out"
+	grub_off "${dev#/dev/}"
 	for m in ${mounts[@]+"${mounts[@]}"}; do
 		run umount "$m"
 		put /etc/fstab 0644 root:root < <(awk -v m="$m" '$1 ~ /^#/ || $2 != m' "$root/etc/fstab")
@@ -801,6 +822,7 @@ wipe_disk() {
 	run sgdisk --zap-all "$dev"
 	run sgdisk -n 1:1MiB:+1GiB -t 1:8300 -c 1:bugnet-thin-meta -n 2:0:-1M -t 2:8300 \
 		-c 2:bugnet-thin-data "$dev"
+	run partprobe "$dev"
 	run udevadm settle
 	if ((!dry)) && [[ ! -e $pool_meta || ! -e $pool_data ]]; then
 		die "udev made no $pool_meta and $pool_data after the layout of $dev"

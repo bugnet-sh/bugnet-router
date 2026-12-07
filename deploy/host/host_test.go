@@ -1386,12 +1386,38 @@ func TestPoolLaysOutTheDisk(t *testing.T) {
 		`^\+ wipefs -a /dev/sdb2 /dev/sdb1 /dev/sdb$`, `^\+ sgdisk --zap-all /dev/sdb$`,
 		`^\+ sgdisk -n 1:1MiB:\+1GiB -t 1:8300 -c 1:bugnet-thin-meta -n 2:0:-1M -t 2:8300 `+
 			`-c 2:bugnet-thin-data /dev/sdb$`,
-		`^\+ udevadm settle$`, `^\+ wipefs -a `+meta+` `+data+`$`,
+		`^\+ partprobe /dev/sdb$`, `^\+ udevadm settle$`, `^\+ wipefs -a `+meta+` `+data+`$`,
 		`^\+ /opt/bugnet/host/current/bugnet-hostctl pool init --meta `+meta+` --data `+
 			data+`$`)
 	if got := afterWrite(out, "/etc/fstab"); strings.Contains(got, "/sdb") ||
 		!strings.Contains(got, "UUID=a /") {
 		t.Errorf("/etc/fstab still mounts /sdb or lost the root line:\n%s", got)
+	}
+	if strings.Contains(out, "debconf") {
+		t.Errorf("a host whose grub installs to no pool disk changes grub-pc:\n%s", out)
+	}
+
+	// grub-pc installs to both disks after the install, so the pool disk leaves its list
+	booted := with(blank, map[string]string{"dev/sda": "", "dev/sdb": ""})
+	grub := map[string]string{"lsblk": poolDisk["lsblk"], "debconf-show": `echo "* grub-pc/` +
+		`install_devices: /dev/disk/by-id/ata-A, /dev/disk/by-id/ata-B"`}
+	root := fixture(t, booted)
+	for link, to := range map[string]string{"ata-A": "../../sda", "ata-B": "../../sdb"} {
+		if err := os.MkdirAll(filepath.Join(root, "dev/disk/by-id"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(to, filepath.Join(root, "dev/disk/by-id", link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out = dryRun(t, root, grub, "--pool")
+	inOrder(t, out, `^\+ sh -c echo 'grub-pc grub-pc/install_devices multiselect `+
+		`/dev/disk/by-id/ata-A' \| debconf-set-selections$`, `^\+ sgdisk --zap-all /dev/sdb$`)
+	grub["debconf-show"] = `echo "* grub-pc/install_devices: /dev/disk/by-id/ata-B"`
+	if out, err := script(t, root, grub, "setup-host.sh", "--dry-run", "--pool"); err == nil ||
+		!strings.Contains(out, "grub-pc boots from /dev/sdb alone") ||
+		strings.Contains(out, "+ sgdisk") {
+		t.Errorf("a pool disk grub alone boots from was wiped (%v):\n%s", err, out)
 	}
 
 	// A disk laid out before keeps its partitions, which get a fresh pool
