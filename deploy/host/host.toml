@@ -73,7 +73,7 @@ cert_sha256 = ""
 # Memory counted as sandboxes use it, "reserved" is 12.2 a and is not built
 memory = "touched"
 # Clones share the template's pages copy on write (12.2 c), false keeps decision B (12.2 b)
-share_template = true
+share_template = false
 # New starts stop once real use plus the new VM's charge passes this share of the budget
 start_line_percent = 85
 # A new VM's charge until its first reading, plus its template copy under 12.2 b
