@@ -1658,7 +1658,8 @@ func TestSELF18(t *testing.T) {
 	w := r.h.start(ctx, t, fmt.Sprintf("d=$(mktemp -d); "+
 		"sudo -n timeout 25 tcpdump -n -p -l -i vh%d %s > $d/vh 2>/dev/null & "+
 		"sudo -n timeout 25 tcpdump -n -p -l -i eno1 %s > $d/eno1 2>/dev/null & "+
-		"wait; echo $(wc -l < $d/vh) $(wc -l < $d/eno1); rm -rf $d", n, filter, filter))
+		"wait; echo $(grep -c ' > ' $d/vh) $(grep -c ' > ' $d/eno1); rm -rf $d", n, filter,
+		filter))
 	pause(ctx, t, 4*time.Second)
 	r.py(ctx, t, ref, spoof, forgedSource, docTarget, "11")
 	out, err := w.wait()
