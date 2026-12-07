@@ -3,20 +3,17 @@ package live
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
-	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"log/slog"
-	"math/big"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -24,6 +21,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/bugnet-sh/bugnet-run/frame"
 
@@ -174,6 +173,9 @@ func newImageEnv(t *testing.T, name string) *imageEnv {
 		t.Fatalf("%s lists no sizes", name)
 	}
 	e.sizes = sz.Sizes()
+	if name == "self" {
+		e.ours = selfCreates{Provider: e.ours, deployment: cfg.DeploymentID}
+	}
 	if e.needles, err = leakscan.FromEnv(os.Environ()); err != nil {
 		t.Fatal(err)
 	}
@@ -184,6 +186,21 @@ func newImageEnv(t *testing.T, name string) *imageEnv {
 	}
 	e.boot = saga.CheckBoot(boot, saga.SSHSettingsOf(cfg))
 	return e
+}
+
+// selfCreates gives each create the deployment label and idempotency key that self refuses a
+// create without, as the router's saga gives them
+type selfCreates struct {
+	provider.Provider
+	deployment string
+}
+
+func (p selfCreates) Create(ctx context.Context, req provider.CreateRequest) (provider.Ref, error) {
+	labels := map[string]string{"bugnet_deployment": p.deployment}
+	maps.Copy(labels, req.Labels)
+	req.Labels = labels
+	req.IdempotencyKey = cmp.Or(req.IdempotencyKey, uuid.NewString())
+	return p.Provider.Create(ctx, req)
 }
 
 // selfRecord is the build record of the self templates of version, the daemon keeping them by
@@ -480,24 +497,18 @@ func rowImageRunner(t *testing.T, e *imageEnv) {
 
 // rowImageCA is IMG3, setup with only ca_sha256 answers checked and the system trusts the CA
 func rowImageCA(t *testing.T, e *imageEnv) {
-	caFile := e.cfg.Secrets.CACertFile
-	if caFile == "" && e.name == "self" {
-		// self's templates bake no CA, setup installs the one it is handed, so any CA checks it
-		caFile = freshCA(t)
-	}
-	if caFile == "" {
-		t.Fatal("secrets.ca_cert_file names no dev CA, so IMG3 cannot run")
-	}
-	pem, err := os.ReadFile(caFile)
-	if err != nil {
+	ref, _ := e.sandbox(t)
+	pem, version := e.checkedCA(t, ref)
+	sum := sha256.Sum256(pem)
+	// setup takes a seed of exactly 32 bytes
+	seed := make([]byte, 32)
+	if _, err := rand.Read(seed); err != nil {
 		t.Fatal(err)
 	}
-	ref, _ := e.sandbox(t)
-	sum := sha256.Sum256(pem)
 	spec := fmt.Sprintf(`{"v":1,"gate_key":"%s","gate_listen":":%d","deny_ports":[],`+
 		`"ca_sha256":"%s","ca_version":%d,"sample":false,"seed":"%s"}`,
 		strings.Repeat("k", 43), provider.DefaultGatePort, hex.EncodeToString(sum[:]),
-		e.cfg.Secrets.CAVersion, strings.Repeat("QUFB", 11)[:44])
+		version, base64.StdEncoding.EncodeToString(seed))
 	if err := e.ours.WriteFile(t.Context(), ref, "/tmp/bugnet-setup.json", []byte(spec),
 		0o600); err != nil {
 		t.Fatal(err)
@@ -515,32 +526,38 @@ func rowImageCA(t *testing.T, e *imageEnv) {
 	}
 }
 
-// freshCA writes a new CA certificate and answers its path, its key thrown away
-func freshCA(t *testing.T) string {
+// checkedCA is the CA setup checks and its version, secrets.ca_cert_file's, or on self, whose
+// templates are built on the production channel that dev settings name no CA of, the newest CA
+// the manifest says the image bakes, read from the file baked beside it
+func (e *imageEnv) checkedCA(t *testing.T, ref provider.Ref) ([]byte, int) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if file := e.cfg.Secrets.CACertFile; file != "" {
+		pem, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pem, e.cfg.Secrets.CAVersion
+	}
+	if e.name != "self" {
+		t.Fatal("secrets.ca_cert_file names no dev CA, so IMG3 cannot run")
+	}
+	m, ok, err := image.Read(t.Context(), e.ours, ref)
+	if err != nil || !ok || len(m.CAs) == 0 {
+		t.Fatalf("the self image's manifest names no CA: ok %v, %v", ok, err)
+	}
+	ca := slices.MaxFunc(m.CAs, func(a, b image.CA) int {
+		return cmp.Compare(a.Version, b.Version)
+	})
+	path := fmt.Sprintf("/usr/local/share/ca-certificates/bugnet-egress-v%d.crt", ca.Version)
+	pem, _, err := e.ours.ReadFile(t.Context(), ref, path, 0, 1<<20)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read %s: %v", path, err)
 	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(time.Now().UnixNano()),
-		Subject:               pkix.Name{CommonName: "Bugnet live IMG3 CA"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
+	if sum := sha256.Sum256(pem); hex.EncodeToString(sum[:]) != ca.SHA256 {
+		t.Fatalf("%s differs from the manifest's sha256 %s", path, ca.SHA256)
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "ca.pem")
-	block := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	if err := os.WriteFile(path, block, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return path
+	t.Logf("IMG3 self bakes CA version %d, sha256 %s", ca.Version, ca.SHA256)
+	return pem, ca.Version
 }
 
 // rowImageNoStockSSHD is IMG4, no stock sshd listens, but Boat's, and its units are masked
@@ -554,7 +571,8 @@ func rowImageNoStockSSHD(t *testing.T, e *imageEnv) {
 	case e.name != "boat" && listening:
 		t.Errorf("a stock sshd listens on port 22")
 	}
-	if e.name == "koyeb" {
+	// a container on koyeb and a VM whose init is bugnet-run on self have no systemd units
+	if e.name == "koyeb" || e.name == "self" {
 		return
 	}
 	enabled, _ := e.asRoot(t, ref, "systemctl is-enabled ssh ssh.socket 2>&1 || true")
@@ -686,7 +704,9 @@ func rowImageLocale(t *testing.T, e *imageEnv) {
 	if err != nil {
 		t.Fatalf("the start steps: %v", err)
 	}
-	out, _ := e.asRoot(t, booted, "sshd -T 2>/dev/null | grep -i '^setenv' || true")
+	// sessions run under the sshd ssh-up starts, on the config it writes, not the stock one
+	out, _ := e.asRoot(t, booted, `o=$(sshd -T -f /etc/bugnet/ssh/sshd_config 2>&1); `+
+		`echo "$o" | grep -i '^setenv' || echo "$o" | tail -n 3`)
 	if !strings.Contains(out, "LANG=C.UTF-8") {
 		t.Errorf("sshd does not set LANG for a session, setenv reads %q", out)
 	}
