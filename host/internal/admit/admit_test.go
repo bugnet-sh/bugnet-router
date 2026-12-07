@@ -161,6 +161,10 @@ func TestCPUHysteresis(t *testing.T) {
 			t.Fatalf("%s: CPUHeld %v and Admit %v, want held %v", what, g.CPUHeld(),
 				g.Admit(r, 64), held)
 		}
+		// a create already sent reads memory alone, the hold or not
+		if !g.Fits(r, 64) {
+			t.Fatalf("%s: Fits is false on a server with room", what)
+		}
 	}
 	want(false, "no reading yet")
 	step(0, 45)

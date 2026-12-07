@@ -670,6 +670,10 @@ func (s *fakeSlots) Setup(sl netslot.Slot, _ netslot.Policy) error {
 		return err
 	}
 	s.r.add("netns", 1)
+	// a new netns loads its slot table, whose counters start at zero
+	s.mu.Lock()
+	delete(s.counters, sl.N)
+	s.mu.Unlock()
 	return nil
 }
 

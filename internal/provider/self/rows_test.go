@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/netip"
 	"os"
@@ -51,9 +52,8 @@ const (
 	rateSlack = 1.05
 	// logCap is what a VM's two log files hold together at most (spec 3.9)
 	logCap = 256 << 10
-	// reclaimBelowKiB is the MemAvailable reclaim starts under, reclaimWithin how soon it ends one
-	reclaimBelowKiB = 1024 << 10
-	reclaimWithin   = 2 * time.Second
+	// reclaimWithin is how soon reclaim ends a VM once the host's free memory is under its line
+	reclaimWithin = 2 * time.Second
 	// wakeMost bounds how much longer a call to a paused VM takes than one to a running VM
 	wakeMost = 50 * time.Millisecond
 	// timerLate bounds how late a guest timer that fell due in a pause runs
@@ -697,10 +697,7 @@ func TestSELF7(t *testing.T) {
 			if !ok || e.Code != provider.CodeCapacity || !e.Unmade {
 				t.Errorf("a create past the start line gave %v, want capacity and unmade", err)
 			}
-			var total int64
-			for _, ref := range refs {
-				total += r.h.memoryCurrent(ctx, t, r.record(ctx, t, ref))
-			}
+			total := r.h.memoryOf(ctx, t, refs)
 			h := r.fresh(ctx, t)
 			mean := int64(0)
 			if len(refs) > 0 {
@@ -711,6 +708,32 @@ func TestSELF7(t *testing.T) {
 				total>>20, h.GetUsedMib(), h.GetBudgetMib(), h.GetMemAvailableMib())
 		})
 	}
+}
+
+// memoryOf sums the memory.current of the VMs' cgroups, read in one SSH call
+func (h host) memoryOf(ctx context.Context, t *testing.T, refs []provider.Ref) int64 {
+	t.Helper()
+	byID := map[string]hostRecord{}
+	for _, rec := range h.records(ctx, t) {
+		byID[rec.ID] = rec
+	}
+	var files []string
+	for _, ref := range refs {
+		rec, ok := byID[ref.ID]
+		if !ok {
+			t.Fatalf("the server keeps no record of %s", ref.ID)
+		}
+		files = append(files, cgroupFile(t, rec, "memory.current"))
+	}
+	if len(files) == 0 {
+		return 0
+	}
+	var total int64
+	out := h.must(ctx, t, "cat "+strings.Join(files, " "))
+	for _, l := range strings.Fields(out) {
+		total += atoi64(t, l)
+	}
+	return total
 }
 
 // probe connects to each host and port and prints it with open or closed
@@ -867,19 +890,33 @@ class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
 S(('0.0.0.0', int(sys.argv[1])), H).serve_forever()
 `
 
-// serve starts the app in the VM and opens its gate route, returning the ref with the route's meta
+// gateFiles writes the gate's key and config as the router's setup does, $1 the key, $2 the port
+const gateFiles = `umask 077 && mkdir -p /etc/bugnet && ` +
+	`printf '%s\n' "$1" > /etc/bugnet/gate.key && ` +
+	`printf '{"listen":":%s","key_file":"/etc/bugnet/gate.key","deny":[]}\n' "$2" ` +
+	`> /etc/bugnet/gate.json && chmod 644 /etc/bugnet/gate.json`
+
+// gateBinary is the runner the image bakes, whose gate subcommand serves previews in the guest
+const gateBinary = "/usr/local/lib/bugnet/bugnet-run"
+
+// serve starts the app and the gate in the VM and opens its route, with the edge's gate headers
 func (r *rig) serve(ctx context.Context, t *testing.T, ref provider.Ref) (provider.Ref,
 	provider.GateRoute,
 ) {
 	t.Helper()
+	key := base64.RawURLEncoding.EncodeToString(randomBytes(t, 32))
+	gatePort := strconv.Itoa(provider.DefaultGatePort)
+	r.sh(ctx, t, ref, gateFiles, key, gatePort)
+	r.bg(ctx, t, ref, gateBinary, "gate", "--config", "/etc/bugnet/gate.json")
 	r.bg(ctx, t, ref, "python3", "-c", app, strconv.Itoa(appPort))
-	local := fmt.Sprintf("127.0.0.1:%d", appPort)
 	deadline := time.Now().Add(30 * time.Second)
-	for !r.probeAll(ctx, t, ref, local)[local] {
-		if time.Now().After(deadline) {
-			t.Fatalf("the app in %s never listened on %d", ref.ID, appPort)
+	for _, local := range []string{fmt.Sprintf("127.0.0.1:%d", appPort), "127.0.0.1:" + gatePort} {
+		for !r.probeAll(ctx, t, ref, local)[local] {
+			if time.Now().After(deadline) {
+				t.Fatalf("nothing in %s listens on %s", ref.ID, local)
+			}
+			pause(ctx, t, time.Second)
 		}
-		pause(ctx, t, time.Second)
 	}
 	meta, err := r.p.PrepareGate(ctx, ref, appPort)
 	if err != nil {
@@ -890,6 +927,9 @@ func (r *rig) serve(ctx context.Context, t *testing.T, ref provider.Ref) (provid
 	if err != nil {
 		t.Fatal(err)
 	}
+	// the edge adds the gate's key and the app's port to every preview request
+	route.Header = maps.Clone(route.Header)
+	route.Header["Bugnet-Gate"], route.Header["Bugnet-Port"] = key, strconv.Itoa(appPort)
 	return ref, route
 }
 
@@ -1045,8 +1085,9 @@ func TestSELF11(t *testing.T) {
 		t.Fatalf("io.max names no device, %q", ioMax)
 	}
 	dev := fields[0]
-	r.bg(ctx, t, a, "sh", "-c", "dd if=/dev/zero of=/var/tmp/fill bs=1M 2>/var/tmp/fill.err; "+
-		"echo filled >> /var/tmp/fill.err")
+	// dd's message goes to /run, a tmpfs, as the full disk takes no new block for it
+	r.bg(ctx, t, a, "sh", "-c", "dd if=/dev/zero of=/var/tmp/fill bs=1M 2>/run/fill.err; "+
+		"echo filled >> /run/fill.err")
 	pause(ctx, t, 10*time.Second)
 	stat := cgroupFile(t, ra, "io.stat")
 	sum := `awk -v dev=` + dev + ` '$1 == dev { for (i = 2; i <= NF; i++) ` +
@@ -1066,7 +1107,7 @@ func TestSELF11(t *testing.T) {
 	deadline := time.Now().Add(15 * time.Minute)
 	var log string
 	for {
-		log = r.sh(ctx, t, a, "cat /var/tmp/fill.err 2>/dev/null; true")
+		log = r.sh(ctx, t, a, "cat /run/fill.err 2>/dev/null; true")
 		if strings.Contains(log, "filled") {
 			break
 		}
@@ -1263,7 +1304,9 @@ func TestSELF14(t *testing.T) {
 	ref := r.vm(t, r.smallest(t))
 	for _, c := range []struct{ name, script string }{
 		{"node", "node --version"},
-		{"numpy", "python3 -c 'import numpy; print(numpy.__version__)'"},
+		// the image has no numpy, so uv fetches it from PyPI as a user's project would
+		{"numpy", "uv run --no-project --with numpy python3 -c " +
+			"'import numpy; print(numpy.__version__)'"},
 		{"gcc", "printf 'int main(void) { return 0; }\n' > /var/tmp/t.c && " +
 			"gcc -o /var/tmp/t /var/tmp/t.c && /var/tmp/t && gcc --version | head -n 1"},
 		{"git", "git --version"},
@@ -1290,7 +1333,7 @@ func abuseEnd(t *testing.T, st provider.Status) {
 	}
 }
 
-// scan sends a SYN to 400 documentation addresses, which the host drops
+// scan sends SYNs to 400 documentation addresses the host drops, under the slot's 50 a second
 const scan = `import ipaddress, socket, time
 targets = [str(a) for net in ('203.0.113.0/24', '198.51.100.0/24')
            for a in ipaddress.ip_network(net).hosts()][:400]
@@ -1303,6 +1346,7 @@ for a in targets:
     except OSError:
         pass
     socks.append(s)
+    time.sleep(1 / 40)
 time.sleep(2)
 print(len(socks))
 `
@@ -1615,7 +1659,8 @@ func TestSELF18(t *testing.T) {
 	w := r.h.start(ctx, t, fmt.Sprintf("d=$(mktemp -d); "+
 		"sudo -n timeout 25 tcpdump -n -p -l -i vh%d %s > $d/vh 2>/dev/null & "+
 		"sudo -n timeout 25 tcpdump -n -p -l -i eno1 %s > $d/eno1 2>/dev/null & "+
-		"wait; echo $(wc -l < $d/vh) $(wc -l < $d/eno1); rm -rf $d", n, filter, filter))
+		"wait; echo $(grep -c ' > ' $d/vh) $(grep -c ' > ' $d/eno1); rm -rf $d", n, filter,
+		filter))
 	pause(ctx, t, 4*time.Second)
 	r.py(ctx, t, ref, spoof, forgedSource, docTarget, "11")
 	out, err := w.wait()
@@ -1825,8 +1870,9 @@ func TestSELF21(t *testing.T) {
 		t.Cleanup(func() {
 			cctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
+			// the row stops the guard timer itself once it passed, so a gone timer is fine here
 			if _, err := r.h.run(cctx, "sudo -n systemctl start bugnet-host && "+
-				"sudo -n systemctl stop bugnet-self21-start.timer"); err != nil {
+				"{ sudo -n systemctl stop bugnet-self21-start.timer 2>/dev/null || true; }"); err != nil {
 				t.Errorf("start the core again: %v", err)
 			}
 		})
@@ -1893,8 +1939,15 @@ func (h host) oomKills(ctx context.Context, t *testing.T) int64 {
 func TestSELF22(t *testing.T) {
 	r := newRig(t)
 	ctx := rowCtx(t, time.Hour)
-	needVMs(ctx, t, r.h, 3)
+	cfg := needVMs(ctx, t, r.h, 3)
 	quiet(ctx, t, r.h)
+	// reclaim reads MemAvailable less the templates' kept page cache (R26), the budget less too
+	a := cfg.Admission
+	total := atoi64(t, r.h.must(ctx, t, `awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo`))
+	tpl := min(max(total-a.HostFloorMiB-r.fresh(ctx, t).GetBudgetMib(), 0), a.TemplateBudgetMiB)
+	lineKiB := (a.ReclaimBelowMiB + tpl) << 10
+	t.Logf("reclaim starts once MemAvailable is under %d MiB, %d of it the templates", lineKiB>>10,
+		tpl)
 	units, ooms := r.h.units(ctx, t), r.h.oomKills(ctx, t)
 	w := r.h.start(ctx, t, memWatch)
 	const size = "4x8"
@@ -1938,9 +1991,9 @@ func TestSELF22(t *testing.T) {
 	// reclaim goes on every 2 s until MemAvailable is back at the floor, so it settles first
 	pause(ctx, t, 15*time.Second)
 	samples := w.stop()
-	under, ok := firstUnder(t, samples, reclaimBelowKiB)
+	under, ok := firstUnder(t, samples, lineKiB)
 	if !ok {
-		t.Fatal("MemAvailable never read under 1,024 MiB while a VM was reclaimed")
+		t.Fatalf("MemAvailable never read under %d MiB while a VM was reclaimed", lineKiB>>10)
 	}
 	var gone []int
 	for i, ref := range refs {
@@ -1960,8 +2013,8 @@ func TestSELF22(t *testing.T) {
 		t.Errorf("the newest VM %s was not the one reclaimed, %v were", refs[newest].ID, gone)
 	} else if took := r.record(ctx, t, refs[newest]).EndedAt.Sub(under); took > reclaimWithin+
 		200*time.Millisecond {
-		t.Errorf("the newest VM ended %v after MemAvailable fell under 1,024 MiB, want "+
-			"within %v", took, reclaimWithin)
+		t.Errorf("the newest VM ended %v after MemAvailable fell under %d MiB, want "+
+			"within %v", took, lineKiB>>10, reclaimWithin)
 	}
 	if slices.Contains(gone, 0) {
 		t.Errorf("the oldest VM %s was reclaimed", refs[0].ID)

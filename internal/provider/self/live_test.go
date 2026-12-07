@@ -65,6 +65,10 @@ const (
 	sshWait = 2 * time.Minute
 	// guestHome is where file rows write inside the guest, on its disk and not a tmpfs
 	guestHome = "/var/tmp"
+	// cleanupWait bounds a row's cleanup, whose destroys may wait on a disk backlog (LR 3b)
+	cleanupWait = 20 * time.Minute
+	// slowDestroy is a destroy the cleanup logs, as one waits on another VM's writes
+	slowDestroy = 30 * time.Second
 )
 
 // productionDeployment is the self-client identity's deployment, whose live VMs pause a big run
@@ -383,10 +387,13 @@ type hostConfig struct {
 		MaxVMs     int    `toml:"max_vms"`
 	} `toml:"identities"`
 	Admission struct {
-		ShareTemplate    bool   `toml:"share_template"`
-		StartLinePercent int    `toml:"start_line_percent"`
-		IdleAfter        string `toml:"idle_after"`
-		MaxVMs           int    `toml:"max_vms"`
+		ShareTemplate     bool   `toml:"share_template"`
+		StartLinePercent  int    `toml:"start_line_percent"`
+		IdleAfter         string `toml:"idle_after"`
+		MaxVMs            int    `toml:"max_vms"`
+		HostFloorMiB      int64  `toml:"host_floor_mib"`
+		ReclaimBelowMiB   int64  `toml:"reclaim_below_mib"`
+		TemplateBudgetMiB int64  `toml:"template_budget_mib"`
 	} `toml:"admission"`
 	Network struct {
 		Interface   string `toml:"interface"`
@@ -591,15 +598,30 @@ func newRig(t *testing.T) *rig {
 	defer cancel()
 	r.me = r.h.myAddress(ctx, t)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupWait)
 		defer cancel()
 		owned, err := p.ListOwned(ctx, r.labels())
 		if err != nil {
 			t.Errorf("list the VMs the row left: %v", err)
 		}
 		for _, s := range owned {
-			if err := p.Destroy(ctx, s.Ref); err != nil {
-				t.Errorf("destroy %s: %v", s.Ref.ID, err)
+			// a destroy behind a heavy writer's disk backlog is retried, as the router does
+			start := time.Now()
+			for {
+				cctx, ccancel := context.WithTimeout(ctx, liveOp)
+				err := p.Destroy(cctx, s.Ref)
+				ccancel()
+				if err == nil {
+					break
+				}
+				if ctx.Err() != nil {
+					t.Errorf("destroy %s: %v", s.Ref.ID, err)
+					break
+				}
+				time.Sleep(5 * time.Second)
+			}
+			if d := time.Since(start); d > slowDestroy {
+				t.Logf("the destroy of %s took %v", s.Ref.ID, d.Round(time.Second))
 			}
 		}
 	})

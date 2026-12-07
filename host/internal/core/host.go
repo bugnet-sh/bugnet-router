@@ -184,7 +184,7 @@ func (c *Core) watchNetwork(now time.Time) {
 		cpu, err := c.d.Cgroups.CPU(v.slot.scope)
 		c.note("cpu "+v.id, err)
 		c.mu.Lock()
-		prev, prevAt := v.counters, v.countAt
+		prev, prevAt, created := v.counters, v.countAt, v.rec.CreatedAt
 		v.counters, v.countAt = counters, now
 		if counters.PktsIn != prev.PktsIn || counters.PktsOut != prev.PktsOut {
 			v.active = now
@@ -201,6 +201,10 @@ func (c *Core) watchNetwork(now time.Time) {
 		}
 		if c.d.Detector == nil {
 			continue
+		}
+		if prevAt.IsZero() && created.Before(now) {
+			// a slot's table counts from zero, so a burst before the VM's first reading is seen
+			c.d.Detector.Observe(v.slot.n, abuse.Sample{At: created})
 		}
 		reason, evidence, fired := c.d.Detector.Observe(v.slot.n, s)
 		if !fired {
