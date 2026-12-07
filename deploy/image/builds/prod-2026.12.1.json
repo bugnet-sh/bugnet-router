@@ -1,0 +1,11 @@
+{
+  "version": "2026.12.1",
+  "channel": "prod",
+  "inputs_sha256": "e4affddfdd1e29f8a0b3ed8fe2060f33b1e58e2b1ab8a5fe403a216efd9a3f2f",
+  "runner_sha256": {
+    "amd64": "8e97bc83dc0ee0bb31c73262a380e1180975d54a7f00f414e2b1d4c1dcab3ef6"
+  },
+  "oci": {
+    "ref": "ghcr.io/bugnet-sh/bugnet-base@sha256:5601bb58f3078ea2957ebb103a8e98e32f8e86de03f7382828afc08c43acbd59"
+  }
+}
