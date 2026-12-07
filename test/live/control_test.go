@@ -137,11 +137,30 @@ func rowN2(t *testing.T, s *stack) {
 	t.Logf("N2: the VM's IPv6 default route is %q, empty when it has none", route)
 }
 
+// devSettings is config/dev.toml with its relative paths read from the router checkout, as the
+// stack's processes read them, not from test/live where go test runs
+func devSettings(t *testing.T) config.Config {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(repo(t)); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Chdir(wd); err != nil {
+			t.Errorf("live: back to %s: %v", wd, err)
+		}
+	}()
+	return livetest.Settings(t)
+}
+
 // liveAdapter builds the real adapter of name from the environment's key and config/dev.toml,
 // self's from its dev client key under $CREDENTIALS_DIRECTORY
 func liveAdapter(t *testing.T, name string) provider.Provider {
 	t.Helper()
-	cfg := livetest.Settings(t)
+	cfg := devSettings(t)
 	cfg.Providers = []string{name}
 	env, ok := config.ProviderKeyEnv(name)
 	switch {
