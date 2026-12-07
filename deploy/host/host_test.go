@@ -1998,3 +1998,65 @@ func TestShipHostFirecrackerChange(t *testing.T) {
 		t.Errorf("the same Firecracker, padded, warns:\n%s", out)
 	}
 }
+
+// shipFuncs runs a snippet of shell with ship-host.sh's functions loaded, its last line left out
+// Each value of env reaches the snippet as a variable of the environment
+func shipFuncs(t *testing.T, env map[string]string, snippet string) string {
+	t.Helper()
+	src := strings.TrimSuffix(read(t, "ship-host.sh"), "\n")
+	last := strings.LastIndex(src, "\n")
+	if strings.TrimSpace(src[last+1:]) != `main "$@"` {
+		t.Fatalf("ship-host.sh does not end with main: %q", src[last+1:])
+	}
+	lib := filepath.Join(t.TempDir(), "ship-lib.sh")
+	if err := os.WriteFile(lib, []byte(src[:last+1]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-c", ". \"$1\"\n"+snippet, "_", lib)
+	cmd.Env = os.Environ()
+	for k, v := range env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	b, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, b)
+	}
+	return string(b)
+}
+
+func TestShipHostStatusLines(t *testing.T) {
+	status := "version v1 boot b\ncordoned: ship-host\nvms 0 of 512\n" +
+		"problem: reboot required\nproblem: template missing: 2026.12.1 2x2\n" +
+		"problem: fc-shipped unreadable: no such file\nproblem: cordoned: ship-host\n"
+	for _, tc := range []struct {
+		name, before, fcChanged, want string
+	}{
+		{"a first ship", "", "", "reboot required|template missing: 2026.12.1 2x2|" +
+			"fc-shipped unreadable: no such file"},
+		{"lines the old core had", "reboot required\ntemplate missing: 2026.12.1 2x2", "",
+			"fc-shipped unreadable: no such file"},
+		// R65, the templates a Firecracker change leaves not ready are no reason to wait
+		{"a Firecracker change", "reboot required", "1.17.0",
+			"fc-shipped unreadable: no such file"},
+	} {
+		got := shipFuncs(t, map[string]string{"BEFORE": tc.before, "FC": tc.fcChanged,
+			"STATUS": status}, `before=$BEFORE fc_changed=$FC; unexpected "$STATUS"`)
+		if strings.ReplaceAll(strings.TrimSuffix(got, "\n"), "\n", "|") != tc.want {
+			t.Errorf("%s: the ship waits on %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	for reason, want := range map[string]string{
+		"":                              "",
+		"ship-host":                     "",
+		"ship-host status not ok":       "",
+		"window":                        "window",
+		"ship-host; escape suspected":   "escape suspected",
+		"maintenance; window":           "maintenance; window",
+		"ship-host status not ok; disk": "disk",
+	} {
+		if got := shipFuncs(t, map[string]string{"REASON": reason},
+			`kept_cordon "$REASON"`); got != want {
+			t.Errorf("a cordon for %q keeps %q, want %q", reason, got, want)
+		}
+	}
+}

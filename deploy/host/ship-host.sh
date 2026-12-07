@@ -659,7 +659,7 @@ restart_core() {
 	else
 		out=$("$ctl" status 2>/dev/null </dev/null) || true
 		before=$(printf '%s\n' "$out" | sed -n 's/^problem: //p' | grep -v '^cordoned: ') || true
-		held=$(printf '%s\n' "$out" | sed -n 's/^cordoned: //p' | head -n 1)
+		held=$(kept_cordon "$(printf '%s\n' "$out" | sed -n 's/^cordoned: //p' | head -n 1)")
 	fi
 	if active bugnet-host.service; then
 		run "$ctl" cordon --reason ship-host || die "the running core took no cordon, and" \
@@ -668,6 +668,16 @@ restart_core() {
 	fi
 	run systemctl restart "${restart_units[@]}"
 	hold_new
+}
+
+# kept_cordon prints the part of a cordon's reason a ship keeps, an earlier ship's own left out,
+# so a ship after a failed one opens sales again
+kept_cordon() {
+	local r=$1
+	r=${r#ship-host status not ok}
+	r=${r#ship-host}
+	r=${r#; }
+	printf '%s' "$r"
 }
 
 # hold_new cordons the restarted core until its status reads ok, an earlier cordon's reason kept,
