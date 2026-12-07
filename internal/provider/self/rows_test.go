@@ -49,10 +49,6 @@ const (
 	allPPS  = 60_000
 	// rateSlack is the share a ten-second reading may pass a cap by, its burst and timing
 	rateSlack = 1.05
-	// floodFor is how long a flood at a cap runs before the detector ends it
-	floodFor = 5 * time.Minute
-	// ioBytes is io.max's bytes a second each way on sdb (spec 3.6)
-	ioBytes = 50_000_000
 	// logCap is what a VM's two log files hold together at most (spec 3.9)
 	logCap = 256 << 10
 	// reclaimBelowKiB is the MemAvailable reclaim starts under, reclaimWithin how soon it ends one
@@ -454,7 +450,8 @@ func (r *rig) shipDuringCreates(ctx context.Context, t *testing.T, size string) 
 	}
 	done := make(chan error, 1)
 	go func() { done <- ship.Wait() }()
-	n := 0
+	n, held, unmade := 0, 0, 0
+	sz := r.size(t, size)
 	var shipErr error
 loop:
 	for {
@@ -463,19 +460,30 @@ loop:
 			break loop
 		default:
 		}
+		// a create goes only where a fresh reading admits it, as the router's quote does
+		if _, err := r.p.read(ctx); err != nil || !r.p.Admits(sz, 10*time.Minute) {
+			held++
+			pause(ctx, t, time.Second)
+			continue
+		}
 		cctx, cancel := context.WithTimeout(ctx, liveOp)
 		ref, err := r.create(cctx, size, 10*time.Minute)
+		if e, ok := provider.AsError(err); ok && e.Unmade {
+			// the daemon made nothing, so the router places the start elsewhere unpaid
+			cancel()
+			unmade++
+			continue
+		}
+		n++
 		if err == nil {
 			err = r.p.WaitReady(cctx, ref)
 		}
-		if err == nil {
-			err = r.p.Destroy(cctx, ref)
-		}
 		cancel()
-		n++
 		if err != nil {
 			t.Errorf("create %d during the ship: %v", n, err)
+			continue
 		}
+		r.destroyed(ctx, t, ref, 3*time.Minute)
 	}
 	tail := out.String()
 	if len(tail) > 4096 {
@@ -488,9 +496,29 @@ loop:
 	r.h.coreUp(ctx, t, 3*time.Minute)
 	r.h.allow(ctx, t, r.me)
 	r.answers(ctx, t, 3*time.Minute)
-	t.Logf("%d creates ran during the ship", n)
+	t.Logf("%d creates ran during the ship, %d waits on a reading that admitted none and %d "+
+		"answers that made nothing", n, held, unmade)
 	if n == 0 {
 		t.Error("no create ran during the ship")
+	}
+}
+
+// destroyed destroys a VM, again while the daemon restarts, as the router's reconciler does
+func (r *rig) destroyed(ctx context.Context, t *testing.T, ref provider.Ref, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		cctx, cancel := context.WithTimeout(ctx, liveOp)
+		err := r.p.Destroy(cctx, ref)
+		cancel()
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("destroy %s: %v", ref.ID, err)
+			return
+		}
+		pause(ctx, t, 2*time.Second)
 	}
 }
 
@@ -575,6 +603,30 @@ func TestSELF6(t *testing.T) {
 	})
 }
 
+// self7Settle is how long SELF7 waits for admission to open again, as a CPU hold passes
+const self7Settle = 2 * time.Minute
+
+// self7Refusals is how many capacity answers in a row end SELF7's fill of a size
+const self7Refusals = 3
+
+// admitsWithin waits up to within for a fresh reading that admits a start of size
+func (r *rig) admitsWithin(ctx context.Context, t *testing.T, size provider.Size,
+	life, within time.Duration,
+) bool {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		r.fresh(ctx, t)
+		if r.p.Admits(size, life) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		pause(ctx, t, 5*time.Second)
+	}
+}
+
 func TestSELF7(t *testing.T) {
 	r := newRig(t)
 	ctx := rowCtx(t, 4*time.Hour)
@@ -592,11 +644,8 @@ func TestSELF7(t *testing.T) {
 					}
 				}
 			}()
-			for {
-				r.fresh(ctx, t)
-				if !r.p.Admits(size, liveLife) {
-					break
-				}
+			refused := 0
+			for refused < self7Refusals && r.admitsWithin(ctx, t, size, liveLife, self7Settle) {
 				if len(refs) >= cfg.devCap() {
 					t.Fatalf("%d %s VMs reach the dev-client cap before the start line, raise "+
 						"its max_vms in host.toml", len(refs), size.Name)
@@ -608,14 +657,20 @@ func TestSELF7(t *testing.T) {
 				}
 				cancel()
 				if code(err) == provider.CodeCapacity {
-					// the start line came between the reading and the create
-					break
+					// the start line or a CPU hold came between the reading and the create
+					refused++
+					continue
 				}
 				if err != nil {
 					t.Fatalf("create %d of %s: %v", len(refs)+1, size.Name, err)
 				}
+				refused = 0
 				refs = append(refs, ref)
 			}
+			last := r.fresh(ctx, t)
+			t.Logf("%s admits no start after %d VMs, %d of %d MiB used, %d MiB available, "+
+				"CPU some %.1f%%", size.Name, len(refs), last.GetUsedMib(), last.GetBudgetMib(),
+				last.GetMemAvailableMib(), last.GetCpuSomeAvg10())
 			// the next quote reads self unavailable, and a create sent anyway makes nothing
 			forced, err := r.create(ctx, size.Name, liveLife)
 			if err == nil {
@@ -953,10 +1008,16 @@ func TestSELF11(t *testing.T) {
 	r := newRig(t)
 	ctx := rowCtx(t, 30*time.Minute)
 	needVMs(ctx, t, r.h, 2)
+	cfg := r.h.config(ctx, t)
 	a, b := r.vm(t, "canary"), r.vm(t, r.smallest(t))
 	ra := r.record(ctx, t, a)
 	ioMax := strings.TrimSpace(r.h.must(ctx, t, "cat "+cgroupFile(t, ra, "io.max")))
-	for _, want := range []string{"rbps=50000000", "wbps=50000000", "riops=200", "wiops=200"} {
+	for _, want := range []string{
+		"rbps=" + strconv.FormatInt(cfg.IO.ReadBps, 10),
+		"wbps=" + strconv.FormatInt(cfg.IO.WriteBps, 10),
+		"riops=" + strconv.FormatInt(cfg.IO.ReadIOPS, 10),
+		"wiops=" + strconv.FormatInt(cfg.IO.WriteIOPS, 10),
+	} {
 		if !strings.Contains(ioMax, want) {
 			t.Errorf("%s's io.max reads %q, without %s", a.ID, ioMax, want)
 		}
@@ -981,8 +1042,9 @@ func TestSELF11(t *testing.T) {
 	rate := float64(atoi64(t, f[2])-atoi64(t, f[0])) / (float64(atoi64(t, f[3])-
 		atoi64(t, f[1])) / 1e9)
 	t.Logf("%s writes %.1f MB/s while it fills its disk", a.ID, rate/1e6)
-	if rate > ioBytes*rateSlack {
-		t.Errorf("%s writes %.1f MB/s, past io.max's %d MB/s", a.ID, rate/1e6, ioBytes/1_000_000)
+	if rate > float64(cfg.IO.WriteBps)*rateSlack {
+		t.Errorf("%s writes %.1f MB/s, past io.max's %d MB/s", a.ID, rate/1e6,
+			cfg.IO.WriteBps/1_000_000)
 	}
 	deadline := time.Now().Add(15 * time.Minute)
 	var log string
@@ -1362,7 +1424,9 @@ func (h host) window(ctx context.Context, t *testing.T, slots []int) (counters, 
 
 func TestSELF16(t *testing.T) {
 	r := newRig(t)
-	ctx := rowCtx(t, 30*time.Minute)
+	cfgCtx := rowCtx(t, time.Minute)
+	floodFor := r.h.config(cfgCtx, t).floodFor(t)
+	ctx := rowCtx(t, floodFor+25*time.Minute)
 	needVMs(ctx, t, r.h, 4)
 	quiet(ctx, t, r.h)
 	size := r.smallest(t)
@@ -1374,7 +1438,9 @@ func TestSELF16(t *testing.T) {
 		slots = append(slots, r.record(ctx, t, ref).Slot)
 	}
 	start := time.Now()
-	r.bg(ctx, t, refs[0], "python3", "-c", flood, "1200", docTarget, "900")
+	// the first VM floods past flood_for, which the detector ends it at
+	floodSecs := strconv.Itoa(int((floodFor + 5*time.Minute).Seconds()))
+	r.bg(ctx, t, refs[0], "python3", "-c", flood, "1200", docTarget, floodSecs)
 	pause(ctx, t, 5*time.Second)
 	a, b := r.h.window(ctx, t, slots[:1])
 	byteCap := rateOf(b.rxBytes[slots[0]]-a.rxBytes[slots[0]],
@@ -1440,7 +1506,7 @@ func TestSELF16(t *testing.T) {
 	abuseEnd(t, st)
 	for _, ref := range refs[1:] {
 		if st := r.inspect(ctx, t, ref); st.State == provider.StateGone {
-			t.Errorf("%s, which flooded under 5 minutes, ended %s", ref.ID, st.KillReason)
+			t.Errorf("%s, which flooded under %v, ended %s", ref.ID, floodFor, st.KillReason)
 		}
 	}
 }

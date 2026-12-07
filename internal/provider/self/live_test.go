@@ -393,6 +393,25 @@ type hostConfig struct {
 		HostAddr    string `toml:"host_addr"`
 		MiningPools string `toml:"mining_pools"`
 	} `toml:"network"`
+	IO struct {
+		ReadBps   int64 `toml:"read_bps"`
+		WriteBps  int64 `toml:"write_bps"`
+		ReadIOPS  int64 `toml:"read_iops"`
+		WriteIOPS int64 `toml:"write_iops"`
+	} `toml:"io"`
+	Detector struct {
+		FloodFor string `toml:"flood_for"`
+	} `toml:"detector"`
+}
+
+// floodFor is how long a VM floods at a cap before the detector ends it
+func (c hostConfig) floodFor(t *testing.T) time.Duration {
+	t.Helper()
+	d, err := time.ParseDuration(c.Detector.FloodFor)
+	if err != nil || d <= 0 {
+		t.Fatalf("host.toml detector.flood_for %q: %v", c.Detector.FloodFor, err)
+	}
+	return d
 }
 
 // config reads the host.toml the daemon runs with
