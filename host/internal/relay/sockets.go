@@ -1,7 +1,9 @@
 package relay
 
 import (
+	"errors"
 	"net"
+	"sync"
 	"syscall"
 	"time"
 
@@ -18,6 +20,8 @@ const (
 	gateBuffer = 32 << 10
 	// streamCloseWait bounds how long a stream's gate connection keeps bytes past the relay's close
 	streamCloseWait = 10 * time.Second
+	// drainEvery is how often the relay asks whether a closed stream's gate took its last bytes
+	drainEvery = 100 * time.Millisecond
 )
 
 // What the kernel may hold of a request, each way of a socket twice its buffer and one packet
@@ -93,12 +97,32 @@ func capGate(c net.Conn) error {
 	return tc.SetWriteBuffer(gateBuffer)
 }
 
+// closeLines carries the lines about gate sockets whose close the kernel would not set up
+var closeLines = &lineLimit{now: time.Now, write: func(f string, a ...any) { logf(f, a...) },
+	after: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
+
 // endGate closes a gate connection, abortively unless it carries an upgraded stream
 func endGate(c net.Conn, stream bool) error {
-	if tc, ok := c.(*net.TCPConn); ok {
-		_ = lingerGate(tc, stream)
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return c.Close()
 	}
-	return c.Close()
+	if err := lingerGate(tc, stream); err != nil {
+		closeLines.logf("relay: a gate socket's close options: %v", err)
+	}
+	if !stream {
+		return tc.Close()
+	}
+	// the stream's last bytes and its end go to the gate, which takes them while the socket stays
+	if err := tc.CloseWrite(); err != nil {
+		// the gate has ended the connection already, so nothing queued can reach it
+		_ = tc.SetLinger(0)
+		return tc.Close()
+	}
+	// the proxy is done with the stream, so a read still waiting on the gate stops now
+	_ = tc.SetReadDeadline(time.Unix(1, 0))
+	gateDrains.add(tc, time.Now().Add(streamCloseWait))
+	return nil
 }
 
 // lingerGate sets what a gate connection's close does with bytes the gate has not read
@@ -107,8 +131,80 @@ func lingerGate(c *net.TCPConn, stream bool) error {
 		// a reset drops them, so no closed socket keeps an upload's queue past its charge
 		return c.SetLinger(0)
 	}
-	// a stream's last bytes reach a gate that reads, and a zero window keeps them 10 s at most
+	// a zero window's probes stop at the user timeout, should the drain fail to read the queue
 	return setUserTimeout(c, streamCloseWait)
+}
+
+// drainer closes stream gate sockets once their gates took every byte, or resets them in time
+type drainer struct {
+	mu      sync.Mutex
+	socks   []draining
+	running bool
+}
+
+// draining is a stream gate socket the relay half closed, and when it resets it at the latest
+type draining struct {
+	c     *net.TCPConn
+	until time.Time
+}
+
+// gateDrains holds the half closed stream gate sockets, one goroutine asking each in turn
+var gateDrains = &drainer{}
+
+func (d *drainer) add(c *net.TCPConn, until time.Time) {
+	d.mu.Lock()
+	d.socks = append(d.socks, draining{c: c, until: until})
+	start := !d.running
+	d.running = true
+	d.mu.Unlock()
+	if start {
+		go d.run()
+	}
+}
+
+// run asks every socket each drainEvery, and ends once none is left
+func (d *drainer) run() {
+	for {
+		time.Sleep(drainEvery)
+		d.mu.Lock()
+		socks := d.socks
+		d.socks = nil
+		d.mu.Unlock()
+		now := time.Now()
+		var left []draining
+		for _, s := range socks {
+			if !s.done(now) {
+				left = append(left, s)
+			}
+		}
+		d.mu.Lock()
+		d.socks = append(left, d.socks...)
+		if len(d.socks) == 0 {
+			d.running = false
+			d.mu.Unlock()
+			return
+		}
+		d.mu.Unlock()
+	}
+}
+
+// done closes the socket once its gate took every byte, and resets it once its time is up
+func (s draining) done(now time.Time) bool {
+	n, err := unacked(s.c)
+	switch {
+	case err != nil:
+		// the user timeout alone bounds a socket whose queue cannot be read
+		if !errors.Is(err, net.ErrClosed) {
+			closeLines.logf("relay: a stream gate socket's queue: %v", err)
+		}
+	case n > 0 && now.Before(s.until):
+		return false
+	case n > 0:
+		// a gate that opens its window a little at a time would keep the queue for minutes
+		_ = s.c.SetLinger(0)
+	}
+	_ = s.c.Close()
+	return true
 }
 
 // setBuffers sets a socket's receive and send buffers, where 0 leaves one to the kernel

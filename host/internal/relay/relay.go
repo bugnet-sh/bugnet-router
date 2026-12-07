@@ -124,6 +124,9 @@ func (readsFull) Temporary() bool { return true }
 // logf writes the relay's lines, never a token or a key, a test silences it
 var logf = log.Printf
 
+// endWait runs f once d passes, for the count of ends a budget writes when its minute closes
+var endWait = func(d time.Duration, f func()) { time.AfterFunc(d, f) }
+
 // RouteClient is the core's route socket as the relay calls it
 type RouteClient interface {
 	Lookup(id string) (routes.Route, bool, error)
@@ -168,6 +171,7 @@ func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
 			if err != nil {
 				return nil, err
 			}
+			g := &gateConn{Conn: c, t: t}
 			// the request's charge covers this connection's kernel buffers, so they are fixed first
 			err = capGate(c)
 			// another VM may hold the slot by the time the connect lands, so the route is read anew
@@ -175,13 +179,13 @@ func newHandler(rc RouteClient, dial Dialer, held *budget) http.Handler {
 				err = t.recheck(rc)
 			}
 			if err == nil {
-				err = t.dialed(c)
+				err = t.dialed(g)
 			}
 			if err != nil {
-				_ = endGate(c, false)
+				g.end(false)
 				return nil, err
 			}
-			return &gateConn{Conn: c, t: t}, nil
+			return g, nil
 		},
 		// each request dials the slot afresh, so no idle connection waits for the slot's next VM
 		DisableKeepAlives:      true,
@@ -290,14 +294,16 @@ type target struct {
 	mu     sync.Mutex
 	ended  bool
 	// gate is the request's connection to its gate, closed at end
-	gate net.Conn
+	gate *gateConn
 	// scan finds the end of the gate's answer header, whose bytes, lines and commas are counted
 	scan     headerScan
 	answer   int64
 	lines    int64
 	commas   int64
 	answered bool
-	failed   error
+	// hinted is set once a 1xx of the gate went to the edge, which an end then closes as an answer
+	hinted bool
+	failed error
 	// long is set for a request line past longLine, which ends its connection with its answer
 	long bool
 	// upload is what the charge holds for the kernel's buffers of the request's upload
@@ -353,7 +359,7 @@ func (t *target) finish() {
 	t.held.unlive(t)
 	// the transport drains a body closed early for up to 50 ms, holding its answer meanwhile
 	if t.gate != nil {
-		_ = endGate(t.gate, t.stream)
+		t.gate.end(t.stream)
 	}
 }
 
@@ -369,18 +375,34 @@ func (t *target) abort() {
 	if !returned {
 		// the gate goes first, as the proxy would close a stream's gate gracefully once cancelled
 		if t.gate != nil {
-			_ = endGate(t.gate, false)
+			t.gate.end(false)
 		}
-		// an answer under way stops at once, though its handler waits on an edge taking nothing
-		if t.answered && t.edge != nil {
-			// the lock keeps the handler from returning, so the edge carries this request alone
+		// the lock keeps the handler from returning, so the edge carries this request alone
+		switch {
+		case t.edge == nil:
+		case t.answered || t.hinted:
+			// an answer under way stops at once, though its handler waits on an edge taking nothing
 			_ = t.edge.Close()
+		case t.upload > 0:
+			// the transport waits on the upload's read before the 503, so a stalled one ends soon
+			_ = t.edge.SetReadDeadline(time.Now().Add(lingerWait))
 		}
 	}
 	t.mu.Unlock()
 	if !returned && t.cancel != nil {
 		t.cancel()
 	}
+}
+
+// hint answers whether a 1xx of the gate may go to the edge, never once the request ended
+func (t *target) hint() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ended {
+		return false
+	}
+	t.hinted = true
+	return true
 }
 
 // streaming answers whether the gate's 101 made the request a stream
@@ -401,7 +423,7 @@ func (t *target) idle(k int64) int64 {
 }
 
 // dialed keeps the gate connection for end to close, unless the request has already ended
-func (t *target) dialed(c net.Conn) error {
+func (t *target) dialed(c *gateConn) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.ended {
@@ -579,11 +601,19 @@ func (s *headerScan) finalCode() bool {
 type gateConn struct {
 	net.Conn
 	t *target
+	// once lets the first of the transport, finish and abort close the connection
+	once sync.Once
 }
 
 // Close ends the connection as the transport lets go of it, gracefully for a stream alone
 func (c *gateConn) Close() error {
-	return endGate(c.Conn, c.t.streaming())
+	c.end(c.t.streaming())
+	return nil
+}
+
+// end closes the connection unless an earlier end did, abortively unless it carries a stream
+func (c *gateConn) end(stream bool) {
+	c.once.Do(func() { _ = endGate(c.Conn, stream) })
 }
 
 func (c *gateConn) Read(p []byte) (int, error) {
@@ -671,13 +701,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	t.rt = rt
-	h.proxy.ServeHTTP(flushed{w}, r.WithContext(context.WithValue(ctx, targetKey{}, t)))
+	h.proxy.ServeHTTP(flushed{w, t}, r.WithContext(context.WithValue(ctx, targetKey{}, t)))
 }
 
 // flushed sends a final answer's header at once, as the proxy flushes only after a body write
-type flushed struct{ http.ResponseWriter }
+type flushed struct {
+	http.ResponseWriter
+	t *target
+}
 
 func (f flushed) WriteHeader(code int) {
+	// the proxy forwards each 1xx of the gate here, which an end closes the edge for once written
+	if code < http.StatusOK && !f.t.hint() {
+		return
+	}
 	f.ResponseWriter.WriteHeader(code)
 	// an empty body never flushes, and the proxy's close of an idle upload holds its handler
 	if code >= http.StatusOK {
@@ -814,7 +851,9 @@ type budget struct {
 	// mem refuses every charge while the relay's memory is past its line, nil for no backstop
 	mem *backstop
 	now func() time.Time
-	mu  sync.Mutex
+	// after calls a function once a wait passes, which writes a count of ends no later end wrote
+	after func(time.Duration, func())
+	mu    sync.Mutex
 	// used counts every charge, byVM each VM's share of it, ending what ended requests hold
 	used   int64
 	byVM   map[string]int64
@@ -830,11 +869,13 @@ type budget struct {
 type endLine struct {
 	at time.Time
 	n  int
+	// timed is set while a wait runs that writes the count once the minute after at closes
+	timed bool
 }
 
 func newBudget(total, perVM int64) *budget {
 	return &budget{total: total, perVM: perVM, endMax: endingBudget, now: time.Now,
-		byVM: map[string]int64{}, live: map[string]map[*target]struct{}{},
+		after: endWait, byVM: map[string]int64{}, live: map[string]map[*target]struct{}{},
 		ends: map[string]*endLine{}}
 }
 
@@ -975,8 +1016,6 @@ func (b *budget) end(ended []*target) []string {
 	if len(ended) == 0 {
 		return nil
 	}
-	now := b.now()
-	var lines []string
 	for _, v := range ended {
 		v.out = true
 		b.drop(v)
@@ -989,11 +1028,24 @@ func (b *budget) end(ended []*target) []string {
 		}
 		e.n++
 	}
-	// one line a minute for each VM, and a VM with none due is forgotten after a minute
+	return b.endLines()
+}
+
+// endLines answers one line a minute for each VM with ends due, and forgets a VM with none
+func (b *budget) endLines() []string {
+	now := b.now()
+	var lines []string
 	for vm, e := range b.ends {
 		if !e.at.IsZero() && now.Sub(e.at) < endLineEvery {
+			// a count due inside the minute is written as it closes, though no later end comes
+			if e.n > 0 && !e.timed {
+				e.timed = true
+				b.after(e.at.Add(endLineEvery).Sub(now), b.flushEnds)
+			}
 			continue
 		}
+		// the minute closed, so a wait still to come finds nothing due of it
+		e.timed = false
 		if e.n == 0 {
 			delete(b.ends, vm)
 			continue
@@ -1003,6 +1055,16 @@ func (b *budget) end(ended []*target) []string {
 		e.at, e.n = now, 0
 	}
 	return lines
+}
+
+// flushEnds writes the lines due once a VM's minute closed, outside the budget's lock
+func (b *budget) flushEnds() {
+	b.mu.Lock()
+	lines := b.endLines()
+	b.mu.Unlock()
+	for _, l := range lines {
+		logf("%s", l)
+	}
 }
 
 // unlive takes a request whose handler returned off those a VM under its fair share may end

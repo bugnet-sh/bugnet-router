@@ -255,3 +255,98 @@ func TestStreamCloseDeliversItsLastFrame(t *testing.T) {
 		t.Logf("the closed gate socket let go after %v", time.Since(closed).Round(time.Millisecond))
 	})
 }
+
+// TestStreamCloseResetsATricklingGate closes a WebSocket whose gate takes 2 KiB every 3 s
+func TestStreamCloseResetsATricklingGate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits the 10 s a closed stream's gate socket may keep its last bytes")
+	}
+	// each window the gate opens would restart the user timeout, so the drain alone bounds it
+	lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
+		return setBuffers(raw, 2<<10, 0)
+	}}
+	ln, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	port := ln.Addr().(*net.TCPAddr).Port
+	got := make(chan gateRead, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		head := bufio.NewReader(c)
+		for {
+			l, err := head.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if l == "\r\n" {
+				break
+			}
+		}
+		if _, err := io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\n"+
+			"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"); err != nil {
+			return
+		}
+		n := 0
+		buf := make([]byte, 2<<10)
+		for {
+			time.Sleep(3 * time.Second)
+			k, err := io.ReadFull(head, buf)
+			n += k
+			if err != nil {
+				got <- gateRead{n, err}
+				return
+			}
+		}
+	}()
+	rc, tokA, _ := twoVMs(t)
+	held := newBudget(heldBudget, vmBudget)
+	addr, cfg := relayConfig(t, newHandler(rc, tcpGate(ln.Addr().String(), &conns{}), held))
+	c, err := tls.Dial("tcp", addr, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if _, err := io.WriteString(c, "GET /ws HTTP/1.1\r\nHost: h1.hosts.bugnet.sh\r\n"+
+		"Bugnet-Vm: "+vmA+"\r\nBugnet-Route-Token: "+tokA+"\r\nConnection: Upgrade\r\n"+
+		"Upgrade: websocket\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("the upgrade gave %v (%v)", resp, err)
+	}
+	frame := bytes.Repeat([]byte("f"), 32<<10)
+	if _, err := c.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+	waitFor(t, "the stream to end", func() bool { return held.usedNow() == 0 })
+	closed := time.Now()
+	if n := finWait1(t, port); n != 1 {
+		t.Fatalf("%d closed gate sockets queue the last frame, want 1", n)
+	}
+	for finWait1(t, port) > 0 {
+		if time.Since(closed) > streamCloseWait+2*time.Second {
+			t.Fatalf("the closed gate socket still queues the last frame after %v",
+				time.Since(closed))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Logf("the closed gate socket let go after %v", time.Since(closed).Round(time.Millisecond))
+	select {
+	case r := <-got:
+		if !errors.Is(r.err, syscall.ECONNRESET) || r.n >= len(frame) {
+			t.Errorf("the trickling gate read %d bytes and then %v, want part and a reset", r.n,
+				r.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the trickling gate never learned of the end")
+	}
+}

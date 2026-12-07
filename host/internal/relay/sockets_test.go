@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -280,4 +281,44 @@ func TestRefusedUpgradeEndsItsConnection(t *testing.T) {
 			resp.Header)
 	}
 	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
+}
+
+func TestGateCloseOptionsThatFailWriteALine(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	logf = func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	t.Cleanup(func() { logf = func(string, ...any) {} })
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	shapes := []bool{false}
+	// only Linux has the user timeout a stream's close sets
+	if runtime.GOOS == "linux" {
+		shapes = append(shapes, true)
+	}
+	for _, stream := range shapes {
+		c, err := net.Dial("tcp4", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// a socket closed under the relay refuses every option, as a sandbox forbidding them would
+		_ = c.Close()
+		_ = endGate(c, stream)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(lines) != len(shapes) {
+		t.Fatalf("%d closes whose options failed wrote %q, want a line each", len(shapes), lines)
+	}
+	for _, l := range lines {
+		if !strings.HasPrefix(l, "relay: a gate socket's close options: ") {
+			t.Errorf("a failed close option wrote %q", l)
+		}
+	}
 }

@@ -53,6 +53,8 @@ var gA = netip.MustParseAddr("10.12.0.7")
 
 func TestMain(m *testing.M) {
 	logf = func(string, ...any) {}
+	// a wait that outlived its test would write into another test's lines
+	endWait = func(time.Duration, func()) {}
 	os.Exit(m.Run())
 }
 
@@ -991,7 +993,7 @@ func TestBudget(t *testing.T) {
 		n    int64
 		want error
 	}{
-		// b at its fair share of 5 with the charge ends none of a's, though a holds past its own
+		// b past its fair share of 5 with the charge ends none of a's, though a holds past its own
 		{ta, 4, nil}, {ta, 3, errVMFull}, {ta, 2, nil}, {tb, 4, nil}, {tb, 2, errRelayFull},
 	} {
 		if err := b.take(step.t, step.n); err != step.want {

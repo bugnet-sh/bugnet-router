@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -97,14 +98,37 @@ func TestRelayUnitLive(t *testing.T) {
 
 	var gateMu sync.Mutex
 	var gateSaw []string
-	gateLn, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(relay.GatePort))
+	// a small receive buffer leaves a stream's last frame queued at the relay until the gate reads
+	lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
+		var serr error
+		if err := raw.Control(func(fd uintptr) {
+			serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4<<10)
+		}); err != nil {
+			return err
+		}
+		return serr
+	}}
+	gateLn, err := lc.Listen(context.Background(), "tcp4",
+		"127.0.0.1:"+strconv.Itoa(relay.GatePort))
 	if err != nil {
 		t.Fatal(err)
 	}
+	// closes carries how the relay ended a gate connection the gate took from its server
+	closes := make(chan gateEnd, 4)
+	// streamRead lets the stream's gate read, and streamHold keeps its end open until closed
+	streamRead, streamHold := make(chan struct{}), make(chan struct{})
 	gate := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		gateMu.Lock()
 		gateSaw = append(gateSaw, q.Header.Get(relay.HeaderVM))
 		gateMu.Unlock()
+		if answer, ok := rawAnswers[q.URL.Path]; ok {
+			var read, hold chan struct{}
+			if q.URL.Path == "/ws" {
+				read, hold = streamRead, streamHold
+			}
+			rawGate(w, answer, read, hold, closes)
+			return
+		}
 		w.Header().Set("Bugnet-Gate-Response", "1")
 		_, _ = io.WriteString(w, "gate")
 	}), ReadHeaderTimeout: 5 * time.Second}
@@ -292,6 +316,91 @@ func TestRelayUnitLive(t *testing.T) {
 			}
 		}
 	})
+	t.Run("closes its gate sockets as it sets them up", func(t *testing.T) {
+		// a request's gate gets a reset, so SO_LINGER works under the unit's sandbox
+		q, _ := http.NewRequest(http.MethodGet, "https://"+liveName+"/reset", nil)
+		q.Header.Set(relay.HeaderVM, liveVM)
+		q.Header.Set(relay.HeaderToken, token)
+		resp, err := client.Do(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("the request gave %d", resp.StatusCode)
+		}
+		if e := <-closes; !errors.Is(e.err, syscall.ECONNRESET) {
+			t.Errorf("the request's gate read %d bytes and then %v, want a reset", e.n, e.err)
+		}
+		// a stream's gate takes its last frame and an end, and the relay then lets go of the socket
+		defer close(streamHold)
+		c, err := tls.Dial("tcp4", listen, &tls.Config{RootCAs: pool, ServerName: liveName})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		if _, err := io.WriteString(c, "GET /ws HTTP/1.1\r\nHost: "+liveName+"\r\n"+
+			relay.HeaderVM+": "+liveVM+"\r\n"+relay.HeaderToken+": "+token+"\r\n"+
+			"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		up, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil || up.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("the upgrade gave %v (%v)", up, err)
+		}
+		const frame = 32 << 10
+		if _, err := c.Write(bytes.Repeat([]byte("f"), frame)); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Close()
+		out, err := systemctl(t, "show", "-p", "MainPID", "--value", "bugnet-host-relay.service")
+		pid := strings.TrimSpace(out)
+		if err != nil || pid == "" || pid == "0" {
+			t.Fatalf("no relay process: %q %v", out, err)
+		}
+		held := func() (bool, []byte) {
+			ss, err := exec.Command("ss", "-Htanp", "dport = :"+strconv.Itoa(relay.GatePort)).
+				CombinedOutput()
+			if err != nil {
+				t.Fatalf("ss: %v\n%s", err, ss)
+			}
+			return bytes.Contains(ss, []byte("pid="+pid+",")), ss
+		}
+		// the drain reads the queue the gate has not taken, and keeps the socket while it waits
+		time.Sleep(time.Second)
+		if ok, ss := held(); !ok {
+			t.Errorf("the relay let go of a stream's gate socket that still queues its frame\n%s",
+				ss)
+		}
+		close(streamRead)
+		if e := <-closes; e.n != frame || e.err != nil {
+			t.Errorf("the stream's gate read %d bytes and then %v, want %d and the end", e.n,
+				e.err, frame)
+		}
+		// the gate keeps its end open, so only the relay's close takes the socket from it
+		for end := time.Now().Add(3 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+			ok, ss := held()
+			if !ok {
+				break
+			}
+			if time.Now().After(end) {
+				t.Fatalf("the relay still holds a gate socket 3 s after its gate took all\n%s", ss)
+			}
+		}
+		// a close option or a queue read the sandbox refused would have written its line
+		id, _ := systemctl(t, "show", "-p", "InvocationID", "--value",
+			"bugnet-host-relay.service")
+		journal, _ := exec.Command("journalctl", "_SYSTEMD_INVOCATION_ID="+strings.TrimSpace(id),
+			"-o", "cat", "--no-pager").CombinedOutput()
+		for _, bad := range []string{"relay: a gate socket's close options",
+			"relay: a stream gate socket's queue"} {
+			if bytes.Contains(journal, []byte(bad)) {
+				t.Errorf("the relay's journal holds %q\n%s", bad, journal)
+			}
+		}
+	})
 	t.Run("serves a new pair within 10 s", func(t *testing.T) {
 		putPair(t, chainB, keyB)
 		deadline := time.Now().Add(20 * time.Second)
@@ -310,6 +419,50 @@ func TestRelayUnitLive(t *testing.T) {
 			time.Sleep(500 * time.Millisecond)
 		}
 	})
+}
+
+// rawAnswers are the answers a gate writes on a connection it takes from its server, by path
+var rawAnswers = map[string]string{
+	"/reset": "HTTP/1.1 200 OK\r\nBugnet-Gate-Response: 1\r\nContent-Length: 0\r\n\r\n",
+	"/ws": "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n" +
+		"Upgrade: websocket\r\n\r\n",
+}
+
+// gateEnd is what a gate read after its answer, and how its read ended
+type gateEnd struct {
+	n   int64
+	err error
+}
+
+// rawGate answers on the connection it takes from the gate's server, then reads it to its end
+func rawGate(w http.ResponseWriter, answer string, read, hold chan struct{}, ends chan<- gateEnd) {
+	c, brw, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		ends <- gateEnd{err: err}
+		return
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+	if _, err := io.WriteString(c, answer); err != nil {
+		ends <- gateEnd{err: err}
+		return
+	}
+	// a stream's gate reads once read closes and keeps its end open until hold closes
+	waitClosed(read)
+	n, err := io.Copy(io.Discard, brw.Reader)
+	ends <- gateEnd{n, err}
+	waitClosed(hold)
+}
+
+// waitClosed waits for ch to close, 15 s at most, and not at all for a nil ch
+func waitClosed(ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+	select {
+	case <-ch:
+	case <-time.After(15 * time.Second):
+	}
 }
 
 func systemctl(t *testing.T, args ...string) (string, error) {

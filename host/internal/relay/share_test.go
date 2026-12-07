@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -188,6 +189,12 @@ func TestEndLines(t *testing.T) {
 	clk := &clock{now: time.Unix(1000, 0)}
 	b := newBudget(1<<30, 1<<30)
 	b.now = clk.Now
+	var waits []time.Duration
+	var flushes []func()
+	b.after = func(d time.Duration, f func()) {
+		waits = append(waits, d)
+		flushes = append(flushes, f)
+	}
 	const vmC = "vm-cccccccccccccccccccc"
 	end := func(d time.Duration, ids ...string) []string {
 		t.Helper()
@@ -228,15 +235,49 @@ func TestEndLines(t *testing.T) {
 	if len(lines) != 0 {
 		t.Errorf("end wrote %q itself, where its caller writes once the budget is let go", lines)
 	}
+	// a's second end set one wait for the rest of its minute, and a later end wrote its count
+	if !slices.Equal(waits, []time.Duration{50 * time.Second}) {
+		t.Fatalf("the ends set waits %v, want one of 50s", waits)
+	}
+	flushes[0]()
+	if len(lines) != 0 {
+		t.Errorf("a's wait wrote %q, though a's count was written", lines)
+	}
+	// c's second end comes inside its minute and no end follows, so its wait writes the count
+	if got := end(10*time.Second, vmC); got != nil {
+		t.Errorf("c's second end wrote %q inside its minute", got)
+	}
+	if len(waits) != 2 || waits[1] != 50*time.Second {
+		t.Fatalf("c's second end set waits %v, want a second one of 50s", waits)
+	}
+	clk.add(50 * time.Second)
+	flushes[1]()
+	if want := []string{line(1, vmC)}; !slices.Equal(lines, want) {
+		t.Errorf("c's wait wrote %q, want %q", lines, want)
+	}
+	if _, ok := b.ends[vmA]; ok || len(waits) != 2 {
+		t.Errorf("a with nothing due is kept %v, and %d waits were set", ok, len(waits))
+	}
 }
 
 // shareGate holds what VMs past the first five send, answers the sixth, and counts the requests
 type shareGate struct {
 	ok     string
 	upload bool
-	mu     sync.Mutex
-	heads  map[string]int
-	conns  []net.Conn
+	// hints sends 103 answers that never end, and takes reads every upload and answers nothing
+	hints bool
+	takes bool
+	mu    sync.Mutex
+	heads map[string]int
+	conns []net.Conn
+}
+
+func (g *shareGate) closeAll() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, c := range g.conns {
+		_ = c.Close()
+	}
 }
 
 func (g *shareGate) count(id string) int {
@@ -274,6 +315,14 @@ func (g *shareGate) dial(context.Context, netip.Addr) (net.Conn, error) {
 			_, _ = io.Copy(io.Discard, br)
 		case g.upload:
 			// the gate takes no upload and gives no answer, so the request holds its charge
+		case g.hints:
+			for {
+				if _, err := io.WriteString(gateSide, earlyHint); err != nil {
+					return
+				}
+			}
+		case g.takes:
+			_, _ = io.Copy(io.Discard, br)
 		default:
 			if _, err := io.WriteString(gateSide, streamAnswer); err != nil {
 				return
@@ -292,6 +341,10 @@ func (g *shareGate) dial(context.Context, netip.Addr) (net.Conn, error) {
 // streamAnswer is an answer that never ends, which a visitor who reads nothing stalls
 const streamAnswer = "HTTP/1.1 200 OK\r\nContent-Length: 100000000000\r\n\r\n"
 
+// earlyHint is a 103 answer of about 2 KiB, which the relay forwards to the edge as it comes
+var earlyHint = "HTTP/1.1 103 Early Hints\r\nLink: </" + strings.Repeat("h", 2<<10) +
+	">; rel=preload\r\n\r\n"
+
 // smallReads dials the relay with a small receive buffer, so a visitor who reads nothing stalls
 func smallReads(addr string, cfg *tls.Config) (*tls.Conn, error) {
 	d := &net.Dialer{Control: func(_, _ string, raw syscall.RawConn) error {
@@ -309,6 +362,112 @@ func TestRelayEndsARequestPastItsFairShare(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) { fairShare(t, upload) })
 	}
+	// a request whose handler waits on its edge lets go once ended, whatever the edge holds back
+	t.Run("endless hints", func(t *testing.T) { endStalled(t, true) })
+	t.Run("an upload its visitor stalls", func(t *testing.T) { endStalled(t, false) })
+}
+
+// endStalled stalls a request of vmA on its visitor, which then holds on, and ends it for vmB
+func endStalled(t *testing.T, hints bool) {
+	rc, tokA, tokB := twoVMs(t)
+	g := &shareGate{ok: vmB, hints: hints, takes: !hints, heads: map[string]int{}}
+	t.Cleanup(g.closeAll)
+	held := newBudget(64<<20, 64<<20)
+	addr, cfg := relayConfig(t, newHandler(rc, g.dial, held))
+	head := func(vm, tok string) string {
+		return "Host: h1.hosts.bugnet.sh\r\nBugnet-Vm: " + vm + "\r\nBugnet-Route-Token: " + tok +
+			"\r\n"
+	}
+	c, err := smallReads(addr, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	// the visitor reads no hint, or sends 1 KiB of its upload and then nothing
+	q := "GET /hints HTTP/1.1\r\n" + head(vmA, tokA) + "\r\n"
+	if !hints {
+		q = "POST /up HTTP/1.1\r\n" + head(vmA, tokA) + "Content-Length: 100000000\r\n\r\n" +
+			strings.Repeat("u", 1<<10)
+	}
+	if _, err := io.WriteString(c, q); err != nil {
+		t.Fatal(err)
+	}
+	var stalled int64
+	waitFor(t, "vm a's request to stall", func() bool {
+		time.Sleep(200 * time.Millisecond)
+		held.mu.Lock()
+		now := held.byVM[vmA]
+		held.mu.Unlock()
+		was := stalled
+		stalled = now
+		return now > 0 && now == was && g.count(vmA) == 1
+	})
+	qb := "GET /x HTTP/1.1\r\n" + head(vmB, tokB) + "\r\n"
+	parsed, err := http.ReadRequest(bufio.NewReader(strings.NewReader(qb)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nb := requestCost + downloadCost + requestBytes(parsed)
+	if stalled <= nb {
+		t.Fatalf("vm a's stalled request holds %d, want more than b's request's %d", stalled, nb)
+	}
+	// a stands past its fair share of a relay where b's request does not fit beside it
+	held.mu.Lock()
+	held.total = stalled + nb - 1
+	held.mu.Unlock()
+	cb, err := tls.Dial("tcp", addr, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cb.Close() })
+	if _, err := io.WriteString(cb, qb); err != nil {
+		t.Fatal(err)
+	}
+	_ = cb.SetReadDeadline(time.Now().Add(5 * time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(cb), nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("vm b's request gave %v (%v), want 200", resp, err)
+	}
+	ended := time.Now()
+	for {
+		held.mu.Lock()
+		ending, left := held.ending, held.byVM[vmA]
+		held.mu.Unlock()
+		if ending == 0 && left == 0 {
+			break
+		}
+		if time.Since(ended) > 2*time.Second {
+			t.Fatalf("vm a's ended request still holds %d in ending %v after its end", ending,
+				time.Since(ended).Round(time.Millisecond))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Logf("vm a's ended request let go %v after its end",
+		time.Since(ended).Round(time.Millisecond))
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if hints {
+		// the visitor's answer had started with its hints, so its connection ends
+		got, err := io.ReadAll(c)
+		if errors.Is(err, os.ErrDeadlineExceeded) ||
+			!strings.HasPrefix(string(got), "HTTP/1.1 103") ||
+			strings.Contains(string(got), "HTTP/1.1 200") {
+			t.Errorf("vm a's visitor read %d bytes of hints and %v, want its connection to end",
+				len(got), err)
+		}
+	} else {
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatalf("vm a's visitor got %v, want 503", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusServiceUnavailable || string(b) != errEnded.Error()+"\n" {
+			t.Errorf("vm a's visitor got %d %q, want 503 %q", resp.StatusCode, b, errEnded)
+		}
+	}
+	_ = c.Close()
+	_ = cb.Close()
+	g.closeAll()
+	waitFor(t, "the budget to empty", func() bool { return held.usedNow() == 0 })
 }
 
 func fairShare(t *testing.T, upload bool) {

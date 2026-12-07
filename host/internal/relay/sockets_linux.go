@@ -22,3 +22,19 @@ func setUserTimeout(c *net.TCPConn, d time.Duration) error {
 	}
 	return serr
 }
+
+// unacked is what a socket queues that its peer has not acknowledged, its FIN counted
+func unacked(c *net.TCPConn) (int, error) {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var n int
+	var ierr error
+	if err := raw.Control(func(fd uintptr) {
+		n, ierr = unix.IoctlGetInt(int(fd), unix.SIOCOUTQ)
+	}); err != nil {
+		return 0, err
+	}
+	return n, ierr
+}
