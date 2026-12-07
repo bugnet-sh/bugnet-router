@@ -44,11 +44,14 @@ func hostToml(t *testing.T) hostcfg.Config {
 
 func TestServeAPIRefusesUnpinned(t *testing.T) {
 	cfg := hostToml(t)
+	for i := range cfg.Identities {
+		cfg.Identities[i].CertSHA256 = ""
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	err := serveAPI(ctx, cfg, http.NotFoundHandler(), core.ServerTLSFiles(t.TempDir()))
 	if err == nil || !strings.Contains(err.Error(), "self-client") {
-		t.Errorf("the API serves host.toml's empty pins: %v", err)
+		t.Errorf("the API serves empty pins: %v", err)
 	}
 }
 
