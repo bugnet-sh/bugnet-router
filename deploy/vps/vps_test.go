@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/bugnet-sh/bugnet-router/internal/config"
 	"github.com/bugnet-sh/bugnet-router/internal/testenv"
 )
 
@@ -1660,5 +1661,28 @@ func TestRouterWorkerReadsRemoteCerts(t *testing.T) {
 		t.Errorf("cmd_deploy must make the users before the units and the certificate directory "+
 			"before router-worker restarts: users %d, units %d, certs %d, worker %d",
 			users, units, certs, worker)
+	}
+}
+
+// TestRouterUnitsLoadSelfKey checks both router units load the self key router.toml names
+func TestRouterUnitsLoadSelfKey(t *testing.T) {
+	cfg, err := config.LoadFile("config/router.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Self.KeyCredential != "self_client_key" {
+		t.Fatalf("router.toml names the self key %q, want self_client_key", cfg.Self.KeyCredential)
+	}
+	const want = "LoadCredential=self_client_key:/etc/bugnet/keys/self-client-key.pem"
+	for _, unit := range []string{"router-api@.service", "router-worker.service"} {
+		var found int
+		for l := range strings.SplitSeq(read(t, filepath.Join("systemd", unit)), "\n") {
+			if l == want {
+				found++
+			}
+		}
+		if found != 1 {
+			t.Errorf("%s holds %q %d times, want once", unit, want, found)
+		}
 	}
 }

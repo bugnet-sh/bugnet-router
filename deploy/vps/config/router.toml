@@ -6,7 +6,7 @@
 # pubkey` (bugnet-payments deploy/README.md section 5). router-api refuses to start while empty.
 order_token_public_key = "loAtatGXwc4DPBvSFHHjSShoEDhB/eam3sZCFuYHzHw="
 packages_file = "/etc/bugnet/packages.json"
-providers = ["boat", "e2b", "boxd", "lium"]
+providers = ["self", "boat", "e2b", "boxd", "lium"]   # the cut, [images] keeps the three out
 gpu_order = ["lium"]          # GPU packages land on Lium alone, hf waits (founder, 2026-11-17)
 deployment_id = "main"
 events_url = "http://127.0.0.1:8447/v1/events"
@@ -34,7 +34,7 @@ ssh_port = 2201               # this VPS keeps admin SSH on 2222, so the SSH gat
 egress_host = "egress.bugnet.sh"
 
 [previews]
-providers = ["boat", "e2b", "boxd"]
+providers = ["self", "boat", "e2b", "boxd"]
 
 [ssh]
 providers = []                # a provider joins once its SSH rows pass on production
@@ -42,7 +42,7 @@ host_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ5Uj5xh80oFhcYJCELNpDMzCVBjPg
 
 [secrets]
 # x402 pays only on providers listed here
-providers = ["boat", "e2b", "boxd"]
+providers = ["self", "boat", "e2b", "boxd"]
 egress_ips = ["62.72.21.74", "2a02:4780:c:ab47::1"]
 ca_cert_file = "/etc/bugnet/egress-ca.pem"
 ca_version = 1
@@ -58,6 +58,7 @@ allowed_shared_hosts = []     # deploy.sh writes this line from the reviewed ind
 [wallets]
 use_payer = true
 require_payer = false
+max_concurrent = 1000000      # decision 12.9, no per-wallet cap, the check's maximum
 emit_events = true
 # TODO(Payments): the fee payer's address from `pnpm cli keys show`
 facilitator_addresses = ["AxsYqFSYfxJKJgj8iTCJhVWLi1mphAx6Sh3cMLMdqyyr"]
@@ -73,13 +74,14 @@ base_url = "https://sessions.bugnet.sh"
 markup = 0.10
 quote_hold = "45m"
 quote_rise_micros = 30000
-max_window = "120m"       # founder pick 2 a, 2026-12-01
+max_window = "24h"        # decision 12.5 c, day-long windows from the cut
 max_gpu_window = "10m"    # founder F1 c, 2026-12-01: off until a Lium top-up
 
 [pricing.overhead]
 boat = "10s"
 boxd = "10s"
 e2b = "15s"
+self = "0s"                   # the paid clock is the whole price
 
 [boxd]
 usd_per_eur = 1.12
@@ -89,6 +91,61 @@ enabled = false
 
 [reconcile]
 cost_alert_fraction = 0.03
+
+[abuse]
+self_degraded = "provider_failed"  # a self VM that stays degraded is an outage
+self_abuse = "control_lost"   # decision 12.15 a, a detector end gives a strike, abuse blocks
+self_crash_outage = false     # true once the lab shows no guest can cause vmm_crash or oom
+
+[self]                        # Bugnet's own server, every CPU start from the cut
+addr = "62.210.129.131:7443"
+server_name = "h1.hosts.bugnet.sh"   # the name in the daemon's certificate
+gate_host = "h1.hosts.bugnet.sh"     # a gate route is https://h1.hosts.bugnet.sh
+ca_file = "/etc/bugnet/self-ca.pem"
+cert_file = "/etc/bugnet/self-client.pem"
+key_credential = "self_client_key"   # LoadCredential of /etc/bugnet/keys/self-client-key.pem
+vcpu_hour_price_micros = 900  # decision 12.1 b, the user's price, c sets 3500
+gib_hour_price_micros = 700   # per memory GiB-hour, c sets 1800, disk is not charged
+min_order_micros = 1000       # least price of a start, a window or an extension, a sets 0
+max_lifetime = "24h7m"        # decision 12.5 c
+max_concurrent = 512          # count cap, the daemon's memory admission is the real gate
+creates_per_second = 2
+ops_per_second = 500          # one bucket for every call to the server, measured in Task 34
+ready_timeout = "60s"
+harden_required = true
+harden_no_gateway = true      # the VM's gateway is the host
+harden_allow = []
+
+# The five templates the daemon builds, the canary for probes alone
+[[self.sizes]]
+name = "canary"
+vcpu = 1
+memory_mib = 512
+disk_gib = 4
+
+[[self.sizes]]
+name = "2x2"
+vcpu = 2
+memory_mib = 2048
+disk_gib = 10
+
+[[self.sizes]]
+name = "2x4"
+vcpu = 2
+memory_mib = 4096
+disk_gib = 40
+
+[[self.sizes]]
+name = "4x8"
+vcpu = 4
+memory_mib = 8192
+disk_gib = 10
+
+[[self.sizes]]
+name = "4x12"
+vcpu = 4
+memory_mib = 12288
+disk_gib = 100
 
 [lium]                        # GPU pods since 2026-11-17, never in secrets, previews or ssh
 max_concurrent = 3            # also sets the balance headroom, small while the balance is
@@ -188,6 +245,14 @@ vcpu = 12
 memory_mib = 184320
 disk_gib = 180
 max_hourly_micros = 2900000
+
+[images]                      # boat, e2b and boxd lack 2026.12.1, so take no new start or quote
+accept = ["2026.12.1"]
+exempt = ["local", "lium"]
+
+[images.self]                 # the templates the daemon builds and keeps by version
+version = "2026.12.1"
+# os and tools come from deploy/image/builds/prod-2026.12.1.json in Task 35b
 
 [images.lium]                 # from deploy/image/builds/prod-2026.11.3.json, as images.e2b
 version = "2026.11.3"

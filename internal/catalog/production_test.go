@@ -2,6 +2,7 @@ package catalog_test
 
 import (
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,9 +30,20 @@ func productionEngine(t *testing.T) (*placement.Engine, config.Config) {
 // productionRegistry builds production's providers from its settings with stand-in secrets
 func productionRegistry(t *testing.T) (*provider.Registry, config.Config) {
 	t.Helper()
+	return productionRegistryWith(t, nil)
+}
+
+// productionRegistryWith builds production's providers once set, when not nil, changed the settings
+func productionRegistryWith(
+	t *testing.T, set func(*config.Config),
+) (*provider.Registry, config.Config) {
+	t.Helper()
 	cfg, err := config.LoadFile("../../deploy/vps/config/router.toml")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if set != nil {
+		set(&cfg)
 	}
 	cfg.ProviderKeys = map[string]string{}
 	for _, name := range cfg.Providers {
@@ -90,6 +102,42 @@ func TestProductionCatalog(t *testing.T) {
 	}
 }
 
+// TestProductionCatalogAtTheCut lands every CPU package on self alone and xlarge on its 4x12 size
+func TestProductionCatalogAtTheCut(t *testing.T) {
+	c, err := catalog.Load("../../config/packages.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, cfg := productionEngine(t)
+	for _, p := range c.All() {
+		if p.Resources.GPUCount > 0 {
+			continue
+		}
+		in := placement.Inputs{Package: p, Rule: cfg.Pricing.Rule, ImageAccept: cfg.Images.Accept}
+		if got := landed(e.Lands(in)); len(got) != 1 || !strings.HasPrefix(got[0], "self ") {
+			t.Errorf("package %s lands on %q, want self alone", p.ID, got)
+		}
+	}
+	x, ok := c.Get("xlarge-10m")
+	want := provider.Resources{VCPU: 4, MemoryMiB: 12288, DiskGiB: 100}
+	if !ok || x.Resources != want {
+		t.Fatalf("xlarge-10m is %+v, want %+v", x.Resources, want)
+	}
+	in := placement.Inputs{Package: x, Rule: cfg.Pricing.Rule, ImageAccept: cfg.Images.Accept}
+	if got := landed(e.Lands(in)); len(got) != 1 || got[0] != "self 4x12" {
+		t.Errorf("xlarge-10m lands on %q, want self 4x12", got)
+	}
+}
+
+// landed names each landing's provider and size
+func landed(lands []placement.Landing) []string {
+	var out []string
+	for _, l := range lands {
+		out = append(out, l.Provider.Name()+" "+l.Size.Name)
+	}
+	return out
+}
+
 // TestProductionWindows holds each production start package's longest window to a server, under
 // the shipped settings, the kill switch and the founder's longest windows
 func TestProductionWindows(t *testing.T) {
@@ -98,7 +146,7 @@ func TestProductionWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg, cfg := productionRegistry(t)
-	most := catalog.Windows{CPU: 120, GPU: 110}
+	most := catalog.Windows{CPU: 1440, GPU: 110}
 	if w := cfg.Pricing.Windows; w.CPU > most.CPU || w.GPU > most.GPU {
 		t.Fatalf("production windows %+v, want at most %+v", w, most)
 	}
@@ -111,6 +159,11 @@ func TestProductionWindows(t *testing.T) {
 	// Lium already runs the 110-minute window a top-up would turn on
 	if !ok || lium.MaxLifetime < 110*time.Minute+placement.LifetimeSlack {
 		t.Errorf("lium runs %s at most, want 110m and the slack", lium.MaxLifetime)
+	}
+	// self runs the day-long CPU window the cut sells
+	day := time.Duration(most.CPU)*time.Minute + placement.LifetimeSlack
+	if self, ok := caps["self"]; !ok || self.MaxLifetime < day {
+		t.Errorf("self runs %s at most, want %d minutes and the slack", self.MaxLifetime, most.CPU)
 	}
 	if got := placement.LongestRun(caps["e2b"].MaxLifetime, 10, 120); got != 50 {
 		t.Errorf("e2b's longest 10-minute window is %d, want 50", got)

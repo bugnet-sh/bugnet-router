@@ -11,6 +11,8 @@ Group=bugnet-router
 SupplementaryGroups=valkey bugnet-certs
 ExecStart=/opt/bugnet/router/current/router-worker -config /etc/bugnet/router.toml
 EnvironmentFile=/etc/bugnet/router.env
+# The self client key, which deploy.sh mtls-host installs, reaches it only as a credential
+LoadCredential=self_client_key:/etc/bugnet/keys/self-client-key.pem
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict
