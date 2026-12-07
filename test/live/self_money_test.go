@@ -136,6 +136,12 @@ func (s *stack) selfSettings(t *testing.T, m map[string]any) {
 		t.Fatal("live: config/dev.toml has no [self] addr, so a self stack has no daemon, its " +
 			"dev identity's settings belong there")
 	}
+	// The rows load these settings from test/live too, so the files are named from the checkout
+	for _, k := range []string{"ca_file", "cert_file", "cert_dir"} {
+		if v, _ := self[k].(string); v != "" && !filepath.IsAbs(v) {
+			self[k] = filepath.Join(s.root, v)
+		}
+	}
 	dev, _ := m["packages_file"].(string)
 	m["packages_file"] = s.selfPackages(t, dev)
 	s.selfChannel(t, m)

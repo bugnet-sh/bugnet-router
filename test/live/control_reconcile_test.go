@@ -90,7 +90,14 @@ func watchStates(
 // two sandboxes, and records what Inspect reads and the class CP 6.3 gives it.
 func rowGuestStops(t *testing.T, s *stack) {
 	p := liveAdapter(t, s.provider)
-	for _, stop := range []string{"sudo poweroff", "sudo kill -9 1"} {
+	stops := []string{"sudo poweroff", "sudo kill -9 1"}
+	if s.provider == "self" {
+		// self's image has no poweroff and its init, as any VM's, ignores SIGKILL, so root's two
+		// stops are the reboot call poweroff -f makes and a kernel crash
+		stops = []string{asRoot + `$S python3 -c 'import ctypes, os; os.sync(); ` +
+			`ctypes.CDLL(None).reboot(0x4321FEDC)'`, asRoot + `echo c | $S tee /proc/sysrq-trigger`}
+	}
+	for _, stop := range stops {
 		h := s.sandbox(t, xferPackage)
 		placement := kv(s.dev(t, "get", "--handle", h))["placement_id"]
 		sum := s.owned(t, p, placement)
