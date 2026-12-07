@@ -697,10 +697,7 @@ func TestSELF7(t *testing.T) {
 			if !ok || e.Code != provider.CodeCapacity || !e.Unmade {
 				t.Errorf("a create past the start line gave %v, want capacity and unmade", err)
 			}
-			var total int64
-			for _, ref := range refs {
-				total += r.h.memoryCurrent(ctx, t, r.record(ctx, t, ref))
-			}
+			total := r.h.memoryOf(ctx, t, refs)
 			h := r.fresh(ctx, t)
 			mean := int64(0)
 			if len(refs) > 0 {
@@ -711,6 +708,32 @@ func TestSELF7(t *testing.T) {
 				total>>20, h.GetUsedMib(), h.GetBudgetMib(), h.GetMemAvailableMib())
 		})
 	}
+}
+
+// memoryOf sums the memory.current of the VMs' cgroups, read in one SSH call
+func (h host) memoryOf(ctx context.Context, t *testing.T, refs []provider.Ref) int64 {
+	t.Helper()
+	byID := map[string]hostRecord{}
+	for _, rec := range h.records(ctx, t) {
+		byID[rec.ID] = rec
+	}
+	var files []string
+	for _, ref := range refs {
+		rec, ok := byID[ref.ID]
+		if !ok {
+			t.Fatalf("the server keeps no record of %s", ref.ID)
+		}
+		files = append(files, cgroupFile(t, rec, "memory.current"))
+	}
+	if len(files) == 0 {
+		return 0
+	}
+	var total int64
+	out := h.must(ctx, t, "cat "+strings.Join(files, " "))
+	for _, l := range strings.Fields(out) {
+		total += atoi64(t, l)
+	}
+	return total
 }
 
 // probe connects to each host and port and prints it with open or closed
