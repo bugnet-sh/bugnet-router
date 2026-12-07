@@ -21,6 +21,8 @@ import (
 // Host answers the clock, capacity, drain_by, problems and sizes for imageVersion (R16)
 func (c *Core) Host(cl Caller, imageVersion string) *hostv1.HostResponse {
 	now := c.now()
+	// the window's cordon follows the pending read window run would take now
+	pending := c.windowPending()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if cl.Production() && imageVersion != "" {
@@ -28,7 +30,7 @@ func (c *Core) Host(cl Caller, imageVersion string) *hostv1.HostResponse {
 	}
 	r, err := c.readLocked(now)
 	// a window that came reads cordoned at once, before the sweep or the timer cordons (R39)
-	c.windowDueLocked(now)
+	c.windowDueLocked(now, pending)
 	cordoned, why := c.cordonedLocked()
 	// the router compares now with its own clock, so a skewed server reads unavailable
 	out := &hostv1.HostResponse{
@@ -97,6 +99,9 @@ func (c *Core) dropNotesLocked(recs map[string]records.Record, now time.Time) {
 		case strings.HasPrefix(what, "adopt "):
 			// a record left to recovery stays a line until recovery ended it
 			keep = recs == nil || live
+		case strings.HasPrefix(what, "recovery state ") && recs != nil && known && c.vms[id] != nil:
+			// a state recovery could not write stands until the disk holds the core's state
+			keep = r.State != c.vms[id].rec.State
 		case strings.HasPrefix(what, "recovery "):
 			// recovery's line stays while its record holds a part, then an hour past its end
 			keep = recs == nil || c.vms[id] != nil || c.tombs[id] != nil || known &&

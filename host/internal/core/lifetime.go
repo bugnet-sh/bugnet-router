@@ -46,6 +46,7 @@ func (c *Core) arm(v *vm) {
 
 // Sweep is the core's 10 s round, which keeps every VM's state true without the router
 func (c *Core) Sweep() {
+	c.sweeps.Add(1)
 	now := c.now()
 	c.note("heartbeat", c.d.Heartbeat.Beat(now))
 	c.refresh(now)

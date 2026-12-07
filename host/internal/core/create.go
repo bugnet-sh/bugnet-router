@@ -74,6 +74,7 @@ type admitted struct {
 // admit runs steps 1 and 2 of spec 3.3 under the lock that also adds the charge in flight
 func (c *Core) admit(cl Caller, id string, req *hostv1.CreateVMRequest) (admitted, error) {
 	now := c.now()
+	pending := c.windowPending()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if v := c.vms[id]; v != nil {
@@ -91,7 +92,7 @@ func (c *Core) admit(cl Caller, id string, req *hostv1.CreateVMRequest) (admitte
 			"lifetime must be 1s to %v", MaxLifetime)
 	}
 	// a window that came refuses at once, so no sale lands between its time and the sweep (R39)
-	c.windowDueLocked(now)
+	c.windowDueLocked(now, pending)
 	if on, why := c.cordonedLocked(); on {
 		return admitted{}, Refuse(hostv1.RefusalCode_REFUSAL_CODE_CORDONED, "cordoned: %s", why)
 	}

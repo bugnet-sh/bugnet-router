@@ -305,9 +305,11 @@ func Install(staged, dir string, rec Record, owner int) (string, error) {
 		return "", err
 	}
 	vdir := filepath.Join(dir, rec.Version)
-	if _, err := os.Lstat(vdir); !errors.Is(err, fs.ErrNotExist) {
-		return "", fmt.Errorf("images: %s is pulled already or its folder fails: %v", rec.Version,
-			err)
+	switch _, err := os.Lstat(vdir); {
+	case err == nil:
+		return "", fmt.Errorf("images: %s is pulled already", rec.Version)
+	case !errors.Is(err, fs.ErrNotExist):
+		return "", fmt.Errorf("images: the folder of %s does not read: %w", rec.Version, err)
 	}
 	// nonblocking, so a FIFO the pull user left at the name never stalls the core
 	in, err := os.OpenFile(staged, os.O_RDONLY|noFollow|unix.O_NONBLOCK, 0)

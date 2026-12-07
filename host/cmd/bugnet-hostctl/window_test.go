@@ -68,6 +68,9 @@ func TestPingRelaysTheCoreToTheHeartbeat(t *testing.T) {
 			[]string{"reboot required", "SMART warning: \\x1b[2Jsdb"}},
 		{"a refusal", ctl.Response{Lines: []string{"state: x"}, Err: "boom"}, nil, false,
 			[]string{"state: x", "boom"}},
+		// a refusal with no reason adds no empty line, whose key would page each minute
+		{"a refusal with no reason", ctl.Response{Lines: []string{"state: x"}}, nil, false,
+			[]string{"state: x"}},
 		{"no core", ctl.Response{}, errors.New("the core does not answer"), false, nil},
 	}
 	for _, c := range cases {
@@ -148,6 +151,9 @@ func stubFiles(t *testing.T) window.Files {
 	dir := t.TempDir()
 	old := files
 	files = window.Files{Dir: dir, RebootFlag: filepath.Join(dir, "reboot-required")}
+	if err := os.Mkdir(files.ReleaseDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { files = old })
 	return files
 }

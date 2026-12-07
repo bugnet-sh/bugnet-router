@@ -372,8 +372,10 @@ func TestInstallKeepsTheBaseRootsAndRead(t *testing.T) {
 		}
 	}
 	restage(raw)
-	if _, err := Install(staged, images, rec, os.Getuid()); err == nil {
-		t.Error("a second install of 2026.12.1 replaced the base")
+	if _, err := Install(staged, images, rec, os.Getuid()); err == nil ||
+		!strings.Contains(err.Error(), "is pulled already") ||
+		strings.Contains(err.Error(), "<nil>") {
+		t.Errorf("a second install of 2026.12.1 gave %v", err)
 	}
 	// a staged file whose bytes changed after the pull is refused
 	other := recordOf(base(9), gz(t, base(9)))

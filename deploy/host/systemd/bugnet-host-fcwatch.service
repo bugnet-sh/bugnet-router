@@ -1,5 +1,5 @@
 # The release check (spec 7.8), Firecracker's newest release into fc-release.json for the core
-# It writes by temp file and rename in the root-owned state folder (R39)
+# Of /var/lib/bugnet-host it sees the release folder alone, which the core makes (R39, R53)
 [Unit]
 Description=Bugnet self host Firecracker release check
 After=network-online.target
@@ -9,12 +9,9 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/opt/bugnet/host/current/bugnet-hostctl fc-watch
 TimeoutStartSec=2min
-ReadWritePaths=/var/lib/bugnet-host
-# The rename needs the folder, so what it holds that fcwatch never writes is shut off below it
-InaccessiblePaths=-/var/lib/bugnet-host/keys
-ReadOnlyPaths=-/var/lib/bugnet-host/templates -/var/lib/bugnet-host/vms
-ReadOnlyPaths=-/var/lib/bugnet-host/relay -/var/lib/bugnet-host/logs
-ReadOnlyPaths=-/var/lib/bugnet-host/images
+# A missing release folder fails the unit, so fcwatch never makes it or a link in its place
+TemporaryFileSystem=/var/lib/bugnet-host:ro
+BindPaths=/var/lib/bugnet-host/release
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes

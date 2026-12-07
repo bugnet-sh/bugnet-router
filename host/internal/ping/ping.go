@@ -1,6 +1,7 @@
 // Package ping sends the self host's outside heartbeat, one per run of the ping timer (12.12 a)
 // A missed ping or a fail ping pages a person, so the addresses are secrets never printed
 // A service pages as its check goes down, so a new line first sends an ok ping, then the fail
+// A line's key folds its VM ids, times and lone numbers, and a key absent an hour is forgotten
 package ping
 
 import (
@@ -8,13 +9,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 )
 
@@ -24,11 +29,27 @@ const (
 	maxAnswer = 64 << 10
 )
 
-// The bounds of the seen file, its keys and its size
+// The bounds of the seen file, its keys and its size, each line a time, a tab and a key
 const (
 	maxKeys     = 1024
 	maxKeyBytes = 512
-	maxSeen     = maxKeys * (maxKeyBytes + 1)
+	maxSeen     = maxKeys * (maxKeyBytes + 22)
+)
+
+// forgetAfter is how long a key may be absent before its line pages again as new
+const forgetAfter = time.Hour
+
+// tempAge is how old another run's temp file must be before a save removes it
+const tempAge = time.Minute
+
+// emptyKey is the key of an empty line, which a line of its own can never read as
+const emptyKey = "\x00empty"
+
+// The tokens a line's key folds, a VM's id and an RFC 3339 time, each one variable value
+var (
+	vmIDRE = regexp.MustCompile(`\bvm-[0-9a-f]{20}\b`)
+	timeRE = regexp.MustCompile(`[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}` +
+		`(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})`)
 )
 
 // Run sends one heartbeat, a GET to okURL while all reads ok, else the lines POSTed to failURL
@@ -40,6 +61,8 @@ func Run(ctx context.Context, status func() (ok bool, problems []string, err err
 // Seen is the file of the line keys the fail pings carried since the last ok ping, none if empty
 type Seen struct {
 	Path string
+	// Now is when a key was last seen, time.Now unless a test sets it
+	Now func() time.Time
 }
 
 // Run is the package's Run, with an ok ping just before a fail ping that carries a new line
@@ -62,7 +85,7 @@ func (s Seen) Run(ctx context.Context, status func() (ok bool, problems []string
 			return err
 		}
 		// the check is up, so the next line pages with no ok ping before it
-		if prev, err := s.load(); err != nil || len(prev) > 0 {
+		if prev, err := s.load(s.now()); err != nil || len(prev) > 0 {
 			return s.save(nil)
 		}
 		return nil
@@ -70,14 +93,18 @@ func (s Seen) Run(ctx context.Context, status func() (ok bool, problems []string
 	if s.Path == "" {
 		return send(ctx, c, http.MethodPost, "fail", failURL, body(problems))
 	}
-	prev, err := s.load()
+	now := s.now()
+	loaded, err := s.load(now)
 	if err != nil {
-		prev = nil
+		loaded = nil
 		problems = append(problems, fmt.Sprintf("heartbeat state unreadable: %v", err))
 	}
-	keys, fresh := merge(prev, problems)
+	// a key absent an hour is forgotten, so its line pages again once it comes back
+	prev := maps.Clone(loaded)
+	maps.DeleteFunc(prev, func(_ string, at time.Time) bool { return now.Sub(at) > forgetAfter })
+	keys, fresh := merge(prev, problems, now)
 	// the check is down while fail pings were sent, so only an ok ping lets a new line page
-	again := len(prev) > 0 && fresh
+	again := len(loaded) > 0 && fresh
 	// the keys are kept before any ping, so a file that cannot be written never pings twice a run
 	if err := s.save(keys); err != nil {
 		again = false
@@ -87,31 +114,53 @@ func (s Seen) Run(ctx context.Context, status func() (ok bool, problems []string
 	if again {
 		// an ok ping that failed leaves the check down, so the next run sends it again
 		if okErr = send(ctx, c, http.MethodGet, "ok", okURL, ""); okErr != nil {
-			_ = s.save(prev)
+			_ = s.save(loaded)
 		}
 	}
 	// the keys stay after a failed fail ping, the next one turning a check still up down
 	return errors.Join(okErr, send(ctx, c, http.MethodPost, "fail", failURL, body(problems)))
 }
 
-// key is a line with each run of digits one # and control bytes spaces, cut at maxKeyBytes
+// now is the run's time, which stamps each key a line carries
+func (s Seen) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+// key folds a line's VM ids, times and lone numbers to #, a number inside a name kept as it is
 func key(line string) string {
+	if line == "" {
+		return emptyKey
+	}
+	line = vmIDRE.ReplaceAllString(line, "vm-#")
+	line = timeRE.ReplaceAllString(line, "#")
+	rs := []rune(line)
 	var b strings.Builder
-	digits := false
-	for _, r := range line {
-		switch {
-		case r >= '0' && r <= '9':
-			if !digits {
-				b.WriteByte('#')
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		if isDigit(r) {
+			j := i
+			for j < len(rs) && isDigit(rs[j]) {
+				j++
 			}
-			digits = true
+			// a size, a version or a device such as 2x2, 1.18.1 or nvme0n1 pages on its own
+			lone := (i == 0 || !inName(rs[i-1])) && (j == len(rs) || !inName(rs[j]) &&
+				!(rs[j] == '.' && j+1 < len(rs) && isDigit(rs[j+1])))
+			if lone {
+				b.WriteByte('#')
+			} else {
+				b.WriteString(string(rs[i:j]))
+			}
+			i = j - 1
 			continue
-		case unicode.IsControl(r):
+		}
+		if unicode.IsControl(r) {
 			b.WriteByte(' ')
-		default:
+		} else {
 			b.WriteRune(r)
 		}
-		digits = false
 	}
 	k := b.String()
 	if len(k) > maxKeyBytes {
@@ -120,39 +169,47 @@ func key(line string) string {
 	return k
 }
 
-// merge adds the lines' keys to prev, sorted, and says whether a line's key was not in prev
-func merge(prev, lines []string) ([]string, bool) {
-	out := slices.Clone(prev)
+func isDigit(r rune) bool { return r >= '0' && r <= '9' }
+
+// inName says whether a rune beside digits makes them part of a name, size, version or device
+func inName(r rune) bool {
+	return isDigit(r) || unicode.IsLetter(r) || r == '.' || r == '_' || r == '-'
+}
+
+// merge adds the lines' keys to prev stamped now, and says whether a line's key was not in prev
+func merge(prev map[string]time.Time, lines []string, now time.Time) (map[string]time.Time,
+	bool) {
+	out := maps.Clone(prev)
+	if out == nil {
+		out = map[string]time.Time{}
+	}
 	fresh := false
 	for _, l := range lines {
 		k := key(l)
-		if !slices.Contains(prev, k) {
+		if _, ok := prev[k]; !ok {
 			fresh = true
 		}
-		if !slices.Contains(out, k) {
-			out = append(out, k)
-		}
+		out[k] = now
 	}
-	slices.Sort(out)
 	// past maxKeys the file keeps the newest lines alone, and a run that still overflows sends
 	// no ok ping, so a host with too many lines never flaps its check
 	if len(out) > maxKeys {
-		out = out[:0]
+		out = map[string]time.Time{}
 		for _, l := range lines {
-			if k := key(l); !slices.Contains(out, k) {
-				out = append(out, k)
-			}
+			out[key(l)] = now
 		}
-		slices.Sort(out)
 		if len(out) > maxKeys {
-			return out[:maxKeys], false
+			for _, k := range slices.Sorted(maps.Keys(out))[maxKeys:] {
+				delete(out, k)
+			}
+			return out, false
 		}
 	}
 	return out, fresh
 }
 
-// load reads the seen keys, a missing file none, never through a link
-func (s Seen) load() ([]string, error) {
+// load reads the seen keys and when each was last seen, a missing file none, never by a link
+func (s Seen) load(now time.Time) (map[string]time.Time, error) {
 	f, err := os.OpenFile(s.Path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -173,29 +230,37 @@ func (s Seen) load() ([]string, error) {
 	if len(b) > maxSeen {
 		return nil, fmt.Errorf("%s is over %d bytes", s.Path, maxSeen)
 	}
-	var keys []string
-	for k := range strings.SplitSeq(string(b), "\n") {
-		if k != "" {
-			keys = append(keys, k)
+	keys := map[string]time.Time{}
+	for l := range strings.SplitSeq(string(b), "\n") {
+		if l == "" {
+			continue
 		}
+		// a line with no readable time reads as seen now, so it is forgotten an hour from this run
+		at, k := now, l
+		if stamp, rest, ok := strings.Cut(l, "\t"); ok {
+			if sec, err := strconv.ParseInt(stamp, 10, 64); err == nil {
+				at, k = time.Unix(sec, 0), rest
+			}
+		}
+		keys[k] = at
 	}
 	return keys, nil
 }
 
-// save writes the keys whole by temp file and rename, none for no path
-func (s Seen) save(keys []string) error {
+// save writes the keys whole by temp file, rename and a sync of the folder, none for no path
+func (s Seen) save(keys map[string]time.Time) error {
 	if s.Path == "" {
 		return nil
 	}
-	dir := filepath.Dir(s.Path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(s.Path)+".tmp-*")
+	dir, name := filepath.Dir(s.Path), filepath.Base(s.Path)
+	tmp, err := os.CreateTemp(dir, "."+name+".tmp-*")
 	if err != nil {
 		return err
 	}
+	dropTemps(dir, name, tmp)
 	var b strings.Builder
-	for _, k := range keys {
-		b.WriteString(k)
-		b.WriteByte('\n')
+	for _, k := range slices.Sorted(maps.Keys(keys)) {
+		fmt.Fprintf(&b, "%d\t%s\n", keys[k].Unix(), k)
 	}
 	_, err = tmp.WriteString(b.String())
 	if err == nil {
@@ -209,8 +274,34 @@ func (s Seen) save(keys []string) error {
 	}
 	if err != nil {
 		_ = os.Remove(tmp.Name())
+		return err
 	}
-	return err
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
+}
+
+// dropTemps removes the temp files of name an earlier run left, older than mine by tempAge
+func dropTemps(dir, name string, mine *os.File) {
+	st, err := mine.Stat()
+	if err != nil {
+		return
+	}
+	left, err := filepath.Glob(filepath.Join(dir, "."+name+".tmp-*"))
+	if err != nil {
+		return
+	}
+	for _, p := range left {
+		// the age is read against my temp's own time, so a run that is writing keeps its file
+		fi, err := os.Lstat(p)
+		if err == nil && p != mine.Name() && fi.Mode().IsRegular() &&
+			st.ModTime().Sub(fi.ModTime()) > tempAge {
+			_ = os.Remove(p)
+		}
+	}
 }
 
 // check refuses an address that is not https with a host, naming which and never its value

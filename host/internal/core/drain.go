@@ -79,10 +79,23 @@ func (c *Core) liveFC() []string {
 	return live
 }
 
-// windowDueLocked cordons once the announced window came, before any sweep or timer (R39)
-func (c *Core) windowDueLocked(now time.Time) bool {
-	// the window's value stands only while the last sweep read a fix pending
-	if c.winDrain.IsZero() || now.Before(c.winDrain) {
+// windowPending reads afresh whether a fix pends, as window run reads it, a core with no facts yes
+func (c *Core) windowPending() bool {
+	return c.d.Facts == nil || c.pending()
+}
+
+// windowDueLocked holds the window's cordon once it came, on the pending read window run takes
+func (c *Core) windowDueLocked(now time.Time, pending bool) bool {
+	_, on := c.cordons[cordonWindow]
+	switch {
+	case c.windowRuns:
+		// a running window holds its cordon until the reboot
+		return true
+	case !on && (c.winDrain.IsZero() || now.Before(c.winDrain)):
+		return false
+	case !pending:
+		// with nothing pending window run skips the window, so no reader sees it cordon
+		delete(c.cordons, cordonWindow)
 		return false
 	}
 	c.cordons[cordonWindow] = windowReason
@@ -104,7 +117,7 @@ func (c *Core) updateWindow(now time.Time) {
 		c.winDrain = time.Time{}
 		delete(c.cordons, cordonWindow)
 		c.noteLocked("window", nil)
-	case cordoned || c.windowDueLocked(now):
+	case cordoned || c.windowDueLocked(now, true):
 		// the window came with the fix still pending, so a late timer never reopens sales (R39)
 		c.backstopLocked(now)
 	default:
@@ -141,6 +154,13 @@ func (c *Core) RunWindow(ctx context.Context, now bool) ([]string, error) {
 	t := c.now()
 	c.mu.Lock()
 	switch {
+	// a running window answers so whatever pends, as Host reads it cordoned for the window
+	case c.windowRuns && !now:
+		c.mu.Unlock()
+		return []string{"a window runs already"}, nil
+	case c.windowRuns:
+		c.mu.Unlock()
+		return nil, errors.New("a window runs already")
 	case !pending:
 		c.mu.Unlock()
 		return []string{"nothing is pending, the window is skipped"}, nil
@@ -154,12 +174,6 @@ func (c *Core) RunWindow(ctx context.Context, now bool) ([]string, error) {
 		c.mu.Unlock()
 		return []string{fmt.Sprintf("a fix is pending for the window at %s, nothing is done now",
 			at)}, nil
-	case c.windowRuns && !now:
-		c.mu.Unlock()
-		return []string{"a window runs already"}, nil
-	case c.windowRuns:
-		c.mu.Unlock()
-		return nil, errors.New("a window runs already")
 	}
 	gen := c.startWindowLocked()
 	c.mu.Unlock()
@@ -233,7 +247,8 @@ func (c *Core) awaitProduction(ctx context.Context, gen int) (int, error) {
 		// an uncordon moves the generation on, so a run it called off never reboots
 		if c.winGen != gen || !on {
 			if c.winGen == gen {
-				c.windowRuns = false
+				// a called-off run leaves the backstop the window it was started for
+				c.windowRuns, c.winStarted = false, time.Time{}
 			}
 			c.mu.Unlock()
 			return -1, nil

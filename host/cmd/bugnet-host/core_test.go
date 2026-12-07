@@ -176,7 +176,7 @@ func TestOnePullAtATime(t *testing.T) {
 		BlobSHA256: strings.Repeat("2b", 32), KernelSHA256: strings.Repeat("3c", 32)}
 	rec.Digest = "sha256:" + rec.BlobSHA256
 	if _, err := a.pullImage(context.Background(), rec); err == nil ||
-		!strings.Contains(err.Error(), "another image pull runs") {
+		!strings.Contains(err.Error(), "an image pull or a template retire runs") {
 		t.Errorf("a second pull gave %v", err)
 	}
 }
@@ -328,4 +328,45 @@ func TestOneCorePerStateFolder(t *testing.T) {
 		t.Fatalf("the lock stayed taken after the first core ended: %v", err)
 	}
 	_ = again.Close()
+}
+
+// TestWindowRunsOnTheCoresContext runs a window on the core's context, so a dropped call ends none
+func TestWindowRunsOnTheCoresContext(t *testing.T) {
+	life, stop := context.WithCancel(context.Background())
+	defer stop()
+	var got []context.Context
+	a := &app{life: life, runWindow: func(ctx context.Context, now bool) ([]string, error) {
+		got = append(got, ctx)
+		return []string{"rebooting"}, nil
+	}}
+	req, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, now := range []bool{true, false} {
+		if resp := a.window(now)(req, ctl.Parsed{}); !resp.OK {
+			t.Errorf("window now=%v answered %+v", now, resp)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("the window ran %d times", len(got))
+	}
+	for i, ctx := range got {
+		if ctx.Err() != nil {
+			t.Errorf("run %d got the ended request's context", i)
+		}
+	}
+	stop()
+	if got[0].Err() == nil {
+		t.Error("the run's context outlives the core's")
+	}
+}
+
+// TestRetireAndPullExcludeEachOther keeps a retire from removing the folder a pull installs
+func TestRetireAndPullExcludeEachOther(t *testing.T) {
+	a := &app{images: t.TempDir()}
+	a.pullMu.Lock()
+	resp := a.templateRetire(context.Background(), ctl.Parsed{Args: []string{"2026.12.1"}})
+	a.pullMu.Unlock()
+	if resp.OK || !strings.Contains(resp.Err, "an image pull or a template retire runs") {
+		t.Errorf("a retire during a pull answered %+v", resp)
+	}
 }

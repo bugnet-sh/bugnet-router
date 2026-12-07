@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	hostv1 "github.com/bugnet-sh/bugnet-proto/gen/go/bugnet/host/v1"
@@ -194,7 +195,9 @@ type Core struct {
 	// recordHolds names the record each number is held for until recovery adopts or ends it
 	recordHolds map[int]string
 	// holds are the checks that keep admission closed until they pass (spec 3.11)
-	holds        map[string]func() error
+	holds map[string]func() error
+	// sweeps counts the sweeps begun, read with no lock
+	sweeps       atomic.Uint64
 	usedMiB      int64
 	useErr       error
 	templatesMiB int64
@@ -723,8 +726,8 @@ func (c *Core) Uncordon() {
 		delete(c.cordons, k)
 	}
 	c.escapes = nil
-	// a running window sees its generation move on and stops, and a later window may run
-	c.windowRuns = false
+	// a running window sees its generation move on and stops, and the backstop may run it again
+	c.windowRuns, c.winStarted = false, time.Time{}
 	c.winGen++
 	now := c.now()
 	if !c.opDrain.After(now) {

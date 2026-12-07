@@ -15,7 +15,12 @@ import (
 func files(t *testing.T) Files {
 	t.Helper()
 	dir := t.TempDir()
-	return Files{Dir: dir, RebootFlag: filepath.Join(dir, "reboot-required")}
+	f := Files{Dir: dir, RebootFlag: filepath.Join(dir, "reboot-required")}
+	// the core makes the release check's folder, which fcwatch alone writes in
+	if err := os.Mkdir(f.ReleaseDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return f
 }
 
 func put(t *testing.T, f Files, name, body string) {
@@ -153,7 +158,7 @@ func TestWriteReleaseByRename(t *testing.T) {
 	if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(f.Dir, ReleaseFile)
+	path := filepath.Join(f.ReleaseDir(), ReleaseFile)
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +240,7 @@ func TestFilesSeenAtIsUTC(t *testing.T) {
 	if err := f.WriteRelease(Release{Latest: "v1.18.1", SeenAt: local}); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(filepath.Join(f.Dir, ReleaseFile))
+	b, err := os.ReadFile(filepath.Join(f.ReleaseDir(), ReleaseFile))
 	if err != nil || !strings.Contains(string(b), `"2026-12-07T16:00:00Z"`) {
 		t.Errorf("the release reads %q, %v", b, err)
 	}
@@ -293,8 +298,8 @@ func TestSavedWindow(t *testing.T) {
 
 func TestWritesDropOldTemps(t *testing.T) {
 	f := files(t)
-	old := filepath.Join(f.Dir, "."+ReleaseFile+".tmp-crashed")
-	young := filepath.Join(f.Dir, "."+ReleaseFile+".tmp-writing")
+	old := filepath.Join(f.ReleaseDir(), "."+ReleaseFile+".tmp-crashed")
+	young := filepath.Join(f.ReleaseDir(), "."+ReleaseFile+".tmp-writing")
 	other := filepath.Join(f.Dir, "."+SecurityFile+".tmp-crashed")
 	long := time.Now().Add(-2 * time.Hour)
 	for _, p := range []string{old, young, other} {
@@ -318,5 +323,30 @@ func TestWritesDropOldTemps(t *testing.T) {
 		if _, err := os.Lstat(p); err != nil {
 			t.Errorf("%s is gone: %v", filepath.Base(p), err)
 		}
+	}
+}
+
+// TestReleaseLivesInItsOwnFolder writes fc-release.json in the folder fcwatch alone may write
+func TestReleaseLivesInItsOwnFolder(t *testing.T) {
+	f := files(t)
+	if got := f.ReleaseDir(); got != filepath.Join(f.Dir, "release") {
+		t.Errorf("the release folder is %s", got)
+	}
+	if err := f.WriteRelease(Release{Latest: "v1.18.1", SeenAt: at(7, 16, 0, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.ReleaseDir(), ReleaseFile)); err != nil {
+		t.Errorf("the release is not in its folder: %v", err)
+	}
+	if es, _ := os.ReadDir(f.Dir); len(es) != 1 || es[0].Name() != "release" {
+		t.Errorf("the state folder holds %v, want the release folder alone", es)
+	}
+	// fcwatch never makes its folder, which its unit binds in, so a missing one fails the write
+	g := Files{Dir: t.TempDir()}
+	if err := g.WriteRelease(Release{Latest: "v1.18.1", SeenAt: at(7, 16, 0, 0)}); err == nil {
+		t.Error("a write with no release folder made one")
+	}
+	if es, _ := os.ReadDir(g.Dir); len(es) != 0 {
+		t.Errorf("a failed write left %v", es)
 	}
 }

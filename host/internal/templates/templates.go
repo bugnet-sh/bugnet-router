@@ -42,12 +42,6 @@ var growArgv = []string{"resize2fs", "/dev/vda"}
 // guestWait bounds each guest step of a build, a resize of 100 GiB among them
 var guestWait = 5 * time.Minute
 
-// The waits of a template volume's delete while a clone or the builder still holds it (R28)
-const (
-	deleteTries = 50
-	deleteGap   = 100 * time.Millisecond
-)
-
 // Built is one template's record, what its build measured (spec 4.3 step 6)
 type Built struct {
 	Version      string    `json:"version"`
@@ -96,6 +90,8 @@ type Builders interface {
 	NewBuilder(ctx context.Context, size hostcfg.Size) (Builder, error)
 	// Using counts the version's VMs, those that run or end and those in their create
 	Using(version string) (vms, creating int)
+	// DeleteVolume deletes a volume, retrying while its device is open, a sweep then retrying it
+	DeleteVolume(id uint32) error
 }
 
 // Disks is the thin pool a template's disk lives in, disk.Pool in production
@@ -103,8 +99,6 @@ type Disks interface {
 	AttachOrigin(baseFile string) (string, error)
 	NewFromOrigin(sizeGiB int, originDev string) (uint32, string, error)
 	Deactivate(id uint32) error
-	// Delete answers disk.ErrBusy while the volume is open
-	Delete(id uint32) error
 	DetachOrigin(baseFile string) error
 }
 
@@ -124,8 +118,6 @@ type Deps struct {
 
 	// snap is BootAndSnapshot unless a test sets it
 	snap func(ctx context.Context, b Boot) (memory.Template, error)
-	// sleep is time.Sleep unless a test sets it
-	sleep func(time.Duration)
 }
 
 func (d Deps) check() error {
@@ -158,15 +150,12 @@ func Build(ctx context.Context, d Deps, version, sizeName string) (_ Built, err 
 	if !ok {
 		return Built{}, fmt.Errorf("templates: host.toml has no size %q", sizeName)
 	}
-	now, snap, sleep := d.Now, d.snap, d.sleep
+	now, snap := d.Now, d.snap
 	if now == nil {
 		now = time.Now
 	}
 	if snap == nil {
 		snap = BootAndSnapshot
-	}
-	if sleep == nil {
-		sleep = time.Sleep
 	}
 	rec, base, err := images.Read(d.Images, version)
 	if err != nil {
@@ -197,7 +186,8 @@ func Build(ctx context.Context, d Deps, version, sizeName string) (_ Built, err 
 	kept := false
 	defer func() {
 		if !kept {
-			err = errors.Join(err, deleteVolume(d.Disks, thin, sleep))
+			// a volume that stays busy is the core's to delete on its sweep, so none is left
+			err = errors.Join(err, d.Builders.DeleteVolume(thin))
 		}
 	}()
 	b, err := d.Builders.NewBuilder(ctx, size)
@@ -305,10 +295,6 @@ func Retire(d Deps, version string) error {
 	if !records.ValidImageVersion(version) {
 		return fmt.Errorf("templates: version %q is not like 2026.12.1", version)
 	}
-	sleep := d.sleep
-	if sleep == nil {
-		sleep = time.Sleep
-	}
 	// no create takes the version from here, and Using counts every create that took it before
 	if err := d.Store.retiring(version, true); err != nil {
 		return err
@@ -333,8 +319,10 @@ func Retire(d Deps, version string) error {
 		if err := removeRecord(filepath.Join(d.Store.dir, version, r.Size)); err != nil {
 			return err
 		}
-		if err := deleteVolume(d.Disks, r.ThinID, sleep); err != nil {
-			return err
+		if err := d.Builders.DeleteVolume(r.ThinID); err != nil {
+			// no record names the volume now, so the core's sweep deletes it, never a lost id
+			return fmt.Errorf("templates: the volume %d of %s %s stays, the core deletes it on "+
+				"its sweep, retire again then: %w", r.ThinID, version, r.Size, err)
 		}
 	}
 	// every size folder's files go, a crashed retire's too, a folder of way C copies kept
@@ -358,18 +346,6 @@ func Retire(d Deps, version string) error {
 		return err
 	}
 	return images.Remove(d.Images, version)
-}
-
-// deleteVolume deletes a template's volume, retrying while its device is still open (R28)
-func deleteVolume(d Disks, id uint32, sleep func(time.Duration)) error {
-	var err error
-	for range deleteTries {
-		if err = d.Delete(id); err == nil || !errors.Is(err, disk.ErrBusy) {
-			return err
-		}
-		sleep(deleteGap)
-	}
-	return err
 }
 
 // removeRecord removes a template's record, after which no start reads the folder as a template
@@ -585,13 +561,16 @@ func (s *Store) begin(k key) error {
 		return fmt.Errorf("templates: %s is being retired", k.version)
 	}
 	dir := filepath.Join(s.dir, k.version, k.size)
-	if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+	switch _, err := os.Lstat(dir); {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return fmt.Errorf("templates: %s %s does not read: %w", k.version, k.size, err)
+	default:
 		if r, rerr := readRecord(dir, k.version, k.size); rerr == nil && !s.current(r) {
 			return fmt.Errorf("templates: %s %s exists from Firecracker %s, the host runs %s, "+
 				"retire the version first", k.version, k.size, r.FCVersion, s.fc)
 		}
-		return fmt.Errorf("templates: %s %s exists, retire the version first: %v", k.version,
-			k.size, err)
+		return fmt.Errorf("templates: %s %s exists, retire the version first", k.version, k.size)
 	}
 	s.builds[k] = 0
 	return nil

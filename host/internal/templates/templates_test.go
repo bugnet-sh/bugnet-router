@@ -316,6 +316,13 @@ func (d *fakeDisks) Delete(id uint32) error {
 }
 
 func (d *fakeDisks) DetachOrigin(base string) error {
+	d.mu.Lock()
+	live := len(d.live)
+	d.mu.Unlock()
+	// the pool refuses while a volume reads the base, every volume of the rig reads its one base
+	if live > 0 {
+		return fmt.Errorf("disk: %d volumes still read %s", live, base)
+	}
 	d.note("detach " + filepath.Base(filepath.Dir(base)))
 	return nil
 }
@@ -330,6 +337,9 @@ type fakeBuilders struct {
 	guest    *guest
 	stage    string
 	buildErr error
+	// disks is the rig's pool, pending the volumes a delete left for the sweep
+	disks   *fakeDisks
+	pending []uint32
 }
 
 func (f *fakeBuilders) NewBuilder(_ context.Context, s hostcfg.Size) (Builder, error) {
@@ -340,6 +350,31 @@ func (f *fakeBuilders) NewBuilder(_ context.Context, s hostcfg.Size) (Builder, e
 	}
 	f.built = append(f.built, s.Name)
 	return &fakeBuilder{f: f}, nil
+}
+
+// DeleteVolume tries a delete once, a busy volume left for sweep as the core's sweep retries it
+func (f *fakeBuilders) DeleteVolume(id uint32) error {
+	err := f.disks.Delete(id)
+	if err != nil {
+		f.mu.Lock()
+		f.pending = append(f.pending, id)
+		f.mu.Unlock()
+	}
+	return err
+}
+
+// sweep deletes the volumes left pending, as the core's sweep does once a device lets go
+func (f *fakeBuilders) sweep() {
+	f.mu.Lock()
+	ids := f.pending
+	f.pending = nil
+	f.mu.Unlock()
+	f.disks.mu.Lock()
+	f.disks.busyTimes = 0
+	f.disks.mu.Unlock()
+	for _, id := range ids {
+		_ = f.DeleteVolume(id)
+	}
 }
 
 func (f *fakeBuilders) Using(version string) (int, int) {
@@ -394,7 +429,8 @@ func newRig(t *testing.T, share bool) *rig {
 		}
 	}
 	pullFor(t, imgs, r.version, sha(kernel))
-	r.builds = &fakeBuilders{vms: map[string][2]int{}, guest: &guest{tmp: "1777\n"}, stage: tpls}
+	r.builds = &fakeBuilders{vms: map[string][2]int{}, guest: &guest{tmp: "1777\n"}, stage: tpls,
+		disks: r.disks}
 	var mu sync.Mutex
 	store := NewStore(tpls, "1.18.0", func(p string) error {
 		mu.Lock()
@@ -861,4 +897,53 @@ func TestRetireClearsWhatACrashLeft(t *testing.T) {
 		t.Fatal(err)
 	}
 	pullFor(t, r.d.Images, r.version, sha([]byte("the guest kernel")))
+}
+
+// TestARetireLeavesABusyVolumeToTheCore hands a volume still busy to the core's sweep
+func TestARetireLeavesABusyVolumeToTheCore(t *testing.T) {
+	r := newRig(t, true)
+	if _, err := Build(context.Background(), r.d, r.version, "2x2"); err != nil {
+		t.Fatal(err)
+	}
+	_, thin, _ := r.d.Store.Get(r.version, "2x2")
+	r.disks.mu.Lock()
+	r.disks.busyTimes = 100
+	r.disks.mu.Unlock()
+	if err := Retire(r.d, r.version); err == nil {
+		t.Fatal("a retire whose volume stays busy answered nil")
+	}
+	// the record is gone, so no retire names the volume, and the base stays while it lives
+	if err := Retire(r.d, r.version); err == nil {
+		t.Errorf("a second retire answered nil while volume %d lives", thin)
+	}
+	r.builds.sweep()
+	if err := Retire(r.d, r.version); err != nil {
+		t.Fatalf("a retire after the core's sweep deleted the volume: %v", err)
+	}
+	r.disks.mu.Lock()
+	live := r.disks.live[thin]
+	r.disks.mu.Unlock()
+	if live {
+		t.Errorf("volume %d lives after the retire", thin)
+	}
+	if _, _, err := images.Read(r.d.Images, r.version); err == nil {
+		t.Error("the retired version's base stays")
+	}
+}
+
+// TestBuildOverLeftoversNamesNoNilError says what a folder with no record is, no nil error
+func TestBuildOverLeftoversNamesNoNilError(t *testing.T) {
+	r := newRig(t, true)
+	left := filepath.Join(r.d.Store.dir, r.version, "2x2")
+	if err := os.MkdirAll(left, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(left, memory.MemFile), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Build(context.Background(), r.d, r.version, "2x2")
+	if err == nil || strings.Contains(err.Error(), "<nil>") ||
+		!strings.Contains(err.Error(), "retire the version first") {
+		t.Errorf("a build over a crashed retire's leftovers gave %v", err)
+	}
 }

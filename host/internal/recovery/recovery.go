@@ -42,6 +42,8 @@ type Core interface {
 	EndRecord(r records.Record, reason string, at time.Time) error
 	// HoldWhile keeps admission closed while check fails, each sweep checking again
 	HoldWhile(what string, check func() error) error
+	// Sweeps counts the core's sweeps, so the checks of one sweep share one status wait
+	Sweeps() uint64
 	// ReclaimNetns tears down an orphan netns, its number held until a sweep removed it
 	ReclaimNetns(n int) error
 	// DeleteVolume deletes an orphan volume, a sweep retrying it while it fails
@@ -158,17 +160,54 @@ const (
 	statusWait = 5 * time.Second
 )
 
+// errBudget is a status wait the sweep's shared wait cut short, so the next sweep waits again
+var errBudget = errors.New("the sweep's status wait ran out, the next sweep waits again")
+
 // recov is one recovery's state, the report it fills and the heartbeat it read
 type recov struct {
 	d       Deps
 	rep     Report
 	reasons []string
 	boot    string
-	// waits are the status polls left, which every VM's wait shares so silent waiters cost it once
-	waits int
+	// sweepWait is the status wait the checks of one sweep share, renewed each sweep
+	sweepWait *budget
+	// budget is what this check's status waits spend, nil at start where each VM waits its own
+	budget *budget
 	// beat is the earlier core's last heartbeat, when VMs that died unseen ended
 	beat    time.Time
 	beatErr error
+}
+
+// budget is status polls one sweep's checks share, so held VMs stall a sweep for one wait
+type budget struct {
+	mu    sync.Mutex
+	set   bool
+	sweep uint64
+	left  int
+}
+
+// renew gives the budget a whole wait once a new sweep reads it
+func (b *budget) renew(sweep uint64, polls int) *budget {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.set || b.sweep != sweep {
+		b.set, b.sweep, b.left = true, sweep, polls
+	}
+	return b
+}
+
+// spend takes one poll's wait, false once the sweep's wait is spent, a nil budget never spent
+func (b *budget) spend() bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.left <= 0 {
+		return false
+	}
+	b.left--
+	return true
 }
 
 // Run decides each record's end or adoption by spec 3.11, the core's paths act, an error cordons
@@ -186,7 +225,7 @@ func Run(ctx context.Context, d Deps) (Report, error) {
 		d.StatusWait = statusWait
 	}
 	r := &recov{d: d, rep: Report{Ended: map[string]string{}}, boot: d.Core.BootID(),
-		waits: int(d.StatusWait / statusGap)}
+		sweepWait: &budget{}}
 	// 1, the host table and the jail tmpfs, each a hold until it reads right
 	r.hold("host table", r.checkHostTable)
 	r.hold("jail tmpfs", r.checkJailMount)
@@ -199,15 +238,29 @@ func Run(ctx context.Context, d Deps) (Report, error) {
 	r.beat, r.beatErr = d.Heartbeat.Last()
 	// 2 to 6, each record ended or adopted by the core's own paths
 	r.records(ctx, all)
-	// 7, what no record names
-	r.orphans()
+	// 7, what no record names, a sweep running it when the records do not read now
+	stepped := r.orphans()
 	// 8, the bases and templates read back, then the clock, before admission opens
 	r.hold("origins", r.attachOrigins)
 	r.hold("templates", r.reload)
 	r.hold("chrony", r.checkClock)
 	r.rep.Reason = strings.Join(r.reasons, "; ")
-	d.Core.EndRecovery()
+	if stepped {
+		d.Core.EndRecovery()
+	}
 	return r.rep, nil
+}
+
+// fresh is the state of a sweep's check, which reports to no one and spends the sweep's wait
+func (r *recov) fresh() *recov {
+	return &recov{d: r.d, rep: Report{Ended: map[string]string{}}, boot: r.boot,
+		sweepWait: r.sweepWait, budget: r.sweepWait.renew(r.d.Core.Sweeps(), r.polls()),
+		beat: r.beat, beatErr: r.beatErr}
+}
+
+// polls is how many status reads one VM's whole wait takes
+func (r *recov) polls() int {
+	return max(readTries, int(r.d.StatusWait/statusGap))
 }
 
 // check refuses deps recovery cannot run with
@@ -368,11 +421,11 @@ func (r *recov) vmmRuns(pid int, start uint64) (bool, error) {
 	})
 }
 
-// status reads a VM's waiter status, polling while its waiter may still write it (spec 3.11)
+// status reads a VM's waiter status, each VM waiting its own while its waiter may write it (3.11)
 func (r *recov) status(id string, wait bool) (waiter.Status, bool, error) {
 	tries, gap := readTries, readGap
 	if wait {
-		tries, gap = max(readTries, r.waits), statusGap
+		tries, gap = r.polls(), statusGap
 	}
 	var err error
 	for i := range tries {
@@ -382,12 +435,14 @@ func (r *recov) status(id string, wait bool) (waiter.Status, bool, error) {
 			(ok || !wait) {
 			return st, ok, nil
 		}
-		if i < tries-1 {
-			r.d.Sleep(gap)
-			if wait && r.waits > 0 {
-				r.waits--
-			}
+		if i == tries-1 {
+			break
 		}
+		// a sweep's checks share one wait, a VM it cut short waited for again at the next
+		if wait && !r.budget.spend() {
+			return waiter.Status{}, false, errBudget
+		}
+		r.d.Sleep(gap)
 	}
 	return waiter.Status{}, false, err
 }
@@ -445,6 +500,8 @@ func (r *recov) fateOf(rec records.Record, now time.Time) fate {
 	holding := up || upErr != nil
 	st, ok, err := r.status(rec.ID, holding)
 	switch {
+	case errors.Is(err, errBudget):
+		return fate{unread: fmt.Errorf("status of %s: %w", rec.ID, err)}
 	case err != nil:
 		// a status that does not read is no status, as the core's own watch reads it
 		r.note("status "+rec.ID, err)
@@ -464,26 +521,49 @@ func (r *recov) fateOf(rec records.Record, now time.Time) fate {
 }
 
 // end ends a record through the core, counting it once its tombstone is on disk
-func (r *recov) end(rec records.Record, reason string, at time.Time) {
-	r.finish(rec, reason, at)
-	if got, ok, err := r.d.Records.Get(rec.ID); err == nil && ok &&
+func (r *recov) end(rec records.Record, reason string, at time.Time) error {
+	err := r.finish(rec, reason, at)
+	if got, ok, gerr := r.d.Records.Get(rec.ID); gerr == nil && ok &&
 		got.State == records.StateGone {
 		r.rep.Ended[rec.ID] = got.EndReason
 	}
+	return err
 }
 
 // finish hands a record to the core's destroy path, a slot it did not take a line
-func (r *recov) finish(rec records.Record, reason string, at time.Time) {
-	// a failure after the core took the slot is the core's to retry, with its own line
-	if err := r.d.Core.EndRecord(rec, reason, at); errors.Is(err, core.ErrNotTaken) {
-		r.note("end "+rec.ID, err)
+func (r *recov) finish(rec records.Record, reason string, at time.Time) error {
+	err := r.d.Core.EndRecord(rec, reason, at)
+	if !errors.Is(err, core.ErrNotTaken) {
+		// a failure after the core took the slot is the core's to retry, with its own line
+		r.note("end "+rec.ID, nil)
+		return nil
 	}
+	r.note("end "+rec.ID, err)
+	if errors.Is(err, core.ErrRecordUnread) {
+		// the core ended nothing, so the caller holds admission and a sweep ends it again
+		return err
+	}
+	return nil
+}
+
+// again holds admission for an end whose record did not read, each sweep ending it again
+func (r *recov) again(rec records.Record, reason string, at time.Time) {
+	first := true
+	r.hold("end "+rec.ID, func() error {
+		l := r
+		if first {
+			first = false
+		} else {
+			l = r.fresh()
+		}
+		return l.finish(rec, reason, at)
+	})
 }
 
 // overdue ends a VM at or past its expiry by its lifetime, unless it ended on its own before
-func (r *recov) overdue(rec records.Record, f fate, now time.Time) bool {
+func (r *recov) overdue(rec records.Record, f fate, now time.Time) (bool, error) {
 	if now.Before(rec.ExpiresAt) {
-		return false
+		return false, nil
 	}
 	at := f.at
 	switch {
@@ -491,10 +571,9 @@ func (r *recov) overdue(rec records.Record, f fate, now time.Time) bool {
 		// no lifetime timer ran while the core was down, its end is now
 		at = now
 	case f.at.Before(rec.ExpiresAt):
-		return false
+		return false, nil
 	}
-	r.end(rec, records.EndLifetime, at)
-	return true
+	return true, r.end(rec, records.EndLifetime, at)
 }
 
 // records ends or adopts every record in the order of spec 3.11
@@ -516,15 +595,17 @@ func (r *recov) records(ctx context.Context, all []records.Record) {
 			creating = append(creating, rec)
 		case rec.HostBootID != r.boot:
 			// 2, a VM of an earlier boot died with the host
-			r.end(rec, records.EndHostReboot, r.beatFor(rec))
+			if at := r.beatFor(rec); r.end(rec, records.EndHostReboot, at) != nil {
+				r.again(rec, records.EndHostReboot, at)
+			}
 		default:
 			f := r.fateOf(rec, now)
 			// 3, no lifetime timer ran while the core was down, so overdue VMs end first
-			switch {
-			case r.overdue(rec, f, now):
-			case f.unread != nil:
+			switch ended, err := r.overdue(rec, f, now); {
+			case err != nil || !ended && f.unread != nil:
+				// a VM whose end or process did not read is held, a sweep deciding it again
 				r.later(rec)
-			default:
+			case !ended:
 				live = append(live, found{rec, f})
 			}
 		}
@@ -542,17 +623,21 @@ func (r *recov) records(ctx context.Context, all []records.Record) {
 	}
 	// 5, the VMs whose process is gone, by why it ended
 	for _, l := range live {
-		if !l.fate.alive {
-			r.end(l.rec, l.fate.reason, l.fate.at)
+		if !l.fate.alive && r.end(l.rec, l.fate.reason, l.fate.at) != nil {
+			r.later(l.rec)
 		}
 	}
 	// 6, creates the core never finished
 	for _, rec := range creating {
-		r.end(rec, records.EndCreateFailed, time.Time{})
+		if r.end(rec, records.EndCreateFailed, time.Time{}) != nil {
+			r.again(rec, records.EndCreateFailed, time.Time{})
+		}
 	}
 	// tombstones whose slot an earlier core never freed, finished keeping their end
 	for _, rec := range unfreed {
-		r.finish(rec, rec.EndReason, rec.EndedAt)
+		if r.finish(rec, rec.EndReason, rec.EndedAt) != nil {
+			r.again(rec, rec.EndReason, rec.EndedAt)
+		}
 	}
 }
 
@@ -630,11 +715,10 @@ func (r *recov) take(rec records.Record, now time.Time) error {
 	case f.unread != nil:
 		return f.unread
 	case f.alive:
-		r.end(rec, records.EndVMMCrash, now)
+		return r.end(rec, records.EndVMMCrash, now)
 	default:
-		r.end(rec, f.reason, f.at)
+		return r.end(rec, f.reason, f.at)
 	}
-	return nil
 }
 
 // later holds admission for a VM whose process did not read, each sweep reading it again
@@ -646,8 +730,7 @@ func (r *recov) later(rec records.Record) {
 		if first {
 			first = false
 		} else {
-			l = &recov{d: r.d, rep: Report{Ended: map[string]string{}}, boot: r.boot,
-				waits: int(r.d.StatusWait / statusGap), beat: r.beat, beatErr: r.beatErr}
+			l = r.fresh()
 		}
 		got, ok, err := l.d.Records.Get(id)
 		switch {
@@ -658,16 +741,15 @@ func (r *recov) later(rec records.Record) {
 		}
 		now := l.d.Now()
 		f := l.fateOf(got, now)
-		switch {
-		case l.overdue(got, f, now):
+		switch ended, err := l.overdue(got, f, now); {
+		case ended:
+			return err
 		case f.unread != nil:
 			return f.unread
 		case f.alive:
 			return l.take(got, now)
-		default:
-			l.end(got, f.reason, f.at)
 		}
-		return nil
+		return l.end(got, f.reason, f.at)
 	})
 }
 
@@ -706,14 +788,34 @@ func holders(all []records.Record) held {
 	return h
 }
 
-// orphans kills and removes every part no record holds, as E2B does at every start (step 7)
-func (r *recov) orphans() {
-	all, err := r.d.Records.All()
-	if err != nil {
-		// a part no record is known to hold is never guessed at
-		r.note("orphans", err)
-		return
-	}
+// orphans runs step 7 once the records read, answering false when a sweep's check runs it
+func (r *recov) orphans() bool {
+	ran, first := false, true
+	r.hold("orphans", func() error {
+		l, atStart := r, first
+		first = false
+		if !atStart {
+			l = r.fresh()
+		}
+		all, err := l.d.Records.All()
+		if err != nil {
+			// a part no record is known to hold is never guessed at, so the step waits for a read
+			return fmt.Errorf("orphans unread: %w", err)
+		}
+		l.orphanParts(all)
+		if !atStart {
+			// recovery ends with the step it could not run as the core started, the pool after it
+			l.d.Core.EndRecovery()
+		}
+		ran = atStart
+		return nil
+	})
+	r.orphanLeftovers()
+	return ran
+}
+
+// orphanParts kills and removes every part no record holds, as E2B does at every start (step 7)
+func (r *recov) orphanParts(all []records.Record) {
 	h := holders(all)
 	found := func(kind string, names []string, err error) []string {
 		r.note("orphan "+kind, err)
@@ -757,6 +859,17 @@ func (r *recov) orphans() {
 		}
 	}
 	r.orphanVolumes(h)
+	strays, err := r.d.Records.RemoveStrayFiles()
+	r.note("orphan waiter files", err)
+	r.rep.Orphans += len(strays)
+}
+
+// orphanLeftovers removes what an earlier core left that no record names, its helpers and files
+func (r *recov) orphanLeftovers() {
+	found := func(kind string, names []string, err error) []string {
+		r.note("orphan "+kind, err)
+		return names
+	}
 	groups, err := r.d.Parts.Helpers()
 	for _, g := range found("helpers", groups, err) {
 		r.removed("helper "+filepath.Base(g), r.d.Cgroups.RemoveGroup(g))
@@ -764,9 +877,6 @@ func (r *recov) orphans() {
 	slotsLeft, err := r.d.Records.RemoveSlotFiles()
 	r.note("orphan slot files", err)
 	r.rep.Orphans += len(slotsLeft)
-	strays, err := r.d.Records.RemoveStrayFiles()
-	r.note("orphan waiter files", err)
-	r.rep.Orphans += len(strays)
 	r.removeFiles("gate", r.d.Cfg.Relay.CertDir, gateTemp)
 	r.removeCopies()
 }

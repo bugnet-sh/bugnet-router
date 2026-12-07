@@ -80,7 +80,8 @@ func coreLines() (bool, []string, error) {
 			return false, nil, a.err
 		}
 		lines := slices.Clone(a.resp.Lines)
-		if !a.resp.OK {
+		// a refusal's reason is one more line, an empty one none
+		if !a.resp.OK && a.resp.Err != "" {
 			lines = append(lines, a.resp.Err)
 		}
 		for i, l := range lines {

@@ -130,6 +130,10 @@ func runCore(ctx context.Context, cfg hostcfg.Config, p paths, logger *log.Logge
 	if err := os.MkdirAll(cfg.Firecracker.TemplatesDir, 0o755); err != nil {
 		return err
 	}
+	// the release check's unit binds this folder in, all of the state folder it may write
+	if err := os.MkdirAll(filepath.Join(p.state, window.ReleaseFolder), 0o755); err != nil {
+		return err
+	}
 	cache := cgroup.CacheScope(cfg.Admission)
 	cache.Unit = p.cacheUnit
 	cacheGroup, err := cache.Hold()
@@ -208,6 +212,7 @@ func serveCore(ctx context.Context, cfg hostcfg.Config, p paths, c *core.Core, a
 	kmsg *disk.KmsgWatcher, logger *log.Logger) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	a.life = ctx
 	// the first sweep reads the host before any command, so no status or ping reads ok unread
 	c.Sweep()
 	var wg sync.WaitGroup

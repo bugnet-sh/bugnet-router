@@ -12,11 +12,13 @@ import (
 
 // Where the window's files live on the self host (spec 8.1, 8.5)
 const (
-	// StateDir is the daemon's root-owned state folder, which holds the three files below
+	// StateDir is the daemon's root-owned state folder, which holds the files below
 	StateDir = "/var/lib/bugnet-host"
 	// RebootFlag is the file the package manager writes while a reboot is required
 	RebootFlag = "/run/reboot-required"
-	// ReleaseFile is the newest Firecracker release fcwatch saw
+	// ReleaseFolder is the one folder of StateDir fcwatch may write in, which the core makes
+	ReleaseFolder = "release"
+	// ReleaseFile is the newest Firecracker release fcwatch saw, in ReleaseFolder
 	ReleaseFile = "fc-release.json"
 	// ShippedFile is the Firecracker version ship-host.sh shipped last
 	ShippedFile = "fc-shipped"
@@ -56,9 +58,14 @@ func (f Files) RebootRequired() (bool, error) {
 	return false, err
 }
 
+// ReleaseDir is the release check's own folder, all of the state folder its unit may write
+func (f Files) ReleaseDir() string {
+	return filepath.Join(f.Dir, ReleaseFolder)
+}
+
 // FCRelease reads fc-release.json, a missing file an error that is fs.ErrNotExist
 func (f Files) FCRelease() (Release, error) {
-	return ReadRelease(filepath.Join(f.Dir, ReleaseFile))
+	return ReadRelease(filepath.Join(f.ReleaseDir(), ReleaseFile))
 }
 
 // FCShipped reads fc-shipped, cleaned, an error unless it holds one version
@@ -95,7 +102,7 @@ func (f Files) MarkSecurity(v string) error {
 	return replace(f.Dir, SecurityFile, []byte(clean+"\n"))
 }
 
-// WriteRelease writes fc-release.json whole, fcwatch's one write, by temp file and rename (R39)
+// WriteRelease writes fc-release.json whole in its folder, by temp file and rename (R39, R53)
 func (f Files) WriteRelease(r Release) error {
 	if !IsVersion(CleanVersion(r.Latest)) || r.SeenAt.IsZero() {
 		return fmt.Errorf("a release needs a version and a time, not %q at %v", r.Latest,
@@ -106,7 +113,7 @@ func (f Files) WriteRelease(r Release) error {
 	if err != nil {
 		return err
 	}
-	return replace(f.Dir, ReleaseFile, append(b, '\n'))
+	return replace(f.ReleaseDir(), ReleaseFile, append(b, '\n'))
 }
 
 // readVersion reads a file of one version, cleaned, never through a link

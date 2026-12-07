@@ -111,7 +111,7 @@ var Commands = []Command{
 	{Name: "lab destroy", Args: []Param{arg("id", KindVMID)}},
 	{Name: "whois", Args: []Param{arg("port", KindPort), arg("at", KindTime)}},
 	{Name: "window now"},
-	// window run is the window timer's, which acts only while a fix is pending (S30)
+	// window run is the window timer's, acting only at the announced window with a fix pending
 	{Name: "window run"},
 	// fc-security writes its mark itself, which the core reads each sweep
 	{Name: "fc-security", Args: []Param{arg("version", KindFCVersion)}, Local: true},

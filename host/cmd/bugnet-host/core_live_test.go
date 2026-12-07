@@ -25,6 +25,7 @@ import (
 	"github.com/bugnet-sh/bugnet-router/host/internal/hostcfg"
 	"github.com/bugnet-sh/bugnet-router/host/internal/logdrain"
 	"github.com/bugnet-sh/bugnet-router/host/internal/routes"
+	"github.com/bugnet-sh/bugnet-router/host/internal/window"
 )
 
 // lockedBuffer is the core's log, written by its goroutines and read by the test
@@ -154,6 +155,11 @@ func TestCoreStartsOnAScratchStateDir(t *testing.T) {
 	}
 	t.Logf("the core served its control socket after %v", time.Since(start).Round(
 		time.Millisecond))
+	// the release check's folder, which its unit binds in, is the core's to make
+	if fi, err := os.Lstat(filepath.Join(state, window.ReleaseFolder)); err != nil ||
+		!fi.IsDir() || fi.Mode().Perm() != 0o755 {
+		t.Errorf("the release folder reads %v, %v, want a 0755 folder", fi, err)
+	}
 	// the first sweep ran before the socket served, so the host is read already
 	status := call("status")
 	t.Logf("first status:\n%s", strings.Join(status.Lines, "\n"))

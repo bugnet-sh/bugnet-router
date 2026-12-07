@@ -72,7 +72,7 @@ func DrainBy(now time.Time, w Window, pending bool) time.Time {
 	return Next(now, w)
 }
 
-// Release is /var/lib/bugnet-host/fc-release.json, written by fcwatch
+// Release is /var/lib/bugnet-host/release/fc-release.json, written by fcwatch
 type Release struct {
 	Latest string    `json:"latest"`
 	SeenAt time.Time `json:"seen_at"`

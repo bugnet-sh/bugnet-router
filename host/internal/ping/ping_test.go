@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // hit is one request the heartbeat service saw
@@ -241,7 +242,7 @@ func TestPingMovingNumbersAreOneLine(t *testing.T) {
 			t.Errorf("%q sent %s, want %s", l, got, want)
 		}
 	}
-	if k := key("VM vm-0a1b cut at 12:00\x07"); k != "VM vm-#a#b cut at #:# " {
+	if k := key("VM vm-0123456789abcdef0123 cut at 12:00\x07"); k != "VM vm-# cut at #:# " {
 		t.Errorf("key gives %q", k)
 	}
 }
@@ -347,5 +348,125 @@ func TestPingSeenFileIsNoLink(t *testing.T) {
 	es, _ := os.ReadDir(dir)
 	if len(es) != 1 {
 		t.Errorf("the seen file's folder holds %d entries, a temp file left", len(es))
+	}
+}
+
+// TestAnEmptyLineNeverFlaps keeps an empty line's key, so a standing empty line pages once
+func TestAnEmptyLineNeverFlaps(t *testing.T) {
+	s := newService(t)
+	seen := Seen{Path: filepath.Join(t.TempDir(), "sent")}
+	for i := range 4 {
+		from := len(s.seen())
+		if err := seen.Run(context.Background(), reads(false, []string{"reboot required", ""},
+			nil), s.ok, s.fail, s.client); err != nil {
+			t.Fatal(err)
+		}
+		if got := methods(s.seen(), from); got != "POST" {
+			t.Errorf("run %d with the same lines sent %s, want POST", i, got)
+		}
+	}
+}
+
+// TestKeysFoldOnlyIDsAndNumbers folds VM ids, counts, percentages and times, never a name
+func TestKeysFoldOnlyIDsAndNumbers(t *testing.T) {
+	same := [][2]string{
+		{"VM vm-0123456789abcdef0123 ended memory_reclaim in the last hour",
+			"VM vm-fedcba9876543210fedc ended memory_reclaim in the last hour"},
+		{"core counters vm-0123456789abcdef0123: read failed",
+			"core counters vm-fedcba9876543210fedc: read failed"},
+		{"memory under the floor: 1210 MiB free, floor 2048 MiB",
+			"memory under the floor: 980 MiB free, floor 2048 MiB"},
+		{"thin pool over 80%: data 85%, metadata 12%", "thin pool over 80%: data 91%, metadata 3%"},
+		{"certificate api expires 2026-12-30T04:00:00Z",
+			"certificate api expires 2026-12-31T05:30:00Z"},
+		{"starts held for CPU pressure since 2026-12-07T16:00:00Z",
+			"starts held for CPU pressure since 2026-12-07T16:10:00Z"},
+		{"dev_sources entries live: 2", "dev_sources entries live: 13"},
+		{"Firecracker v1.18.1 is a security fix, VMs live on an older one: 1",
+			"Firecracker v1.18.1 is a security fix, VMs live on an older one: 40"},
+		{"core helper groups: 3 left", "core helper groups: 12 left"},
+		{"cordoned: hold vm vm-0123456789abcdef0123: VMM 5001 of vm-0123456789abcdef0123 unread",
+			"cordoned: hold vm vm-fedcba9876543210fedc: VMM 77 of vm-fedcba9876543210fedc unread"},
+	}
+	for _, p := range same {
+		if key(p[0]) != key(p[1]) {
+			t.Errorf("%q and %q page apart: %q, %q", p[0], p[1], key(p[0]), key(p[1]))
+		}
+	}
+	apart := [][2]string{
+		{"template missing: 2026.12.1 2x2", "template missing: 2026.12.1 4x12"},
+		{"template missing: 2026.12.1 2x4", "template missing: 2026.12.1 4x8"},
+		{"template missing: 2026.12.1 2x2", "template missing: 2026.12.2 2x2"},
+		{"disk error: nvme0n1: I/O error", "disk error: nvme1n1: I/O error"},
+		{"SMART warning: sda", "SMART warning: sdb2"},
+		{"Firecracker v1.19.0 is out, v1.18.0 is shipped",
+			"Firecracker v1.20.0 is out, v1.18.0 is shipped"},
+		{"core teardown bn3-0a1b2c3d: busy", "core teardown bn4-0a1b2c3d: busy"},
+		{"", "reboot required"},
+	}
+	for _, p := range apart {
+		if key(p[0]) == key(p[1]) {
+			t.Errorf("%q and %q share the key %q", p[0], p[1], key(p[0]))
+		}
+	}
+	if k := key("VM vm-0123456789abcdef0123 cut at 2026-12-07T12:00:00Z\x07"); k !=
+		"VM vm-# cut at # " {
+		t.Errorf("key gives %q", k)
+	}
+}
+
+// TestPingForgetsALineAbsentAnHour pages a line again once it was gone for an hour
+func TestPingForgetsALineAbsentAnHour(t *testing.T) {
+	for _, tc := range []struct {
+		gone time.Duration
+		want string
+	}{{30 * time.Minute, "POST"}, {70 * time.Minute, "GET POST"}} {
+		s := newService(t)
+		at := time.Date(2026, 12, 7, 16, 0, 0, 0, time.UTC)
+		seen := Seen{Path: filepath.Join(t.TempDir(), "sent"), Now: func() time.Time { return at }}
+		run := func(lines ...string) string {
+			from := len(s.seen())
+			if err := seen.Run(context.Background(), reads(true, lines, nil), s.ok, s.fail,
+				s.client); err != nil {
+				t.Fatal(err)
+			}
+			return methods(s.seen(), from)
+		}
+		run("reboot required", "thin pool over 80%: data 85%, metadata 12%")
+		// the pool line goes while the reboot line holds the check down
+		for d := 10 * time.Minute; d <= tc.gone; d += 10 * time.Minute {
+			at = at.Add(10 * time.Minute)
+			run("reboot required")
+		}
+		at = at.Add(time.Minute)
+		if got := run("reboot required", "thin pool over 80%: data 91%, metadata 12%"); got !=
+			tc.want {
+			t.Errorf("a line back after %v sent %s, want %s", tc.gone, got, tc.want)
+		}
+	}
+}
+
+// TestSeenDropsOldTempFiles removes the temp files a crash left beside the seen file
+func TestSeenDropsOldTempFiles(t *testing.T) {
+	s := newService(t)
+	dir := t.TempDir()
+	left := filepath.Join(dir, ".sent.tmp-123")
+	if err := os.WriteFile(left, []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(left, old, old); err != nil {
+		t.Fatal(err)
+	}
+	seen := Seen{Path: filepath.Join(dir, "sent")}
+	if err := seen.Run(context.Background(), reads(true, []string{"reboot required"}, nil), s.ok,
+		s.fail, s.client); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(left); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the crash's temp file stays: %v", err)
+	}
+	if es, _ := os.ReadDir(dir); len(es) != 1 {
+		t.Errorf("the folder holds %d entries, want the seen file alone", len(es))
 	}
 }

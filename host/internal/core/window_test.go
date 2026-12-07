@@ -814,3 +814,96 @@ func TestWindowStateIsSaved(t *testing.T) {
 			r.core.Problems())
 	}
 }
+
+// TestACalledOffWindowNowLeavesTheBackstop runs the missed window after a called-off window now
+func TestACalledOffWindowNowLeavesTheBackstop(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t)
+	r.setFacts(func(f *fakeFacts) { f.reboot = true })
+	r.core.Sweep()
+	p := r.create(r.prod(), "p", "canary", 11*time.Hour)
+	r.onPoll(func(n int) {
+		if n == 2 {
+			r.core.Uncordon()
+		}
+	})
+	lines, err := r.core.RunWindow(ctx, true)
+	if err != nil || r.reboots() != 0 || !hasLine(lines, "called off") {
+		t.Fatalf("the window now on monday gave %v, %v with %d reboots", lines, err,
+			r.reboots())
+	}
+	r.onPoll(nil)
+	if err := r.core.Destroy(ctx, r.prod(), p.ID, records.EndDestroyed); err != nil {
+		t.Fatal(err)
+	}
+	// the window comes, its timer's call is missing, the sweep runs past the grace
+	r.advance(tue4.Sub(r.clock()) + 2*windowGrace)
+	r.core.Sweep()
+	r.waitReboots(1)
+}
+
+// TestHostReadsThePendingWindowRunReads cordons for the window only when window run would act
+func TestHostReadsThePendingWindowRunReads(t *testing.T) {
+	ctx := context.Background()
+	// the last VM on the old Firecracker ends just before or just after the window's sweep
+	for _, sweepAt := range []time.Duration{-5 * time.Second, 0} {
+		r := newRig(t)
+		old := r.create(r.prod(), "old", "canary", 24*time.Hour)
+		r.setFacts(func(f *fakeFacts) { f.shipped, f.security = "1.18.1", "1.18.1" })
+		r.core.Close()
+		r.deps.FCVersion = "Firecracker v1.18.1\n"
+		r.core = r.newCore()
+		fresh := r.create(r.prod(), "fresh", "canary", 24*time.Hour)
+		r.core.Sweep()
+		r.advance(tue4.Sub(r.clock()) + sweepAt)
+		r.core.Sweep()
+		r.advance(time.Second - sweepAt)
+		if h := r.core.Host(r.prod(), testVersion); !h.Cordoned || h.CordonReason != "window" {
+			t.Fatalf("with the fix pending at the window the core reads %v %q", h.Cordoned,
+				h.CordonReason)
+		}
+		if err := r.core.Destroy(ctx, r.prod(), old.ID, records.EndDestroyed); err != nil {
+			t.Fatal(err)
+		}
+		h := r.core.Host(r.prod(), testVersion)
+		lines, err := r.core.RunWindow(ctx, false)
+		if h.Cordoned || err != nil || !hasLine(lines, "nothing is pending") {
+			t.Errorf("sweep at %v, nothing pending: Host cordoned %v %q, window run %v %v",
+				sweepAt, h.Cordoned, h.CordonReason, lines, err)
+		}
+		if _, err := r.core.Create(ctx, r.prod(), req("after", "canary", time.Hour)); err != nil {
+			t.Errorf("sweep at %v, nothing pending: a create answered %v", sweepAt, err)
+		}
+		if r.core.live(fresh.ID) == nil || r.reboots() != 0 {
+			t.Errorf("sweep at %v: the fresh VM ended or the host rebooted", sweepAt)
+		}
+	}
+}
+
+// TestARunningWindowReadsAsRunningEverywhere answers window run as Host reads a running window
+func TestARunningWindowReadsAsRunningEverywhere(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t)
+	p := r.toWindow("p")[0]
+	var h *hostv1.HostResponse
+	var lines []string
+	var second error
+	r.onPoll(func(n int) {
+		if n == 2 {
+			// the fix stops pending while the run waits for the production VM
+			r.setFacts(func(f *fakeFacts) { f.reboot = false })
+			h = r.core.Host(r.prod(), testVersion)
+			lines, second = r.core.RunWindow(ctx, false)
+			_ = r.core.Destroy(ctx, r.prod(), p.ID, records.EndDestroyed)
+		}
+	})
+	if _, err := r.core.RunWindow(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if h == nil || !h.Cordoned || h.CordonReason != "window" {
+		t.Errorf("Host during the run reads %v", h)
+	}
+	if second != nil || !hasLine(lines, "a window runs already") {
+		t.Errorf("window run during the run gave %v, %v", lines, second)
+	}
+}

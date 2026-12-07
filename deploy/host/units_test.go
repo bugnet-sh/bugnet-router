@@ -77,7 +77,7 @@ func TestHeartbeatAndReleaseUnits(t *testing.T) {
 		"WantedBy=timers.target")
 	watch := unitLines(t, "systemd/bugnet-host-fcwatch.service")
 	wantLines(t, "bugnet-host-fcwatch.service", watch, "Type=oneshot",
-		"ExecStart="+hostctl+" fc-watch", "ReadWritePaths=/var/lib/bugnet-host")
+		"ExecStart="+hostctl+" fc-watch")
 	wtimer := unitLines(t, "systemd/bugnet-host-fcwatch.timer")
 	wantLines(t, "bugnet-host-fcwatch.timer", wtimer, "Persistent=true",
 		"Unit=bugnet-host-fcwatch.service", "WantedBy=timers.target")
@@ -115,19 +115,22 @@ func TestHeartbeatAndReleaseUnits(t *testing.T) {
 	wantLines(t, "bugnet-host-window.service",
 		unitLines(t, "systemd/bugnet-host-window.service"),
 		"InaccessiblePaths=-/var/lib/bugnet-host")
-	// fcwatch renames into the state folder, so everything in it that fcwatch never writes is
-	// shut off or read-only
+	// fcwatch sees of the state folder its release folder alone, bound in with no - prefix, so
+	// a missing folder fails the unit rather than letting fcwatch make it or a link there
 	wantLines(t, "bugnet-host-fcwatch.service", watch,
-		"InaccessiblePaths=-/var/lib/bugnet-host/keys")
-	var ro []string
+		"TemporaryFileSystem=/var/lib/bugnet-host:ro", "BindPaths=/var/lib/bugnet-host/release")
 	for _, l := range watch {
-		if v, ok := strings.CutPrefix(l, "ReadOnlyPaths="); ok {
-			ro = append(ro, strings.Fields(v)...)
-		}
-	}
-	for _, d := range []string{"templates", "vms", "relay", "logs", "images"} {
-		if !has(ro, "-/var/lib/bugnet-host/"+d) {
-			t.Errorf("bugnet-host-fcwatch.service can write /var/lib/bugnet-host/%s", d)
+		key, v, _ := strings.Cut(l, "=")
+		switch key {
+		case "ReadWritePaths", "ReadOnlyPaths", "InaccessiblePaths", "BindReadOnlyPaths",
+			"StateDirectory", "RuntimeDirectory":
+			t.Errorf("bugnet-host-fcwatch.service sets %q beside its one bound folder", l)
+		case "BindPaths", "TemporaryFileSystem":
+			for _, f := range strings.Fields(v) {
+				if strings.HasPrefix(f, "-") {
+					t.Errorf("bugnet-host-fcwatch.service skips a missing %s", f)
+				}
+			}
 		}
 	}
 }

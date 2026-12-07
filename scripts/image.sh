@@ -10,9 +10,9 @@
 # provider's artifacts to that record, check starts fresh sandboxes from them and prints the
 # settings block to paste, and retire deletes an old version's artifacts. Keys come from .env, or
 # from the file --env names, and an empty one fails by name without its value ever being printed.
-# Boat's image key is typed at a prompt by bugnet-dev, never read from a file. Every step calls a
-# provider, so only the controller runs this, and each step costs a little on the provider's
-# account.
+# Boat's image key is typed at a prompt by bugnet-dev, never read from a file. Every step but
+# self's calls a provider, so only the controller runs this, and each such step costs a little on
+# the provider's account. self's steps run on Bugnet's own server and cost nothing.
 # self is Bugnet's own server over admin SSH, BUGNET_SELF_SSH holding the ssh arguments, host last
 # build self pulls the base CI made and builds each size's template there
 # check self clones each template twice and compares them, retire self removes a version's own

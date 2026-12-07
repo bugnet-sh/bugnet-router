@@ -117,7 +117,7 @@ func (a *app) pullImage(ctx context.Context, rec images.Record) (string, error) 
 	}
 	// one pull at a time, so no process of the pull user lives while another pull installs
 	if !a.pullMu.TryLock() {
-		return "", errors.New("another image pull runs, pull again once it ends")
+		return "", errors.New("an image pull or a template retire runs, pull again once it ends")
 	}
 	defer a.pullMu.Unlock()
 	if had, base, err := images.Read(a.images, rec.Version); err == nil {

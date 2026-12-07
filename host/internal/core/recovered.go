@@ -27,6 +27,9 @@ const (
 // ErrNotTaken is an EndRecord whose slot the core did not take, so nothing retries its teardown
 var ErrNotTaken = errors.New("the core did not take the record's slot")
 
+// ErrRecordUnread is an EndRecord whose record did not read, which ended nothing, recovery retries
+var ErrRecordUnread = errors.New("the record did not read")
+
 // holdRecorded holds the numbers the records name as the core starts, a failed read a line
 func (c *Core) holdRecorded() {
 	all, err := c.d.Records.All()
@@ -55,6 +58,8 @@ func (c *Core) HoldRecorded(all []records.Record) {
 			c.held[n], c.recordHolds[n] = true, r.ID
 		}
 	}
+	// a read that held every number makes the start's failed read good
+	c.noteLocked("records", nil)
 }
 
 // BootID is the boot id the core read as it started, empty when it read none
@@ -98,7 +103,7 @@ func (c *Core) EndRecord(r records.Record, reason string, at time.Time) error {
 	r, ok, err := c.d.Records.Get(id)
 	switch {
 	case err != nil:
-		return fmt.Errorf("%w: %w", ErrNotTaken, err)
+		return fmt.Errorf("%w: %w: %w", ErrNotTaken, ErrRecordUnread, err)
 	case !ok:
 		return fmt.Errorf("%w: VM %s has no record", ErrNotTaken, id)
 	case r.State == records.StateGone && (r.SlotAt.IsZero() || !r.SlotFreedAt.IsZero()):
@@ -108,8 +113,8 @@ func (c *Core) EndRecord(r records.Record, reason string, at time.Time) error {
 	gone := r.State == records.StateGone
 	sl, slotErr := c.recordedSlot(r, size)
 	if slotErr != nil {
-		// a VM this config cannot rebuild a slot for still ends by its scope, its parts held
-		if sl = keptSlot(r); gone || sl == nil {
+		// a VM or tombstone this config cannot rebuild a slot for still ends by its scope
+		if sl = keptSlot(r); sl == nil {
 			return fmt.Errorf("%w: %w", ErrNotTaken, slotErr)
 		}
 	}
@@ -151,7 +156,12 @@ func (c *Core) EndRecord(r records.Record, reason string, at time.Time) error {
 	cancel()
 	close(v.done)
 	// a tombstone's disk is recovery's, which alone knows every live record's (spec 3.11)
-	return c.finishTomb(v)
+	err = c.finishTomb(v)
+	if slotErr != nil {
+		err = errors.Join(fmt.Errorf("%w: VM %s's scope is killed, its jail and netns stay: %w",
+			ErrNotTaken, r.ID, slotErr), err)
+	}
+	return err
 }
 
 // keptSlot is a record's scope alone, which an end kills while its jail and netns stay held
@@ -217,6 +227,11 @@ func (c *Core) checkHolds() {
 	for _, what := range slices.Sorted(maps.Keys(holds)) {
 		_ = c.HoldWhile(what, holds[what])
 	}
+}
+
+// Sweeps counts the sweeps begun, which a hold's check reads to share one wait a sweep
+func (c *Core) Sweeps() uint64 {
+	return c.sweeps.Load()
 }
 
 // EndRecovery lets admission and the slot pool start, recovery's last act (R38)

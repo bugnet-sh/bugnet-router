@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -46,9 +47,13 @@ type app struct {
 	pool    interface{ AttachOrigin(string) (string, error) }
 	pull    func(ctx context.Context, exe, parent string, rec images.Record, dst string,
 		cred pullCred) error
-	// pullMu lets one image pull run at a time
+	// pullMu lets one image pull or template retire run at a time
 	pullMu sync.Mutex
 	now    func() time.Time
+	// life is the core's context, which a window runs on so a dropped call never ends it
+	life context.Context
+	// runWindow is the core's RunWindow unless a test sets it
+	runWindow func(ctx context.Context, now bool) ([]string, error)
 }
 
 // handler answers one parsed command
@@ -279,7 +284,13 @@ func (a *app) templateCheck(ctx context.Context, p ctl.Parsed) ctl.Response {
 	return done(lines...)
 }
 
+// templateRetire retires a version, never beside a pull that may install it
 func (a *app) templateRetire(_ context.Context, p ctl.Parsed) ctl.Response {
+	if !a.pullMu.TryLock() {
+		return failed(errors.New("an image pull or a template retire runs, retire again once " +
+			"it ends"))
+	}
+	defer a.pullMu.Unlock()
 	if err := templates.Retire(a.tdeps, p.Args[0]); err != nil {
 		return failed(err)
 	}
@@ -517,8 +528,17 @@ func (a *app) whois(_ context.Context, p ctl.Parsed) ctl.Response {
 
 // window runs the patch window, now at once, else only at the announced window (S30)
 func (a *app) window(now bool) handler {
-	return func(ctx context.Context, _ ctl.Parsed) ctl.Response {
-		lines, err := a.core.RunWindow(ctx, now)
+	return func(context.Context, ctl.Parsed) ctl.Response {
+		run := a.runWindow
+		if run == nil {
+			run = a.core.RunWindow
+		}
+		// the run outlives its call, so a dropped bugnet-hostctl never leaves its cordon standing
+		ctx := a.life
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		lines, err := run(ctx, now)
 		if err != nil {
 			return failed(err, lines...)
 		}

@@ -28,6 +28,17 @@ func (c *Core) freeSlotLocked() int {
 	return -1
 }
 
+// heldInRangeLocked counts the held numbers a slot can take, one kept past max_vms none
+func (c *Core) heldInRangeLocked() int {
+	n := 0
+	for k := range c.held {
+		if k >= 0 && k < c.cfg.Admission.MaxVMs {
+			n++
+		}
+	}
+	return n
+}
+
 // takePooledLocked takes a ready slot of the size whose Firecracker still runs
 func (c *Core) takePooledLocked(size string) *slot {
 	for len(c.pool[size]) > 0 {
@@ -61,7 +72,7 @@ func (c *Core) FillPool() {
 		for len(c.pool[s.Name])+c.building[s.Name] < c.cfg.Pool.SlotsPerSize {
 			// the pool never takes the last slot number, which a create may need
 			n := c.freeSlotLocked()
-			if n < 0 || len(c.held)+1 >= c.cfg.Admission.MaxVMs {
+			if n < 0 || c.heldInRangeLocked()+1 >= c.cfg.Admission.MaxVMs {
 				return
 			}
 			c.held[n] = true

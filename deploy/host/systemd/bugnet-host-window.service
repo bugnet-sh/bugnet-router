@@ -1,5 +1,5 @@
 # The patch window (spec 8.5), the core cordons, waits up to max_wait for production VMs, reboots
-# window run acts only while a fix is pending, bugnet-hostctl window now runs it at once
+# window run acts only at the announced window with a fix pending, window now acts at once
 [Unit]
 Description=Bugnet self host patch window
 After=bugnet-host.service
