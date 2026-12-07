@@ -161,9 +161,14 @@ func TestRefusals(t *testing.T) {
 		r.core.Sweep()
 		r.advance(30 * time.Second)
 		r.core.Sweep()
-		_, err := r.core.Create(ctx, r.prod(), req("k", "2x2", time.Hour))
-		if codeOf(err) != hostv1.RefusalCode_REFUSAL_CODE_NO_ROOM {
-			t.Errorf("a create while CPU is held answered %v", err)
+		// quotes read the hold, a create already sent goes ahead (spec 3.10 step 3)
+		for _, s := range r.core.Host(r.prod(), testVersion).GetSizes() {
+			if s.GetAdmits() {
+				t.Errorf("a quote while CPU is held admits %s", s.GetName())
+			}
+		}
+		if _, err := r.core.Create(ctx, r.prod(), req("k", "2x2", time.Hour)); err != nil {
+			t.Errorf("a create sent while CPU is held answered %v, want it made", err)
 		}
 	})
 	t.Run("lifetime past drain_by", func(t *testing.T) {
