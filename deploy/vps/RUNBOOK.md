@@ -28,11 +28,11 @@ Owners are agent sessions, and a session's name changes when it restarts. When t
 | Website | The website `bugnet.sh` and the session page | bugnet-a8 | bugnet-7f, bugnet-17 |
 | Demo | Demo filming; the founder sets production freezes | none | bugnet-65 |
 
-## Live versions on 2026-12-01
+## Live versions on 2026-12-07
 
 | Part | Version |
 | --- | --- |
-| bugnet-router, bugnet-edges, bugnet-run, bugnet-proto | release `20261201-1950-f0d0896`: `f0d0896`, `109942f`, `3ddbadb`, `233441f` (deployed 2026-12-01 19:56Z from `deploy/prod` in `lanes/c1`; payment windows with migration 00031 since `20261201-0854-d38d9c4`; GPU on Lium since `20261117-1724-d81e4a5`) |
+| bugnet-router, bugnet-edges, bugnet-run, bugnet-proto | release `20261207-0901-7a7d9ca`: `7a7d9ca`, `109942f`, `ac0bee3`, `2f51e36` (deployed 2026-12-07 09:06Z from `deploy/prod` in `lanes/c1`; the `self` adapter, the `bugnet-run` `agent` and `init` subcommands, migration 00032 and the provider guard, with `self` in no list; payment windows with migration 00031 since `20261201-0854-d38d9c4`; GPU on Lium since `20261117-1724-d81e4a5`) |
 | Gateway | `8e64c44` (deployed 2026-12-01 05:49Z with internal `deploy/gateway/deploy.sh`; pay link fixes, payment windows built with `[payments] windows` off) |
 | Payments | `f88af40` (deployed 2026-11-16 06:59Z; router refunds under 1000 micros are kept, pricing D4) |
 | Website | `7ea89c6` (`bugnet-website@20261117T180039Z-7ea89c6`) |
