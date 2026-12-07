@@ -28,7 +28,7 @@ units=(bugnet-host.service bugnet-host-relay.socket bugnet-host-relay.service
 	bugnet-host-logs.service 'run-bugnet\x2dhost-jail.mount')
 # The units only ship-host.sh installs, read once the daemon is shipped (R54)
 ship_units=(bugnet-host-window.service bugnet-host-window.timer bugnet-host-ping.service
-	bugnet-host-ping.timer bugnet-host-fcwatch.service bugnet-host-fcwatch.timer)
+	bugnet-host-ping.timer bugnet-host-fcwatch.service bugnet-host-fcwatch.timer bugnet-vms.slice)
 # The timers ship-host.sh enables, the patch window, the outside heartbeat, the release check
 timers=(bugnet-host-window.timer bugnet-host-ping.timer bugnet-host-fcwatch.timer)
 # The route a slot's address meets once its slot is torn down (R47), host.toml's slot_prefix

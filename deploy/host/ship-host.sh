@@ -331,7 +331,7 @@ build() {
 # unit_list prints a systemd folder's services, sockets and timers, the mounts being setup-host's
 unit_list() {
 	local u out=''
-	for u in "$1"/*.service "$1"/*.socket "$1"/*.timer; do
+	for u in "$1"/*.service "$1"/*.socket "$1"/*.timer "$1"/*.slice; do
 		if [[ -f $u ]]; then
 			out=${out:+$out,}${u##*/}
 		fi
