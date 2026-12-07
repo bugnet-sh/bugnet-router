@@ -44,6 +44,9 @@ sshd = "9.6"
 tar = "1.35"
 uv = "0.13"
 
+[images.self]                 # the templates the daemon keeps by version, which the live rows start
+version = "2026.12.1"
+
 [names]                       # the live-test set, which the VPS fronts beside production
 preview_domain = "preview.dev.bugnet.sh"
 transfer_host = "transfer.dev.bugnet.sh"
@@ -138,6 +141,47 @@ template = "bugnet-4x8"
 vcpu = 4
 memory_mib = 8192
 disk_gib = 10
+
+[self]                        # the dev-client identity, deployment dev, for the self live rows
+addr = "62.210.129.131:7443"  # only from a dev_sources entry, bugnet-hostctl allow <ip> --for 4h
+server_name = "h1.hosts.bugnet.sh"
+gate_host = "h1.hosts.bugnet.sh"
+ca_file = "bin/self-dev/host-ca.pem"      # the dev folder bugnet-dev mtls init --host writes
+cert_file = "bin/self-dev/dev-client.pem"
+key_credential = "dev-client-key.pem"     # beside cert_file, or under $CREDENTIALS_DIRECTORY if set
+vcpu_hour_price_micros = 900  # production's prices under decision 12.1 b
+gib_hour_price_micros = 700
+min_order_micros = 1000
+
+[[self.sizes]]
+name = "canary"
+vcpu = 1
+memory_mib = 512
+disk_gib = 4
+
+[[self.sizes]]
+name = "2x2"
+vcpu = 2
+memory_mib = 2048
+disk_gib = 10
+
+[[self.sizes]]
+name = "2x4"
+vcpu = 2
+memory_mib = 4096
+disk_gib = 40
+
+[[self.sizes]]
+name = "4x8"
+vcpu = 4
+memory_mib = 8192
+disk_gib = 10
+
+[[self.sizes]]
+name = "4x12"
+vcpu = 4
+memory_mib = 12288
+disk_gib = 100
 
 [telemetry]
 traces = false
