@@ -274,6 +274,13 @@ func TestKillWritesOne(t *testing.T) {
 	}
 }
 
+// A killed VMM ends only once its disk's dirty pages reach the spinning pool disk
+func TestKillWaitsOutADiskFlush(t *testing.T) {
+	if killWait < 30*time.Second {
+		t.Errorf("killWait %v ends before a measured 18 s flush has room to finish", killWait)
+	}
+}
+
 func TestAddThreads(t *testing.T) {
 	g := fakeGroup(t, map[string]string{"cgroup.procs": ""})
 	if err := g.AddThreads([]int{41, 42}); err != nil {
