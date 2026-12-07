@@ -16,23 +16,23 @@
     "templates": {
       "2x2": {
         "mem_bytes": 2147483648,
-        "non_zero_bytes": 85098496
+        "non_zero_bytes": 85135360
       },
       "2x4": {
         "mem_bytes": 4294967296,
-        "non_zero_bytes": 126644224
+        "non_zero_bytes": 127418368
       },
       "4x12": {
         "mem_bytes": 12884901888,
-        "non_zero_bytes": 269119488
+        "non_zero_bytes": 270000128
       },
       "4x8": {
         "mem_bytes": 8589934592,
-        "non_zero_bytes": 198336512
+        "non_zero_bytes": 199688192
       },
       "canary": {
         "mem_bytes": 536870912,
-        "non_zero_bytes": 55250944
+        "non_zero_bytes": 55951360
       }
     }
   }
