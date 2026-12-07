@@ -386,6 +386,8 @@ func (p *fakePool) Delete(id uint32) error {
 	return nil
 }
 
+func (p *fakePool) Discard(uint32) error { return nil }
+
 func (p *fakePool) Health() (disk.Health, error) { return disk.Health{}, nil }
 
 func (p *fakePool) AttachOrigin(base string) (string, error) {

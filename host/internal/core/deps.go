@@ -27,6 +27,8 @@ type Disks interface {
 	Snapshot(srcID uint32) (uint32, string, error)
 	// Delete answers disk.ErrBusy while the volume is open, which a teardown retries
 	Delete(id uint32) error
+	// Discard drops a volume's unwritten pages, so a VM's kill never waits on them reaching disk
+	Discard(id uint32) error
 	Health() (disk.Health, error)
 }
 

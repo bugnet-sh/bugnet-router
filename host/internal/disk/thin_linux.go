@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -276,6 +277,22 @@ func (sysDM) zeroHead(dev string) error {
 		err = cerr
 	}
 	return err
+}
+
+// discard runs BLKDISCARD, whose truncate of the page cache drops dirty pages without writing them
+func (sysDM) discard(dev string, sectors int64) error {
+	f, err := os.OpenFile(dev, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	rng := [2]uint64{0, uint64(sectors) * sector}
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), unix.BLKDISCARD,
+		uintptr(unsafe.Pointer(&rng)))
+	if errno != 0 {
+		return fmt.Errorf("disk: discard %s: %w", dev, errno)
+	}
+	return nil
 }
 
 // PreReadMain is the preread kind, it reads the data ranges of one file and drops the bytes

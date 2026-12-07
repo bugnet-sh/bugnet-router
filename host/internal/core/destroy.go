@@ -51,6 +51,10 @@ func (c *Core) end(v *vm, reason string, evidence json.RawMessage, at time.Time)
 	defer v.ops.Unlock()
 
 	sl := v.slot
+	// the disk goes with the VM, so its pages are dropped before a killed VMM's close writes them
+	if v.thin != 0 {
+		_ = c.d.Disks.Discard(v.thin)
+	}
 	if sl != nil && sl.made.scope {
 		// cgroup.kill ends Firecracker, its waiter and any jailer, with no pid trusted
 		if err := c.d.Cgroups.Kill(sl.scope); err != nil {
