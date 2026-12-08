@@ -28,18 +28,19 @@ Owners are agent sessions, and a session's name changes when it restarts. When t
 | Website | The website `bugnet.sh` and the session page | bugnet-a8 | bugnet-7f, bugnet-17 |
 | Demo | Demo filming; the founder sets production freezes | none | bugnet-65 |
 
-## Live versions on 2026-12-07
+## Live versions on 2026-12-08
 
 | Part | Version |
 | --- | --- |
-| bugnet-router, bugnet-edges, bugnet-run, bugnet-proto | release `20261207-0901-7a7d9ca`: `7a7d9ca`, `109942f`, `ac0bee3`, `2f51e36` (deployed 2026-12-07 09:06Z from `deploy/prod` in `lanes/c1`; the `self` adapter, the `bugnet-run` `agent` and `init` subcommands, migration 00032 and the provider guard, with `self` in no list; payment windows with migration 00031 since `20261201-0854-d38d9c4`; GPU on Lium since `20261117-1724-d81e4a5`) |
-| Gateway | `8e64c44` (deployed 2026-12-01 05:49Z with internal `deploy/gateway/deploy.sh`; pay link fixes, payment windows built with `[payments] windows` off) |
-| Payments | `f88af40` (deployed 2026-11-16 06:59Z; router refunds under 1000 micros are kept, pricing D4) |
-| Website | `7ea89c6` (`bugnet-website@20261117T180039Z-7ea89c6`) |
+| bugnet-router, bugnet-edges, bugnet-run, bugnet-proto | release `20261208-0357-2d042eb`: `2d042eb`, `109942f`, `ac0bee3`, `2f51e36` (deployed 2026-12-08 04:00:50Z from `deploy/prod` in `lanes/c1`, the cut: `providers = ["self", "boat", "e2b", "boxd", "lium"]`, and `[images] accept = ["2026.12.1"]` keeps boat, e2b and boxd out of every new start and quote, so every CPU start goes to `self`; previous `20261207-0901-7a7d9ca`, the `self` adapter in no list; payment windows with migration 00031 since `20261201-0854-d38d9c4`, `max_window = "24h"` from the cut; GPU on Lium since `20261117-1724-d81e4a5`) |
+| Self daemon (`bugnet-host`, on `62.210.129.131`) | `20261208-0315-79cbdb5` (section 13); previous `20261207-2218-e7f2b63` |
+| Gateway | `8e64c44` (deployed 2026-12-01 05:49Z with internal `deploy/gateway/deploy.sh`; pay link fixes; payment windows on since 2026-12-01 15:44Z, `[payments] windows = true`) |
+| Payments | `bee1e54` (`release/2026-12-01`, deployed 2026-12-01 15:38Z; order minutes, `[router] minutes_claim` on) |
+| Website | `625f94a` (`bugnet-website@20261208T040638Z-625f94a`, live 2026-12-08 04:06:48Z; previous `20261207T032636Z-001665f`) |
 | Secret page | `cf4988b` (bugnet-gateway) |
 | Session page | `58e9754` (bugnet-website `packages/session-page/release/58e9754/dist`, installed 2026-11-10 14:23) |
-| Bridge | `@bugnet/mcp` 0.1.2 on npm |
-| Base image | `2026.11.3` (E2B templates `bugnet-2026-11-3-2x2`, `-4x8`) |
+| Bridge | `@bugnet/mcp` 0.1.3 on npm |
+| Base image | `self`: `2026.12.1` (five templates on the self host); boat, e2b and boxd: `2026.11.3` (E2B templates `bugnet-2026-11-3-2x2`, `-4x8`), accepted for no new start since the cut |
 
 ## 1. What runs where
 
@@ -82,22 +83,24 @@ Every port is on `127.0.0.1` unless it says otherwise. HAProxy splits TCP 443 by
 gateway on 2222: that was the plan for a separate production server. Production is the test VPS,
 so [site.toml](site.toml) wins: admin SSH on 2222, the SSH gateway on 2201.
 
-### 1.1 Feature switches in production (2026-11-16)
+### 1.1 Feature switches in production (2026-12-08)
 
 A change to any of these is a commit to [config/router.toml](config/router.toml) and a ship (5.6),
 or, for Payments and the gateway, a release of that service.
 
 | Switch | State | Where |
 | --- | --- | --- |
-| Placement providers | boat, e2b, boxd; lium for GPU packages alone (since 2026-11-17) | `router.toml` `providers`, `gpu_order = ["lium"]` |
+| Placement providers | self, boat, e2b, boxd (the cut, 2026-12-08 04:00:50 UTC: every new CPU start and quote goes to `self`, see the next row); lium for GPU packages alone (since 2026-11-17) | `router.toml` `providers`, `gpu_order = ["lium"]` |
+| Accepted images | `2026.12.1` only, with `local` and `lium` exempt: boat, e2b and boxd lack it, so `/monitor` lists them as kept out and they take no new start or quote; sandboxes already on them run out their time. Rollback lever: `accept = ["2026.11.3"]` with `exempt = ["local", "lium", "boat", "boxd"]`, shipped, then wait until `bugnet-dev image use --provider self` reads 0 | `[images] accept`, `exempt` |
+| Self host | the daemon on `62.210.129.131:7443`, gates through `h1.hosts.bugnet.sh`, 512 VMs at most by count (memory admission is the real gate), lifetime 24 hours 7 minutes; section 13 | `[self]`, `[[self.sizes]]`, `[images.self]`; `self_client_key` credential |
 | GPU (Lium) | 8 single-GPU sizes T4 to H100, 3 pods at most, never secrets, previews or SSH; the Lium balance pays every run and must cover each pod's time to removal and each slot's sold window, at least 15 minutes each. From the windows release one start can prepay up to `max_gpu_window` (110 minutes): about $17.40 with no pod and $34 with three H100 windows running (F1). The founder chose no top-up on 2026-12-01, which means `max_gpu_window = "10m"` at the ship, GPU windows off and today's 15 minutes | `[lium]`, `[[lium.sizes]]`, `[images.lium]`; `LIUM_API_KEY`, `LIUM_SSH_SEED` in `router.env` |
-| Previews | boat, e2b, boxd | `[previews] providers` |
-| Sealed secrets and x402 | boat, e2b, boxd (x402 pays only on a provider listed here) | `[secrets] providers` |
+| Previews | self, boat, e2b, boxd | `[previews] providers` |
+| Sealed secrets and x402 | self, boat, e2b, boxd (x402 pays only on a provider listed here) | `[secrets] providers` |
 | SSH into a sandbox | off: no provider | `[ssh] providers = []` |
 | x402 | on in the router, the gateway and Payments | `[x402] enabled`; gateway `[x402]`; Payments `[x402]` |
 | x402 shared hosts | none: the 13 reviewed services each have their own host | `[x402] allowed_shared_hosts`, written from `/etc/bugnet/router-x402-index.json` |
-| Prices | official cost + 10%, a live quote held 45 minutes | `[pricing]`, `[pricing.overhead]` |
-| Start windows | from the windows release: one payment buys 10 to 120 minutes of a CPU package, priced by the same rule over the window. GPU windows ship off (`max_gpu_window = "10m"`, F1, see the Lium row): a GPU start stays 10 minutes until a Lium top-up and a settings ship raise it to 110. No user can buy a window until Payments turns `minutes_claim` on | `[pricing] max_window`, `max_gpu_window` |
+| Prices | official cost + 10%, a live quote held 45 minutes; `self` at the founder's rates (12.1 b): 900 micros a vCPU-hour and 700 a GiB-hour, at least 1000 micros a start, window or extension, with no boot overhead (small-10m and medium-10m 1000, large-10m 1534, xlarge-10m 2001 on 2026-12-08) | `[pricing]`, `[pricing.overhead]`, `[self]` |
+| Start windows | one payment buys 10 minutes to 24 hours of a CPU package since the cut (`max_window = "24h"`, decision 12.5 c; 120 minutes from 2026-12-01), priced by the same rule over the window. GPU windows stay off (`max_gpu_window = "10m"`, F1, see the Lium row): a GPU start stays 10 minutes until a Lium top-up and a settings ship raise it to 110. Payments `minutes_claim` and the gateway's `[payments] windows` are on since 2026-12-01 | `[pricing] max_window`, `max_gpu_window` |
 | Hedged starts | off (pricing D5) | `[hedge] enabled = false` |
 | Warm pools | none | no `[pools]` table |
 | Reserve | built; the gateway never calls it | none |
@@ -105,7 +108,7 @@ or, for Payments and the gateway, a release of that service.
 | Provider webhooks | off | no `[hooks]` table |
 | Loopback rule for egress 9443 | on since 2026-11-17: haproxy and the router only (pick 3a) | `bugnet-nft.service`; `check.sh loopback` |
 | Router backups | the database and `/etc/bugnet/keys` every night at 03:15 UTC and before each deploy, encrypted with age (pick 2a) | `bugnet-router-backup.timer`; section 5.7 |
-| Payments `[router]` claims | on: `get_order`, `check_payer`, `token_payer_claims`, `allowance_claim`, `token_issued_at`, `fee_claim` (since 2026-11-14 01:19 UTC); `minutes_claim` off until the windows release is live, then Payments turns it on (bugnet-04) | `/etc/bugnet/payments.toml` `[router]` |
+| Payments `[router]` claims | on: `get_order`, `check_payer`, `token_payer_claims`, `allowance_claim`, `token_issued_at`, `fee_claim` (since 2026-11-14 01:19 UTC), `minutes_claim` (since 2026-12-01 15:38 UTC) | `/etc/bugnet/payments.toml` `[router]` |
 | Paying by address (deposits) | on since 2026-11-12 | `/etc/bugnet/payments.toml` `[deposits]` |
 
 ## 2. First-time server setup
@@ -1194,10 +1197,10 @@ and 20 hex).
 
 | Part | Version |
 | --- | --- |
-| `bugnet-host`, `bugnet-hostctl` | `<after Task 32b>` |
+| `bugnet-host`, `bugnet-hostctl` | `20261208-0315-79cbdb5` (shipped 2026-12-08 03:15Z; previous `20261207-2218-e7f2b63`) |
 | Firecracker and the jailer | v1.18.0 (`deploy/host/pins.conf`) |
 | Guest kernel | `kernel-6.1.193-2` (`deploy/host/pins.conf`) |
-| Image and templates | `2026.12.1`, sizes `canary`, `2x2`, `2x4`, `4x8`, `4x12`; `<after Task 32b>` MiB of templates in all |
+| Image and templates | `2026.12.1`, sizes `canary`, `2x2`, `2x4`, `4x8`, `4x12`; 705 MiB of templates in all (rebuilt 2026-12-07 with `noinit_itable`, record `bc4410f`) |
 
 ### 13.1 What runs where
 
@@ -1302,8 +1305,9 @@ production ships run from `lanes/c1/router` on `deploy/prod`.
    the one before, the script says every template goes not ready: follow 13.4's Firecracker
    steps. The ship does not wait on those `template missing` lines. It prints the status it
    waited for and ends with
-   `ship-host.sh: /opt/bugnet/host/current names <v>, Firecracker <version>`. A ship's length:
-   `<after Task 32b>`.
+   `ship-host.sh: /opt/bugnet/host/current names <v>, Firecracker <version>`. A ship's length,
+   measured on 2026-12-07: 1 min 51 s to 1 min 57 s, the first ship 3 min 52 s with its status
+   wait; a rollback 12 to 13 s.
 
    If `status` does not read `ok` within 180 s, the script prints the lines that hold it and
    stops, and the core stays cordoned with `ship-host status not ok` in its reason. Fix those
@@ -1445,7 +1449,8 @@ then uploads the runner over the VPS link (about 10 MB), so rebuild soon after a
    record. A size already built prints `<image> <size> is built already`. A builder holds
    `min(size, 1024 MiB)` plus the VM overhead plus 1 GiB of the start line while it runs (2,136
    MiB for `4x12`), so build when the server has that room. The 4x12 build took 2 minutes 43
-   seconds on a test image; all five on the real image take `<after Task 32b>`.
+   seconds on a test image; all five on the real image took 6 min 6 s
+   (7 min 2 s with the pull) on 2026-12-07, and 6 min 40 s at the rebuild that day.
 3. Check that no two clones share random bytes, ids or host keys:
 
    ```sh
@@ -1484,7 +1489,9 @@ new version's templates are built and the router names them. Keep that gap to mi
 3. Ship the daemon (13.2). The ship prints that every template goes not ready. Live VMs keep the
    copy of the old binary their jailer made, and run out their time.
 4. At once, steps 2 and 3 above for the new version, then step 5's settings ship. `self` sells
-   again. The measured gap: `<after Task 32b>`.
+   again. The gap is not measured yet (the timed run
+   was skipped on 2026-12-07). Its parts measured: the five templates about 6 to 7 minutes, a ship
+   about 2 minutes.
 5. If the release fixes a security bug, mark it, after the ship and never before. The core then
    counts every VM still on an older Firecracker as a pending fix, and the next patch window
    (13.5) ends those VMs:
@@ -1521,7 +1528,9 @@ the window with no person needed (spec 8.5, decision 12.6 c):
    (`reboot required`, or the security fix line of 13.9) holds the outside heartbeat failed from
    then on, and the window's cordon is a new problem line at 04:00 UTC. The reboot also stops
    both heartbeats (13.9) until the core reads well again. Whether those missed pings page on
-   top depends on the outside check's grace: `<after Task 37>`.
+   top depends on the outside check's grace, which is set on the outside check itself and not
+   recorded here. A reboot took 195 s from `reboot` to SSH on 2026-12-07, so a grace under about
+   4 minutes pages on each window's reboot.
 
 Check a window afterwards:
 
@@ -1681,7 +1690,8 @@ gone and refunds it as Bugnet's own outage.
 9. **Check.** `sudo /opt/bugnet/host/current/bugnet-hostctl status` prints `ok`, or only lines
    step 6 uncordoned past. `sudo /opt/bugnet/host/current/deploy/host/check-host.sh` prints no
    `fail`, `/monitor` shows no `self` line but those, and a `self` quote reads available. A
-   rebuild from scratch takes `<after Task 32b>`.
+   rebuild from scratch is not timed yet (skipped on 2026-12-07). Its parts measured: reboot to
+   SSH 195 s, the first ship 3 min 52 s, the image pull and five templates 7 min 2 s.
 
 ### 13.7 Certificates: push and rotation by pin
 
@@ -1805,10 +1815,14 @@ The core keeps a list of problem lines. Three places show them:
 - The outside heartbeat. Each minute `bugnet-host-ping.timer` sends an ok ping when no line
   stands, else a fail ping that carries the lines (escaped, at most 10 KiB a ping). A new line
   gets an ok ping just before its fail ping, so the change pages. A ping missed for longer than
-  the outside check's grace pages too, so a dead server pages (the grace: `<after Task 37>`).
+  the outside check's grace pages too, so a dead server pages. The grace is set on the outside
+  check itself and not recorded here; a reboot took 195 s to SSH on 2026-12-07, so a grace under
+  about 4 minutes pages on each window's reboot.
   `router-worker` sends its own ping to `SELF_HEARTBEAT_URL` after each good reading of the
   daemon, so a daemon that is down, cordoned for anything but its window, or more than 2 s out of
-  step with the VPS clock stops that ping and pages.
+  step with the VPS clock stops that ping and pages. At the cut (2026-12-08) `router.env` had no
+  `SELF_HEARTBEAT_URL`: `deploy.sh` warns by name and `router-worker` logs that it is empty, so
+  this ping is not sent until the line is added (it is read at the next `router-worker` start).
 - `/monitor` on the VPS (`curl -s http://127.0.0.1:8081/monitor`) shows each line as
   `self <line>`, plus the router's own: `self clock skew <d>`, `self clock unsure` and
   `self host not reached for <n> s`. While any of the three shows, `self` quotes read
@@ -1936,9 +1950,10 @@ The server is production and lab both (founder decision 3, 2026-12-01). Since st
   ```
 
   A cordon other than the window stops `router-worker`'s heartbeat, so the outside check pages
-  once its grace passes (`<after Task 37>`): that is expected. A ship keeps the cordon, and
-  so does a restart of the core by hand (`/var/lib/bugnet-host/cordons.json`). After one, still
-  read `status` and cordon again if the reason is gone and the work goes on (13.2).
+  once its grace passes (set on the outside check, not recorded here): that is expected. A ship
+  keeps the cordon, and so does a restart of the core by hand
+  (`/var/lib/bugnet-host/cordons.json`). After one, still read `status` and cordon again if the
+  reason is gone and the work goes on (13.2).
 - `bugnet` stays out of the `kvm` and `lxd` groups, and `/opt/lab/bin` stays removed
   (`setup-host.sh --after-lab` ran on 2026-12-04). `setup-host.sh --lab` is never run again: once
   the daemon is shipped, `check-host.sh` fails while the lab is open.
@@ -2052,7 +2067,10 @@ or a second server is due.
    whether each size reads `available` now.
 
 Reclaims on most days, or starts often held or refused, mean the start line or the server's size
-needs a look. Measured capacity at the cut: `<after Task 32b>`.
+needs a look. Measured capacity at the cut, idle VMs without the router's boot steps
+(2026-12-07): `canary` 508 (the count cap), `2x2` 296, `2x4` 177, `4x8` 94, `4x12` 79 (12,873 of
+13,210 MiB used). Through the router's boot steps the start line held at 174 idle small
+sandboxes (2026-12-08).
 
 **Monthly:** a new image version with fresh templates (13.4), and the mining-pool list (5.6), which
 reaches the server with the next `ship-host.sh`.
