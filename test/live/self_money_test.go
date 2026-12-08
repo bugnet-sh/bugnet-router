@@ -99,6 +99,8 @@ const (
 	selfReading = 15 * time.Second
 	// selfSettle outlasts a new VM's start charge, held until it first pauses or 73 s pass
 	selfSettle = 90*time.Second + selfReading
+	// selfFillMinutes is each fill start's window, so no sandbox's deadline ends it mid-fill
+	selfFillMinutes = "60"
 	// selfReclaimMax bounds SELF22's large sandboxes, 256 GiB of memory
 	selfReclaimMax = 32
 	// selfTouchWait bounds one sandbox's memory touch and the router noticing a reclaim
@@ -303,7 +305,7 @@ func rowSELF7(t *testing.T, s *stack) {
 		}
 	}
 	// A start sent anyway finds no server, so no sandbox comes up
-	out, stderr, err := s.devTry(t, "create", "--package", selfSmall)
+	out, stderr, err := s.devTry(t, "create", "--package", selfSmall, "--minutes", selfFillMinutes)
 	if h := kv(out)["handle"]; h != "" {
 		made = append(made, h)
 	}
@@ -546,7 +548,7 @@ func (s *stack) paidStart(t *testing.T, pkg string, minutes int, payer string) s
 	return h
 }
 
-// startIdle starts n small sandboxes at once, answering their handles, the ready count, refusals
+// startIdle starts n small sandboxes for an hour at once, answering handles, ready count, refusals
 func (s *stack) startIdle(t *testing.T, n int) ([]string, int, []string) {
 	t.Helper()
 	var mu sync.Mutex
@@ -555,7 +557,8 @@ func (s *stack) startIdle(t *testing.T, n int) ([]string, int, []string) {
 	var wg sync.WaitGroup
 	for range n {
 		wg.Go(func() {
-			out, stderr, err := s.devTry(t, "create", "--package", selfSmall)
+			out, stderr, err := s.devTry(t, "create", "--package", selfSmall, "--minutes",
+				selfFillMinutes)
 			got := kv(out)
 			mu.Lock()
 			defer mu.Unlock()
