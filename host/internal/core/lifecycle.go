@@ -40,6 +40,8 @@ const (
 	SweepEvery = 10 * time.Second
 	// ReclaimEvery is the gap between two VMs memory reclaim ends
 	ReclaimEvery = 2 * time.Second
+	// ReclaimPoll is how often reclaim reads MemAvailable, so a fast toucher is seen within it
+	ReclaimPoll = 250 * time.Millisecond
 	// createWait is ready_timeout, the longest a create may take
 	createWait = 60 * time.Second
 	// pingWait bounds one agent ping, silentAfter turns a VM degraded
@@ -167,6 +169,8 @@ type vm struct {
 	calls int
 	// torn is true once an ended VM's slot is torn down, its number freed when the disk says so
 	torn bool
+	// charge is the MiB admission counted the VM at, held less its use until it settles
+	charge int64
 }
 
 // Core implements Lifecycle, it keeps the VMs, their slots, admission and the sweeps
@@ -414,7 +418,7 @@ func (c *Core) Run(ctx context.Context) error {
 	}
 	loop(SweepEvery, func() { c.Sweep(); c.FillPool() })
 	loop(time.Second, c.Second)
-	loop(ReclaimEvery, c.ReclaimStep)
+	loop(ReclaimPoll, c.ReclaimStep)
 	<-ctx.Done()
 	return nil
 }

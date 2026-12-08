@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Runs live tests against the real providers named, each one of boxd, e2b, koyeb, boat or lium.
+# Runs live tests against the real providers named, each one of boxd, e2b, koyeb, boat, lium, self.
 #
 # scripts/live-test.sh [--timeout DURATION]
 #   [--suite adapters|dataplane|control|leak|sessions|trace|image|bench] [--front local|vps]
-#   [--run REGEX] [--router URL] [PROVIDER...]
+#   [--run REGEX] [--router URL] [--provider PROVIDER]... [PROVIDER...]
 #
 # adapters, the default, runs each provider's adapter live tests, 20 minutes each unless
 # --timeout says otherwise. dataplane, control, leak, sessions and trace run TestLiveDataplane,
@@ -17,6 +17,10 @@
 # one still holds a Bugnet sandbox. bench sources no .env, checks no provider key, and drives
 # bugnet-dev bench against --router with BUGNET_OPERATOR_TOKEN from the environment. Live tests
 # create real sandboxes and remove them again, which costs a little on the provider's account.
+# --provider names one more provider. self has no key in .env, its dev client key is the file
+# CREDENTIALS_DIRECTORY holds under self.key_credential's name, as systemd hands the router its
+# key. Its rows SELF7, SELF12 and SELF22 fill, reboot and exhaust the server, so they run only
+# with BUGNET_SELF_HOST_ROWS=1 and BUGNET_HOST_SSH set to ssh's arguments for its admin account.
 # shellcheck disable=SC1091
 set -euo pipefail
 
@@ -25,7 +29,7 @@ cd "$(dirname "$0")/.."
 usage() {
 	echo "usage: scripts/live-test.sh [--timeout DURATION]" \
 		"[--suite adapters|dataplane|control|leak|sessions|trace|image|bench] [--front local|vps]" \
-		"[--run REGEX] [--router URL] [PROVIDER...]" >&2
+		"[--run REGEX] [--router URL] [--provider PROVIDER]... [PROVIDER...]" >&2
 	exit 2
 }
 
@@ -42,6 +46,7 @@ suite=adapters
 front=
 pattern=
 router=
+named=()
 duration='^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$'
 while [ $# -gt 0 ]; do
 	case $1 in
@@ -86,6 +91,11 @@ while [ $# -gt 0 ]; do
 		router=$2
 		shift 2
 		;;
+	--provider)
+		need "$1" "${2:-}"
+		named+=("$2")
+		shift 2
+		;;
 	--*)
 		echo "live-test: unknown option $1" >&2
 		usage
@@ -93,6 +103,7 @@ while [ $# -gt 0 ]; do
 	*) break ;;
 	esac
 done
+set -- ${named[@]+"${named[@]}"} "$@"
 
 keys=()
 for provider in "$@"; do
@@ -102,8 +113,16 @@ for provider in "$@"; do
 	koyeb) keys+=(KOYEB_API_TOKEN) ;;
 	boat) keys+=(BOAT_API_KEY) ;;
 	lium) keys+=(LIUM_API_KEY LIUM_SSH_SEED) ;;
+	self)
+		if [ -z "${CREDENTIALS_DIRECTORY:-}" ]; then
+			echo "live-test: self reads its dev client key under CREDENTIALS_DIRECTORY, set it to" \
+				"the folder holding the key under self.key_credential's name" >&2
+			exit 2
+		fi
+		;;
 	*)
-		echo "live-test: unknown provider $provider, want boxd, e2b, koyeb, boat or lium" >&2
+		echo "live-test: unknown provider $provider," \
+			"want boxd, e2b, koyeb, boat, lium or self" >&2
 		exit 2
 		;;
 	esac

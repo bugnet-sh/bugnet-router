@@ -111,7 +111,8 @@ func (c *Core) admit(cl Caller, id string, req *hostv1.CreateVMRequest) (admitte
 			"no reading of the host's memory: %v", err)
 	}
 	charge := admit.Charge(c.cfg.Admission, c.d.Templates.NonZeroMiB(version, size.Name))
-	if !c.d.Gate.Admit(r, charge) {
+	// a create already left the router, so busy CPUs slow it and never refuse it (spec 3.10)
+	if !c.d.Gate.Fits(r, charge) {
 		return admitted{}, Refuse(hostv1.RefusalCode_REFUSAL_CODE_NO_ROOM,
 			"no room for %s: %d MiB used, %d in flight, %d MiB free", size.Name, r.UsedMiB,
 			r.InFlightMiB, admit.Free(r, c.cfg.Admission))
@@ -138,6 +139,7 @@ func (c *Core) admit(cl Caller, id string, req *hostv1.CreateVMRequest) (admitte
 			CreatedAt: now.UTC(),
 			ExpiresAt: now.Add(life).UTC(), State: records.StateCreating,
 			HostBootID: c.bootID}}
+	a.vm.charge = charge
 	c.inflight[id] = charge
 	c.vms[id] = a.vm
 	return a, nil

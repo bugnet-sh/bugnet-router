@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -30,8 +31,8 @@ import (
 )
 
 const (
-	// sessionsKeepLive is how long a finished run's page lives in the sessions suite
-	sessionsKeepLive = 3 * time.Minute
+	// sessionsKeepLive is the sessions suite's sessions.keep, the least the router takes
+	sessionsKeepLive = time.Hour
 	// copyWithin is how long the copy may leave a record pending
 	copyWithin = 10 * time.Minute
 	// sessionsPayer is a canonical Solana address, the wallet SESS5 blocks
@@ -287,7 +288,7 @@ func (s *stack) pg(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-// jobStreams counts the Valkey keys of a job's streams
+// jobStreams counts the Valkey output streams of a job
 func (s *stack) jobStreams(t *testing.T, jobID string) int {
 	t.Helper()
 	cfg, err := config.Load(s.settings, s.lookup)
@@ -302,7 +303,8 @@ func (s *stack) jobStreams(t *testing.T, jobID string) int {
 	var n int
 	var cursor uint64
 	for {
-		cmd := vk.B().Scan().Cursor(cursor).Match(cfg.ValkeyPrefix + "job:" + jobID + ":*").
+		// the output stream is job:<id>:s, the lease's epoch key holding no output
+		cmd := vk.B().Scan().Cursor(cursor).Match(cfg.ValkeyPrefix + "job:" + jobID + ":s").
 			Count(1000).Build()
 		entry, err := vk.Do(t.Context(), cmd).AsScanEntry()
 		if err != nil {
@@ -318,6 +320,12 @@ func (s *stack) jobStreams(t *testing.T, jobID string) int {
 // restartWorker restarts router-worker, which runs session_expiry as it starts
 func (s *stack) restartWorker(t *testing.T) {
 	t.Helper()
+	s.stopWorker(t)()
+}
+
+// stopWorker ends router-worker and answers a func that starts it again, once however often called
+func (s *stack) stopWorker(t *testing.T) func() {
+	t.Helper()
 	for i, p := range s.procs {
 		if p.name != "router-worker" {
 			continue
@@ -332,16 +340,21 @@ func (s *stack) restartWorker(t *testing.T) {
 		s.procs = append(s.procs[:i], s.procs[i+1:]...)
 		break
 	}
-	raw, err := os.ReadFile(s.settings)
-	if err != nil {
-		t.Fatal(err)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			raw, err := os.ReadFile(s.settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := map[string]any{}
+			if err := toml.Unmarshal(raw, &m); err != nil {
+				t.Fatal(err)
+			}
+			s.start(t, "router-worker", "-config", s.settings)
+			s.waitReady(t, "http://"+table(m, "worker")["listen_addr"].(string)+"/readyz")
+		})
 	}
-	m := map[string]any{}
-	if err := toml.Unmarshal(raw, &m); err != nil {
-		t.Fatal(err)
-	}
-	s.start(t, "router-worker", "-config", s.settings)
-	s.waitReady(t, "http://"+table(m, "worker")["listen_addr"].(string)+"/readyz")
 }
 
 // runBackground runs a command in the sandbox and answers a channel that closes when it exits
@@ -500,8 +513,11 @@ func rowSESS3(t *testing.T, s *stack) {
 	if code, _ := s.page(t, "DELETE", link); code != http.StatusNoContent {
 		t.Fatalf("live: delete answered %d", code)
 	}
-	if code, _ := s.page(t, "POST", link); code != http.StatusNotFound {
-		t.Fatalf("live: the deleted link answered %d", code)
+	// a closed record reads expired until the hourly session_expiry job removes it (SP 6.4)
+	code, body := s.page(t, "POST", link)
+	var v pageView
+	if code != http.StatusOK || json.Unmarshal(body, &v) != nil || v.State != "expired" {
+		t.Fatalf("live: the deleted link answered %d %s, want 200 and expired", code, body)
 	}
 	eq(t, s.jobStreams(t, jobID), 0)
 }
@@ -512,7 +528,8 @@ func rowSESS4(t *testing.T, s *stack) {
 	link := s.sessionLink(t, h)
 	s.sh(t, h, "echo sess4")
 	s.endAndCopy(t, h, link)
-	s.waitView(t, link, sessionsKeepLive+time.Minute, func(code int, v pageView) bool {
+	s.expireNow(t, h)
+	s.waitView(t, link, time.Minute, func(code int, v pageView) bool {
 		return code == http.StatusOK && v.State == "expired"
 	})
 	s.restartWorker(t)
@@ -526,6 +543,19 @@ func rowSESS4(t *testing.T, s *stack) {
 			t.Fatalf("live: the expired link still answers %d after a worker restart", code)
 		}
 		time.Sleep(2 * time.Second)
+	}
+}
+
+// expireNow brings the ended record of h's placement to its expiry, an hour away at the least
+func (s *stack) expireNow(t *testing.T, h string) {
+	t.Helper()
+	st, pool := s.db(t)
+	p := placementOf(t, st, h)
+	tag, err := pool.Exec(t.Context(), `update session_records set expires_at = now()
+		where placement_id = $1 and expires_at is not null`, p.ID)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("live: moving the expiry of %s's record: %v, %d rows, want one ended record",
+			h, err, tag.RowsAffected())
 	}
 }
 

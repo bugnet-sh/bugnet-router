@@ -2,6 +2,7 @@ package host
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -153,5 +154,32 @@ func TestCoreUnitKeepsTheHostsView(t *testing.T) {
 	// the core is root, its helpers and pulls run in a group of their own outside its unit
 	if v := value(t, "bugnet-host.service", lines, "User"); v != "" {
 		t.Errorf("bugnet-host.service runs as %s", v)
+	}
+}
+
+// serverMemTotalMiB is MemTotal on 62.210.129.131, which the VM slice's MemoryHigh share is of
+const serverMemTotalMiB = 15958
+
+// TestVMSliceHoldsTheFloor wants the VMs throttled before the floor is gone (Task 33 SELF22)
+func TestVMSliceHoldsTheFloor(t *testing.T) {
+	m := regexp.MustCompile(`(?m)^host_floor_mib = ([0-9]+)$`).FindStringSubmatch(
+		read(t, "host.toml"))
+	if m == nil {
+		t.Fatal("host.toml has no host_floor_mib")
+	}
+	floor, err := strconv.Atoi(m[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := unitLines(t, "systemd/bugnet-vms.slice")
+	wantLines(t, "bugnet-vms.slice", lines, "MemoryAccounting=yes")
+	high := value(t, "bugnet-vms.slice", lines, "MemoryHigh")
+	pct, err := strconv.Atoi(strings.TrimSuffix(high, "%"))
+	if err != nil || !strings.HasSuffix(high, "%") || pct <= 0 || pct >= 100 {
+		t.Fatalf("bugnet-vms.slice MemoryHigh=%q, want a share in percent", high)
+	}
+	if got := serverMemTotalMiB * pct / 100; got > serverMemTotalMiB-floor {
+		t.Errorf("MemoryHigh=%s is %d MiB, past MemTotal %d less host_floor_mib %d", high, got,
+			serverMemTotalMiB, floor)
 	}
 }

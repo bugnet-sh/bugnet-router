@@ -60,7 +60,7 @@ var (
 )
 
 // knownProviders are the providers a stack runs on
-var knownProviders = []string{"boxd", "e2b", "koyeb", "boat"}
+var knownProviders = []string{"boxd", "e2b", "koyeb", "boat", "self"}
 
 const (
 	readyWait = 60 * time.Second
@@ -172,7 +172,7 @@ func checkPlan(providers []string, mode string, f front, now time.Time) error {
 	}
 	for _, p := range providers {
 		if !slices.Contains(knownProviders, p) {
-			return fmt.Errorf("live: unknown provider %q, want boxd, e2b, koyeb or boat", p)
+			return fmt.Errorf("live: unknown provider %q, want boxd, e2b, koyeb, boat or self", p)
 		}
 	}
 	switch mode {
@@ -449,12 +449,15 @@ func (s *stack) routerSettings(t *testing.T, prefix, apiAddr, workerAddr, runner
 		// dev.toml's warm pool and starts before payment are local's, which this stack lacks
 		delete(table(m, "pools"), "pool")
 		speculative := []string{}
-		if s.provider != "boat" {
+		if s.provider != "boat" && s.provider != "self" {
 			speculative = []string{s.provider}
 		}
 		table(m, "reserve")["speculative_providers"] = speculative
 	}
-	m["deployment_id"] = "live-" + strings.ToLower(rand.Text()[:8])
+	// The daemon binds the dev identity to dev.toml's deployment, so a self stack keeps it
+	if s.provider != "self" {
+		m["deployment_id"] = "live-" + strings.ToLower(rand.Text()[:8])
+	}
 	table(m, "api")["listen_addr"] = apiAddr
 	table(m, "worker")["listen_addr"] = workerAddr
 	table(m, "valkey")["addr"] = testenv.ValkeyAddr()
@@ -493,7 +496,11 @@ func (s *stack) routerSettings(t *testing.T, prefix, apiAddr, workerAddr, runner
 		table(m, "fetch")["egress_roots_file"] = filepath.Join(s.selfSigned(t), "fullchain.pem")
 	}
 	// The gateway's host key goes into the known_hosts lines the router hands out
-	table(m, "ssh")["providers"] = []string{s.provider}
+	sshProviders := []string{}
+	if s.sshOffered() {
+		sshProviders = []string{s.provider}
+	}
+	table(m, "ssh")["providers"] = sshProviders
 	table(m, "ssh")["host_keys"] = []string{s.sshHost}
 	// A registered webhook secret turns the provider's hooks on, for the reconciliation rows
 	if env, ok := hookEnv[s.provider]; ok && s.mode == "vps" && os.Getenv(env) != "" {
@@ -501,6 +508,9 @@ func (s *stack) routerSettings(t *testing.T, prefix, apiAddr, workerAddr, runner
 	}
 	// The stack offers previews on its provider, so the preview rows can earn its place there
 	table(m, "previews")["providers"] = []string{s.provider}
+	if s.provider == "self" {
+		s.selfSettings(t, m)
+	}
 	for _, tweak := range s.tweaks {
 		tweak(s.provider, m)
 	}
@@ -532,6 +542,11 @@ func (s *stack) telemetryTOML(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return "\n" + string(out)
+}
+
+// sshOffered reports whether ssh.providers lists the stack's provider, which self's settings refuse
+func (s *stack) sshOffered() bool {
+	return s.provider != "self"
 }
 
 func table(m map[string]any, name string) map[string]any {
@@ -1023,6 +1038,10 @@ func (s *stack) sweepOwned(t *testing.T) {
 	defer cancel()
 	for _, name := range cfg.Providers {
 		p := liveAdapter(t, name)
+		// self reads its daemon in the background until closed
+		if c, ok := p.(io.Closer); ok {
+			defer func() { _ = c.Close() }()
+		}
 		owned, err := p.ListOwned(ctx, map[string]string{"bugnet_deployment": cfg.DeploymentID})
 		if err != nil {
 			t.Logf("live: sweep %s: %v", name, err)
@@ -1153,6 +1172,7 @@ func TestStackFrontedRefusals(t *testing.T) {
 	refused(t, checkPlan([]string{"nope"}, "local", f, now), `"nope"`)
 	refused(t, checkPlan([]string{"e2b"}, "fronted", f, now), "-front")
 	eq(t, checkPlan([]string{"e2b", "boat"}, "local", f, now), nil)
+	eq(t, checkPlan([]string{"self"}, "local", f, now), nil)
 
 	refused(t, checkPlan([]string{"e2b"}, "vps", f, now), "missing", f.ACME.WildcardDir,
 		"make dev-certs")

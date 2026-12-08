@@ -1,7 +1,7 @@
 # Settings of the self host daemon bugnet-host on 62.210.129.131 (spec 3.12 and 8.1)
 # ship-host.sh installs this file as /etc/bugnet-host/host.toml, never a hand edit on the server
-# Values are the spec's STARTING VALUES with Task 3a's lab results (rulings R5, R9 and R13)
-# Task 3b's measures reach this file through a commit and a ship-host.sh run
+# Values are the spec's STARTING VALUES with the lab results of Task 3a (rulings R5, R9 and R13)
+# and Task 3b, which measured them on daemon VMs of image 2026.12.1
 
 # HostService over mutual TLS and the gate relay, each bound to the server's address alone
 api_addr = "62.210.129.131:7443"
@@ -75,8 +75,10 @@ memory = "touched"
 share_template = true
 # New starts stop once real use plus the new VM's charge passes this share of the budget
 start_line_percent = 85
-# A new VM's charge until its first reading, plus its template copy under 12.2 b
-start_charge_mib = 64
+# A new VM's least charge until it first pauses or settles, its template's non-zero size if larger
+# Task 33, an idle 2x4 grows from 29 to 74 MiB at its balloon pause, past what admission read
+# Task 3b, a 2x2 holds 62 MiB 4 s after create with the boot steps and 132 MiB at most in 20 s
+start_charge_mib = 128
 # MemAvailable under this ends VMs as memory_reclaim until it is back at host_floor_mib
 reclaim_below_mib = 1024
 # CPU pressure (some avg10) over busy for cpu_hold holds new starts, under clear they resume
@@ -95,8 +97,10 @@ max_vms = 512
 # Kept back from the sandbox budget for the host (spec 3.10)
 host_floor_mib = 2048
 # Kept back for the templates' real bytes, the cache cgroup's memory.min (R5)
-template_budget_mib = 1280
+# Task 3b, the five 2026.12.1 templates take 701 MiB, so two versions in a rollout fit
+template_budget_mib = 1408
 # The cache cgroup's memory.low for the pre-read base images, which yields under pressure (R13)
+# Task 3b, one base is 875 MiB, so two versions in a rollout fit
 origin_cache_mib = 2048
 # A VM's memory.max is its guest memory plus overhead_base_mib plus guest over divisor (R9)
 overhead_base_mib = 40
@@ -135,26 +139,29 @@ vm_pps = 20000
 all_mbit = 300
 all_pps = 60000
 
-# Each VM's share of the thin pool's disk (spec 3.6), 50 MB/s and 200 IOPS each way
+# Each VM's share of the thin pool's disk (spec 3.6), 50 MB/s and 4000 IOPS each way
+# Task 3b, at 200 IOPS a guest's scattered 4 KiB writeback ran at 0.8 MB/s and held the pool
 [io]
 device = "sdb"
 read_bps = 50000000
 write_bps = 50000000
-read_iops = 200
-write_iops = 200
+read_iops = 4000
+write_iops = 4000
 weight = 100
 
 # The network abuse detector (spec 3.13), each fires when its count passes the value
+# Task 3b's honest peaks, a crawler 522 destinations in 5 minutes and 2 unanswered in a minute,
+# an upload at the byte cap toward 1 address for all of its 141 s, no drop of any kind
 [detector]
 tick = "10s"
-scan_distinct = 300
+scan_distinct = 2000
 scan_distinct_window = "5m"
 scan_unanswered = 200
 scan_unanswered_window = "1m"
 scan_drops = 50
 scan_drops_window = "10m"
 # At a packet or bandwidth cap this long toward fewer than flood_addresses addresses
-flood_for = "5m"
+flood_for = "30m"
 flood_addresses = 4
 mining_drops = 20
 mining_window = "10m"

@@ -242,8 +242,10 @@ func (l *live) build(t *testing.T, size string) templates.Built {
 	if b, ok := l.built[size]; ok {
 		return b
 	}
-	old := *templates.GrowArgv
-	defer func() { *templates.GrowArgv = old }()
+	old, oldItable := *templates.GrowArgv, *templates.ItableArgv
+	defer func() { *templates.GrowArgv, *templates.ItableArgv = old, oldItable }()
+	// the stand-in grows nothing, so it has no inode tables to leave unzeroed
+	*templates.ItableArgv = []string{"true"}
 	// the step exits 0 only while the builder reaches neither the internet nor the resolver
 	*templates.GrowArgv = []string{"sh", "-c", "! { " + reach + "; }"}
 	start := time.Now()

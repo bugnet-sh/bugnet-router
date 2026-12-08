@@ -49,16 +49,20 @@ func TestBudget(t *testing.T) {
 
 func TestChargeByWay(t *testing.T) {
 	a := admission(t)
-	if !a.ShareTemplate || a.StartChargeMiB != 64 {
-		t.Fatalf("host.toml share_template %v, start_charge_mib %d, want true and 64 (12.2 c)",
+	if !a.ShareTemplate || a.StartChargeMiB != 128 {
+		t.Fatalf("host.toml share_template %v, start_charge_mib %d, want true and 128 (12.2 c)",
 			a.ShareTemplate, a.StartChargeMiB)
 	}
-	if got := Charge(a, 200); got != 64 {
-		t.Fatalf("Charge with share_template true = %d, want 64", got)
+	if got := Charge(a, 100); got != 128 {
+		t.Fatalf("Charge with share_template true and a 100 MiB template = %d, want 128", got)
+	}
+	// a template larger than the start charge is the least a shared VM counts until it settles
+	if got := Charge(a, 200); got != 200 {
+		t.Fatalf("Charge with share_template true and a 200 MiB template = %d, want 200", got)
 	}
 	a.ShareTemplate = false
-	if got := Charge(a, 200); got != 264 {
-		t.Fatalf("Charge with share_template false and a 200 MiB template = %d, want 264", got)
+	if got := Charge(a, 200); got != 328 {
+		t.Fatalf("Charge with share_template false and a 200 MiB template = %d, want 328", got)
 	}
 }
 
@@ -114,9 +118,9 @@ func TestFreeLeavesOutProtectedTemplates(t *testing.T) {
 	}
 	// memory.min protects the budget at most, so templates past it count as free
 	r.TemplatesMiB = 2000
-	if got := Free(r, a); got != 5000-1280 {
-		t.Errorf("Free with 2000 MiB of templates over a 1280 budget = %d, want %d", got,
-			5000-1280)
+	if got := Free(r, a); got != 5000-a.TemplateBudgetMiB {
+		t.Errorf("Free with 2000 MiB of templates over a %d budget = %d, want %d",
+			a.TemplateBudgetMiB, got, 5000-a.TemplateBudgetMiB)
 	}
 	r.TemplatesMiB = 100
 	if got := Free(r, a); got != 4900 {
@@ -156,6 +160,10 @@ func TestCPUHysteresis(t *testing.T) {
 		if g.CPUHeld() != held || g.Admit(r, 64) == held {
 			t.Fatalf("%s: CPUHeld %v and Admit %v, want held %v", what, g.CPUHeld(),
 				g.Admit(r, 64), held)
+		}
+		// a create already sent reads memory alone, the hold or not
+		if !g.Fits(r, 64) {
+			t.Fatalf("%s: Fits is false on a server with room", what)
 		}
 	}
 	want(false, "no reading yet")

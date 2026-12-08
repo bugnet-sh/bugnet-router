@@ -3,13 +3,17 @@ package live
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -17,6 +21,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/bugnet-sh/bugnet-run/frame"
 
@@ -26,7 +32,6 @@ import (
 	"github.com/bugnet-sh/bugnet-router/internal/leakscan"
 	"github.com/bugnet-sh/bugnet-router/internal/provider"
 	"github.com/bugnet-sh/bugnet-router/internal/provider/boxd"
-	"github.com/bugnet-sh/bugnet-router/internal/provider/livetest"
 	"github.com/bugnet-sh/bugnet-router/internal/providers"
 	"github.com/bugnet-sh/bugnet-router/internal/saga"
 )
@@ -114,6 +119,10 @@ type buildRecord struct {
 		Ref   string            `json:"ref"`
 		Tools map[string]string `json:"tools"`
 	} `json:"boat"`
+	Self struct {
+		Templates map[string]json.RawMessage `json:"templates"`
+		Tools     map[string]string          `json:"tools"`
+	} `json:"self"`
 }
 
 // imageEnv is what one image row needs, a provider on its own image beside one on ours
@@ -137,7 +146,7 @@ func imageRow(run func(*testing.T, *imageEnv)) func(*testing.T, *stack) {
 
 func newImageEnv(t *testing.T, name string) *imageEnv {
 	t.Helper()
-	cfg := livetest.Settings(t)
+	cfg := devSettings(t)
 	root := repo(t)
 	raw, err := os.ReadFile(filepath.Join(root, "deploy", "image", "VERSION"))
 	if err != nil {
@@ -146,6 +155,9 @@ func newImageEnv(t *testing.T, name string) *imageEnv {
 	version := strings.TrimSpace(string(raw))
 	recPath := filepath.Join(root, "deploy", "image", "builds",
 		cfg.Images.Channel+"-"+version+".json")
+	if name == "self" {
+		recPath = selfRecord(t, root, cfg.Images.Self.Version)
+	}
 	raw, err = os.ReadFile(recPath)
 	if err != nil {
 		t.Fatalf("the build record of %s is missing, run scripts/image.sh build %s: %v",
@@ -161,6 +173,9 @@ func newImageEnv(t *testing.T, name string) *imageEnv {
 		t.Fatalf("%s lists no sizes", name)
 	}
 	e.sizes = sz.Sizes()
+	if name == "self" {
+		e.ours = selfCreates{Provider: e.ours, deployment: cfg.DeploymentID}
+	}
 	if e.needles, err = leakscan.FromEnv(os.Environ()); err != nil {
 		t.Fatal(err)
 	}
@@ -173,15 +188,61 @@ func newImageEnv(t *testing.T, name string) *imageEnv {
 	return e
 }
 
-// liveImageAdapter builds the provider with its runtime key, on its own image unless ours
+// selfCreates gives each create the deployment label and idempotency key the saga gives
+type selfCreates struct {
+	provider.Provider
+	deployment string
+}
+
+func (p selfCreates) Create(ctx context.Context, req provider.CreateRequest) (provider.Ref, error) {
+	labels := map[string]string{"bugnet_deployment": p.deployment}
+	maps.Copy(labels, req.Labels)
+	req.Labels = labels
+	req.IdempotencyKey = cmp.Or(req.IdempotencyKey, uuid.NewString())
+	return p.Provider.Create(ctx, req)
+}
+
+// selfRecord is the build record of version's self templates, whichever channel built them
+func selfRecord(t *testing.T, root, version string) string {
+	t.Helper()
+	if version == "" {
+		t.Fatal("[images.self] names no version, so self has no templates to check")
+	}
+	paths, err := filepath.Glob(filepath.Join(root, "deploy", "image", "builds",
+		"*-"+version+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range paths {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec buildRecord
+		if json.Unmarshal(raw, &rec) == nil && rec.Version == version &&
+			len(rec.Self.Templates) > 0 {
+			return p
+		}
+	}
+	t.Fatalf("no build record of %s names self templates, run scripts/image.sh build self",
+		version)
+	return ""
+}
+
+// liveImageAdapter builds the provider on its own image unless ours, self on ours alone
 func liveImageAdapter(t *testing.T, cfg config.Config, name string, ours bool) provider.Provider {
 	t.Helper()
-	env, ok := config.ProviderKeyEnv(name)
-	if !ok || os.Getenv(env) == "" {
-		t.Fatalf("%s is not set, so the %s image rows cannot run", env, name)
-	}
 	cfg.Providers = []string{name}
-	cfg.ProviderKeys = map[string]string{name: os.Getenv(env)}
+	switch env, ok := config.ProviderKeyEnv(name); {
+	case name == "self" && !ours:
+		return nil
+	case name == "self":
+		selfCredential(t, cfg.Self.KeyCredential)
+	case !ok || os.Getenv(env) == "":
+		t.Fatalf("%s is not set, so the %s image rows cannot run", env, name)
+	default:
+		cfg.ProviderKeys = map[string]string{name: os.Getenv(env)}
+	}
 	if !ours {
 		cfg.Images = config.Images{Channel: cfg.Images.Channel}
 	}
@@ -210,6 +271,11 @@ func (e *imageEnv) artifact(t *testing.T, size string) string {
 		ref = e.rec.Koyeb.Ref
 	case "boat":
 		ref = e.rec.Boat.Ref
+	case "self":
+		// self starts a size's template by the image version alone
+		if _, ok := e.rec.Self.Templates[size]; ok {
+			ref = e.rec.Version
+		}
 	}
 	if ref == "" {
 		t.Fatalf("the build record names no %s artifact for size %s", e.name, size)
@@ -232,6 +298,10 @@ func (e *imageEnv) smallest(t *testing.T) provider.Size {
 			if e.rec.Boxd.Refs[s.Name] != "" {
 				return s
 			}
+		case "self":
+			if _, ok := e.rec.Self.Templates[s.Name]; ok {
+				return s
+			}
 		default:
 			return s
 		}
@@ -249,6 +319,8 @@ func (e *imageEnv) tools() map[string]string {
 		return e.rec.Boxd.Tools
 	case "koyeb":
 		return e.rec.Koyeb.Tools
+	case "self":
+		return e.rec.Self.Tools
 	}
 	return e.rec.Boat.Tools
 }
@@ -368,7 +440,8 @@ func rowImageFresh(t *testing.T, e *imageEnv) {
 	if err != nil || !ok {
 		t.Fatalf("manifest: ok %v, %v", ok, err)
 	}
-	target := map[string]string{"e2b": "e2b", "boxd": "boxd", "boat": "boat", "koyeb": "oci"}
+	target := map[string]string{"e2b": "e2b", "boxd": "boxd", "boat": "boat", "koyeb": "oci",
+		"self": "self"}
 	if m.Version != e.rec.Version || m.Channel != e.rec.Channel || m.Target != target[e.name] {
 		t.Errorf("manifest %s/%s/%s, record %s/%s", m.Version, m.Channel, m.Target,
 			e.rec.Version, e.rec.Channel)
@@ -421,19 +494,18 @@ func rowImageRunner(t *testing.T, e *imageEnv) {
 
 // rowImageCA is IMG3, setup with only ca_sha256 answers checked and the system trusts the CA
 func rowImageCA(t *testing.T, e *imageEnv) {
-	if e.cfg.Secrets.CACertFile == "" {
-		t.Fatal("secrets.ca_cert_file names no dev CA, so IMG3 cannot run")
-	}
-	pem, err := os.ReadFile(e.cfg.Secrets.CACertFile)
-	if err != nil {
+	ref, _ := e.sandbox(t)
+	pem, version := e.checkedCA(t, ref)
+	sum := sha256.Sum256(pem)
+	// setup takes a seed of exactly 32 bytes
+	seed := make([]byte, 32)
+	if _, err := rand.Read(seed); err != nil {
 		t.Fatal(err)
 	}
-	ref, _ := e.sandbox(t)
-	sum := sha256.Sum256(pem)
 	spec := fmt.Sprintf(`{"v":1,"gate_key":"%s","gate_listen":":%d","deny_ports":[],`+
 		`"ca_sha256":"%s","ca_version":%d,"sample":false,"seed":"%s"}`,
 		strings.Repeat("k", 43), provider.DefaultGatePort, hex.EncodeToString(sum[:]),
-		e.cfg.Secrets.CAVersion, strings.Repeat("QUFB", 11)[:44])
+		version, base64.StdEncoding.EncodeToString(seed))
 	if err := e.ours.WriteFile(t.Context(), ref, "/tmp/bugnet-setup.json", []byte(spec),
 		0o600); err != nil {
 		t.Fatal(err)
@@ -451,6 +523,38 @@ func rowImageCA(t *testing.T, e *imageEnv) {
 	}
 }
 
+// checkedCA is secrets.ca_cert_file's CA, or on self the newest CA its manifest says it bakes
+func (e *imageEnv) checkedCA(t *testing.T, ref provider.Ref) ([]byte, int) {
+	t.Helper()
+	if file := e.cfg.Secrets.CACertFile; file != "" {
+		pem, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pem, e.cfg.Secrets.CAVersion
+	}
+	if e.name != "self" {
+		t.Fatal("secrets.ca_cert_file names no dev CA, so IMG3 cannot run")
+	}
+	m, ok, err := image.Read(t.Context(), e.ours, ref)
+	if err != nil || !ok || len(m.CAs) == 0 {
+		t.Fatalf("the self image's manifest names no CA: ok %v, %v", ok, err)
+	}
+	ca := slices.MaxFunc(m.CAs, func(a, b image.CA) int {
+		return cmp.Compare(a.Version, b.Version)
+	})
+	path := fmt.Sprintf("/usr/local/share/ca-certificates/bugnet-egress-v%d.crt", ca.Version)
+	pem, _, err := e.ours.ReadFile(t.Context(), ref, path, 0, 1<<20)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if sum := sha256.Sum256(pem); hex.EncodeToString(sum[:]) != ca.SHA256 {
+		t.Fatalf("%s differs from the manifest's sha256 %s", path, ca.SHA256)
+	}
+	t.Logf("IMG3 self bakes CA version %d, sha256 %s", ca.Version, ca.SHA256)
+	return pem, ca.Version
+}
+
 // rowImageNoStockSSHD is IMG4, no stock sshd listens, but Boat's, and its units are masked
 func rowImageNoStockSSHD(t *testing.T, e *imageEnv) {
 	ref, _ := e.sandbox(t)
@@ -462,7 +566,8 @@ func rowImageNoStockSSHD(t *testing.T, e *imageEnv) {
 	case e.name != "boat" && listening:
 		t.Errorf("a stock sshd listens on port 22")
 	}
-	if e.name == "koyeb" {
+	// a container on koyeb and a VM whose init is bugnet-run on self have no systemd units
+	if e.name == "koyeb" || e.name == "self" {
 		return
 	}
 	enabled, _ := e.asRoot(t, ref, "systemctl is-enabled ssh ssh.socket 2>&1 || true")
@@ -532,6 +637,10 @@ func rowImageStartTimes(t *testing.T, e *imageEnv) {
 		p     provider.Provider
 		image string
 	}{{"provider's image", e.own, ""}, {"our image", e.ours, artifact}} {
+		if c.p == nil {
+			t.Logf("IMG7 %s has no image of its own, so only ours is timed", e.name)
+			continue
+		}
 		ready, run := measure(c.p, c.image)
 		r50, r90 := percentiles(ready)
 		u50, u90 := percentiles(run)
@@ -590,7 +699,9 @@ func rowImageLocale(t *testing.T, e *imageEnv) {
 	if err != nil {
 		t.Fatalf("the start steps: %v", err)
 	}
-	out, _ := e.asRoot(t, booted, "sshd -T 2>/dev/null | grep -i '^setenv' || true")
+	// sessions run under the sshd ssh-up starts, on the config it writes, not the stock one
+	out, _ := e.asRoot(t, booted, `o=$(sshd -T -f /etc/bugnet/ssh/sshd_config 2>&1); `+
+		`echo "$o" | grep -i '^setenv' || echo "$o" | tail -n 3`)
 	if !strings.Contains(out, "LANG=C.UTF-8") {
 		t.Errorf("sshd does not set LANG for a session, setenv reads %q", out)
 	}
