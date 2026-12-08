@@ -1904,10 +1904,11 @@ func TestRowAppScripts(t *testing.T) {
 /* Secret rows, DP 16.2 X1 to X6 and the plan's KOYEB5 */
 
 const (
-	// echoHost answers with the headers it received, so a swapped value shows in its body
-	echoHost = "httpbin.org"
+	// echoHost answers with the headers it received, so a swapped value shows in its body. Never
+	// httpbin.org or postman-echo.com, which the public suffix list holds, so secrets refuse them
+	echoHost = "httpbingo.org"
 	// otherEchoHost is a second public echo that no secret names
-	otherEchoHost = "postman-echo.com"
+	otherEchoHost = "httpbun.com"
 	// secretName is the variable the rows' placeholder lands in
 	secretName = "ECHO_TOKEN"
 	// applyWithin is how long a secret may take to reach the sandbox's environment
