@@ -97,6 +97,8 @@ const (
 	selfFillBatch = 2
 	// selfReading is three of the adapter's Host readings, five seconds apart
 	selfReading = 15 * time.Second
+	// selfSettle outlasts a new VM's start charge, held until it first pauses or 73 s pass
+	selfSettle = 90*time.Second + selfReading
 	// selfReclaimMax bounds SELF22's large sandboxes, 256 GiB of memory
 	selfReclaimMax = 32
 	// selfTouchWait bounds one sandbox's memory touch and the router noticing a reclaim
@@ -640,10 +642,10 @@ func quoted(
 	return o.GetAvailable(), o.GetUnavailableReason()
 }
 
-// noRoom reports whether pkg's quote reads unavailable through three of the adapter's readings
+// noRoom reports whether pkg's quote reads unavailable until the newest starts' charges settle
 func noRoom(t *testing.T, c routerv1connect.SandboxRouterServiceClient, pkg string) bool {
 	t.Helper()
-	end := time.Now().Add(selfReading)
+	end := time.Now().Add(selfSettle)
 	for {
 		if ok, _ := quoted(t, c, pkg); ok {
 			return false
