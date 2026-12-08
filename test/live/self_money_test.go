@@ -156,8 +156,7 @@ func (s *stack) selfSettings(t *testing.T, m map[string]any) {
 	}
 }
 
-// selfChannel sets images.channel to the channel self's templates were built on, as the router
-// refuses a sandbox whose manifest names another, and the daemon keeps templates by version alone
+// selfChannel sets images.channel to the one self's templates were built on, which the saga checks
 func (s *stack) selfChannel(t *testing.T, m map[string]any) {
 	t.Helper()
 	version, _ := table(table(m, "images"), "self")["version"].(string)
@@ -265,6 +264,7 @@ func rowSELF7(t *testing.T, s *stack) {
 	needHostRows(t)
 	c := s.quoter()
 	sizes := []string{selfSmall, selfMedium, selfLarge}
+	roomSteady(t, c, selfLarge, selfRebootWait)
 	for _, pkg := range sizes {
 		if ok, why := quoted(t, c, pkg); !ok {
 			t.Fatalf("live: %s is unavailable before the fill (%s), so the server is not empty",
@@ -319,6 +319,7 @@ func rowSELF12(t *testing.T, s *stack) {
 	needHostRows(t)
 	ip := hostClient(t)
 	st, pool := s.db(t)
+	roomSteady(t, s.quoter(), selfLarge, selfRebootWait)
 	payer := newPayer(t)
 	since := time.Now().Add(-failedRefundWindow)
 	hs := []string{
@@ -398,6 +399,7 @@ func rowSELF12(t *testing.T, s *stack) {
 func rowSELF22(t *testing.T, s *stack) {
 	needHostRows(t)
 	st, pool := s.db(t)
+	roomSteady(t, s.quoter(), selfLarge, selfRebootWait)
 	since := time.Now().Add(-failedRefundWindow)
 	var runs []touched
 	ended := uuid.Nil
@@ -648,6 +650,30 @@ func noRoom(t *testing.T, c routerv1connect.SandboxRouterServiceClient, pkg stri
 		}
 		if time.Now().After(end) {
 			return true
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// roomSteady waits up to wait for pkg's quote to find room through three Host readings
+func roomSteady(
+	t *testing.T, c routerv1connect.SandboxRouterServiceClient, pkg string, wait time.Duration,
+) {
+	t.Helper()
+	deadline := time.Now().Add(wait)
+	var since time.Time
+	for {
+		ok, why := quoted(t, c, pkg)
+		switch {
+		case !ok:
+			since = time.Time{}
+		case since.IsZero():
+			since = time.Now()
+		case time.Since(since) >= selfReading:
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("live: %s found no steady room on self within %s (%s)", pkg, wait, why)
 		}
 		time.Sleep(time.Second)
 	}

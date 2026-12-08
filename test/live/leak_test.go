@@ -178,14 +178,20 @@ func rowK1(t *testing.T, s *stack) {
 func (s *stack) leakPlaces(t *testing.T, n int, b *leakBox) {
 	t.Helper()
 	h := b.handle
-	a := s.sshKey(t, h)
 	holds := []leakscan.Place{
 		{Name: "/etc/bugnet/secrets.env", Content: []byte(s.sh(t, h,
 			asRoot+`$S cat /etc/bugnet/secrets.env`))},
 		{Name: "/etc/profile.d/bugnet.sh", Content: []byte(s.sh(t, h,
 			`cat /etc/profile.d/bugnet.sh`))},
 		{Name: "a new job's environment", Content: []byte(s.sh(t, h, `env`))},
-		{Name: "a new SSH session's environment", Content: []byte(s.sshMust(t, a, "env"))},
+	}
+	if s.sshOffered() {
+		a := s.sshKey(t, h)
+		holds = append(holds, leakscan.Place{Name: "a new SSH session's environment",
+			Content: []byte(s.sshMust(t, a, "env"))})
+	} else {
+		t.Logf("sandbox %d on %s: no SSH session to read, the stack offers it no SSH", n,
+			s.provider)
 	}
 	clean := []leakscan.Place{{Name: "/etc/environment", Content: []byte(s.sh(t, h,
 		`cat /etc/environment 2> /dev/null; true`))}}

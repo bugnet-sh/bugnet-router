@@ -496,10 +496,9 @@ func (s *stack) routerSettings(t *testing.T, prefix, apiAddr, workerAddr, runner
 		table(m, "fetch")["egress_roots_file"] = filepath.Join(s.selfSigned(t), "fullchain.pem")
 	}
 	// The gateway's host key goes into the known_hosts lines the router hands out
-	sshProviders := []string{s.provider}
-	if s.provider == "self" {
-		// self serves no SSH until its SSH rows pass, so its settings refuse it in the list
-		sshProviders = []string{}
+	sshProviders := []string{}
+	if s.sshOffered() {
+		sshProviders = []string{s.provider}
 	}
 	table(m, "ssh")["providers"] = sshProviders
 	table(m, "ssh")["host_keys"] = []string{s.sshHost}
@@ -543,6 +542,11 @@ func (s *stack) telemetryTOML(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return "\n" + string(out)
+}
+
+// sshOffered reports whether ssh.providers lists the stack's provider, which self's settings refuse
+func (s *stack) sshOffered() bool {
+	return s.provider != "self"
 }
 
 func table(m map[string]any, name string) map[string]any {

@@ -2366,8 +2366,9 @@ func rowX402A(t *testing.T, s *stack) {
 	hosts := `grep -c '^127.77.0.1[[:space:]].*` + x402LiveHost + `' /etc/hosts`
 	env := `printenv BUGNET_X402 BUGNET_X402_HOSTS | tr '\n' ' '`
 	s.x402Change(t, h, false)
-	s.waitScript(t, h, hosts, "1")
-	s.waitScript(t, h, env, "1 "+x402LiveHost+" ")
+	// grep -c exits 1 on no line, which the wait must retry, as the worker applies the change later
+	s.waitScript(t, h, hosts+" || true", "1")
+	s.waitScript(t, h, env, "1 "+x402LiveHost)
 	s.x402Change(t, h, true)
 	s.waitScript(t, h, hosts+" || true", "0")
 	s.waitScript(t, h, env+" || true", "")

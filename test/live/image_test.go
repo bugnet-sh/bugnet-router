@@ -188,8 +188,7 @@ func newImageEnv(t *testing.T, name string) *imageEnv {
 	return e
 }
 
-// selfCreates gives each create the deployment label and idempotency key that self refuses a
-// create without, as the router's saga gives them
+// selfCreates gives each create the deployment label and idempotency key the saga gives
 type selfCreates struct {
 	provider.Provider
 	deployment string
@@ -203,8 +202,7 @@ func (p selfCreates) Create(ctx context.Context, req provider.CreateRequest) (pr
 	return p.Provider.Create(ctx, req)
 }
 
-// selfRecord is the build record of the self templates of version, the daemon keeping them by
-// version alone whichever channel built them
+// selfRecord is the build record of version's self templates, whichever channel built them
 func selfRecord(t *testing.T, root, version string) string {
 	t.Helper()
 	if version == "" {
@@ -231,8 +229,7 @@ func selfRecord(t *testing.T, root, version string) string {
 	return ""
 }
 
-// liveImageAdapter builds the provider with its runtime key, on its own image unless ours, self
-// on ours alone with its dev client key, as it has no image of its own
+// liveImageAdapter builds the provider on its own image unless ours, self on ours alone
 func liveImageAdapter(t *testing.T, cfg config.Config, name string, ours bool) provider.Provider {
 	t.Helper()
 	cfg.Providers = []string{name}
@@ -526,9 +523,7 @@ func rowImageCA(t *testing.T, e *imageEnv) {
 	}
 }
 
-// checkedCA is the CA setup checks and its version, secrets.ca_cert_file's, or on self, whose
-// templates are built on the production channel that dev settings name no CA of, the newest CA
-// the manifest says the image bakes, read from the file baked beside it
+// checkedCA is secrets.ca_cert_file's CA, or on self the newest CA its manifest says it bakes
 func (e *imageEnv) checkedCA(t *testing.T, ref provider.Ref) ([]byte, int) {
 	t.Helper()
 	if file := e.cfg.Secrets.CACertFile; file != "" {

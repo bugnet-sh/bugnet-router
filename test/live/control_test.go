@@ -137,8 +137,7 @@ func rowN2(t *testing.T, s *stack) {
 	t.Logf("N2: the VM's IPv6 default route is %q, empty when it has none", route)
 }
 
-// devSettings is config/dev.toml with its relative paths read from the router checkout, as the
-// stack's processes read them, not from test/live where go test runs
+// devSettings is config/dev.toml with its relative paths read from the router checkout
 func devSettings(t *testing.T) config.Config {
 	t.Helper()
 	wd, err := os.Getwd()
