@@ -315,7 +315,8 @@ func (s *Saga) readImage(
 	switch {
 	case m.Version != s.d.Registry.ImageVersion(prov):
 		return s.mismatch(prov, "the manifest's version is not the provider's")
-	case len(s.d.ImageAccept) > 0 && !slices.Contains(s.d.ImageAccept, m.Version):
+	case len(s.d.ImageAccept) > 0 && !s.d.Registry.ImageExempt(prov) &&
+		!slices.Contains(s.d.ImageAccept, m.Version):
 		return s.mismatch(prov, "the manifest's version is not accepted")
 	case s.d.ImageChannel != "" && m.Channel != s.d.ImageChannel:
 		return s.mismatch(prov, "the manifest's channel is not the router's")

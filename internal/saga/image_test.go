@@ -242,6 +242,33 @@ func TestBootRefusesAVersionOffAccept(t *testing.T) {
 	eq(t, p.wrote(image.UploadedRunnerPath), false)
 }
 
+func TestBootLetsAnExemptProviderRunItsOwnVersionOffAccept(t *testing.T) {
+	envFor := func(t *testing.T, p imaged, exempt []string) *env {
+		return newEnvFeatures(t, func(d *saga.Deps) {
+			d.Runners = map[string][]byte{"amd64": runnerBuild}
+			d.ImageChannel = "dev"
+			d.ImageAccept = []string{"2026.12.1"}
+		}, provider.Features{Images: map[string]string{"a": "2026.11.3"},
+			ImageExempt: exempt}, p)
+	}
+	t.Run("exempt", func(t *testing.T) {
+		p := newImaged(newLocal(t, local.Options{Name: "a"}),
+			manifestFor(t, "2026.11.3", "dev", runnerBuild))
+		ready, _ := envFor(t, p, []string{"a"}).placeReady(t, "order-1")
+		eq(t, ready.ImageVersion, "2026.11.3")
+		eq(t, ready.ProviderRef.Meta["runner"], image.RunnerPath)
+	})
+	t.Run("not exempt", func(t *testing.T) {
+		p := newImaged(newLocal(t, local.Options{Name: "a"}),
+			manifestFor(t, "2026.11.3", "dev", runnerBuild))
+		e := envFor(t, p, nil)
+		_, _, err := e.saga.Boot(t.Context(), p, created(t, p), saga.BootPlan{Pool: true})
+		eq(t, err != nil, true)
+		eq(t, strings.Contains(err.Error(), "the manifest's version is not accepted"), true)
+		eq(t, p.wrote(image.UploadedRunnerPath), false)
+	})
+}
+
 func TestReadyRecordsImage(t *testing.T) {
 	p := newImaged(newLocal(t, local.Options{Name: "a"}),
 		manifestFor(t, "2026.11.1", "dev", runnerBuild))
@@ -314,6 +341,29 @@ func TestPoolTickRetiresAnImageOffAccept(t *testing.T) {
 	got := e.member(t, members[0].ID)
 	eq(t, got.State, store.MemberRetiring)
 	eq(t, got.EndReason, store.EndImage)
+}
+
+func TestPoolTickKeepsAnExemptProvidersImageOffAccept(t *testing.T) {
+	p := newImaged(newLocal(t, local.Options{Name: "a"}),
+		manifestFor(t, "2026.11.1", "dev", runnerBuild))
+	e := imagedPool(t, p)
+	members := e.fill(t)
+	eq(t, len(members), 1)
+	settings := config.DefaultPools()
+	settings.Headroom = 0
+	settings.Pool = []config.Pool{{Provider: "a", Size: "small", Min: 1, Max: 3,
+		MaxAge: time.Hour}}
+	reg, err := provider.NewRegistry([]provider.Provider{p}, provider.Features{
+		Images: map[string]string{"a": "2026.11.1"}, ImageExempt: []string{"a"}})
+	eq(t, err, nil)
+	mgr, err := pool.New(pool.Deps{
+		Store: e.store, Registry: reg, Saga: e.saga, River: e.river,
+		Valkey: e.vk, Prefix: e.prefix, Settings: settings,
+		ImageAccept: []string{"2026.12.1"},
+	})
+	eq(t, err, nil)
+	eq(t, mgr.Tick(t.Context()), nil)
+	eq(t, e.member(t, members[0].ID).State, store.MemberWarm)
 }
 
 func TestReadyRecordsImageOnTheReservedPath(t *testing.T) {

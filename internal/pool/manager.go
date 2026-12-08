@@ -366,8 +366,9 @@ func (m *Manager) staleReason(c Config, mem store.Member, now time.Time) string 
 		if now.Sub(born) > c.MaxAge {
 			return store.EndAged
 		}
-		// A member of a base image that images.accept dropped is never claimed
-		if mem.Image != nil && len(m.d.ImageAccept) > 0 &&
+		// A member of a base image that images.accept dropped is never claimed, unless
+		// images.exempt places its provider on its own image
+		if mem.Image != nil && len(m.d.ImageAccept) > 0 && !m.imageExempt(c.Provider) &&
 			!slices.Contains(m.d.ImageAccept, mem.Image.Version) {
 			return store.EndImage
 		}
@@ -377,6 +378,12 @@ func (m *Manager) staleReason(c Config, mem store.Member, now time.Time) string 
 		}
 	}
 	return ""
+}
+
+// imageExempt reports whether images.exempt places provider name on its own image
+func (m *Manager) imageExempt(name string) bool {
+	p, ok := m.d.Registry.Get(name)
+	return ok && m.d.Registry.ImageExempt(p)
 }
 
 // fill starts up to max_fills_per_tick members of a pool that is short by deficit
