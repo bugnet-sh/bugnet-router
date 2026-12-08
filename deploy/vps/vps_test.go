@@ -1514,22 +1514,30 @@ preflight
 say "preflight passed"
 `
 
+// selfNoHeartbeat is the line preflight prints for self without SELF_HEARTBEAT_URL
+var selfNoHeartbeat = regexp.MustCompile(`(?m)^deploy\.sh: warning: provider self is listed ` +
+	`but \S+/etc/router\.env has no SELF_HEARTBEAT_URL, so a failure between the router and ` +
+	`self pages nobody until it is added \(README\.md "Secrets"\)$`)
+
 func TestPreflightSelf(t *testing.T) {
 	stubs := map[string]string{"ss": logCall + "echo 'LISTEN 0 4096 0.0.0.0:2222 0.0.0.0:*'\n"}
 	files := "self-ca.pem self-client.pem keys/self-client-key.pem"
-	asked := []string{"/etc/self-ca.pem", "/etc/self-client.pem", "/etc/keys/self-client-key.pem",
-		"SELF_HEARTBEAT_URL in "}
+	self := []string{"/etc/self-ca.pem", "/etc/self-client.pem", "/etc/keys/self-client-key.pem"}
+	others := []string{"E2B_API_KEY in ", "LIUM_API_KEY in ", "LIUM_SSH_SEED in "}
+	asked := append(append([]string{"SELF_HEARTBEAT_URL"}, self...), others...)
 	for _, tc := range []struct {
 		name, providers, files, heartbeat string
 		want                              []string
+		warns                             bool
 	}{
-		{"nothing", `"boat", "self"`, "", "", asked},
-		{"no heartbeat", `"boat", "self"`, files, "", asked[3:]},
-		{"no files", `"boat", "self"`, "", "https://hc.example.test/ping/x", asked[:3]},
+		{"nothing", `"boat", "self"`, "", "", self, true},
+		{"no heartbeat", `"boat", "self"`, files, "", nil, true},
+		{"no files", `"boat", "self"`, "", "https://hc.example.test/ping/x", self, false},
 		{"one file", `"self"`, "self-ca.pem self-client.pem", "https://hc.example.test/x",
-			asked[2:3]},
-		{"all", `"boat", "self"`, files, "https://hc.example.test/ping/x", nil},
-		{"no self", `"boat"`, "", "", nil},
+			self[2:3], false},
+		{"all", `"boat", "self"`, files, "https://hc.example.test/ping/x", nil, false},
+		{"no self", `"boat"`, "", "", nil, false},
+		{"other keys", `"e2b", "lium", "self"`, files, "", others, true},
 	} {
 		out, _, err := deployScript(t, stubs, map[string]string{"PROVIDERS": tc.providers,
 			"SELF_FILES": tc.files, "HEARTBEAT": tc.heartbeat}, preflightBody)
@@ -1538,14 +1546,38 @@ func TestPreflightSelf(t *testing.T) {
 			t.Errorf("%s: err %v, want a stop %v:\n%s", tc.name, err, tc.want != nil, out)
 			continue
 		}
+		_, missing, _ := strings.Cut(out, "missing, see")
 		for _, w := range asked {
-			if strings.Contains(out, w) != slices.Contains(tc.want, w) {
-				t.Errorf("%s: names %q %v, want %v:\n%s", tc.name, w, strings.Contains(out, w),
-					slices.Contains(tc.want, w), out)
+			if strings.Contains(missing, w) != slices.Contains(tc.want, w) {
+				t.Errorf("%s: lists %q %v, want %v:\n%s", tc.name, w,
+					strings.Contains(missing, w), slices.Contains(tc.want, w), out)
 			}
 		}
-		if tc.want == nil && strings.Contains(out, "self") {
+		if selfNoHeartbeat.MatchString(out) != tc.warns {
+			t.Errorf("%s: warns %v, want %v:\n%s", tc.name, !tc.warns, tc.warns, out)
+		}
+		if tc.want == nil && !tc.warns && strings.Contains(out, "self") {
 			t.Errorf("%s: asked for self:\n%s", tc.name, out)
+		}
+	}
+}
+
+// TestPreflightSelfWarnsWithoutHeartbeat passes without SELF_HEARTBEAT_URL and warns once
+func TestPreflightSelfWarnsWithoutHeartbeat(t *testing.T) {
+	stubs := map[string]string{"ss": logCall + "echo 'LISTEN 0 4096 0.0.0.0:2222 0.0.0.0:*'\n"}
+	files := "self-ca.pem self-client.pem keys/self-client-key.pem"
+	for name, before := range map[string]string{
+		"no line":     "",
+		"empty value": "mkdir -p \"$T/etc\"\necho SELF_HEARTBEAT_URL= >\"$T/etc/router.env\"\n",
+	} {
+		out, _, err := deployScript(t, stubs, map[string]string{"HEARTBEAT": "",
+			"PROVIDERS": `"boat", "self"`, "SELF_FILES": files}, before+preflightBody)
+		if err != nil || !strings.Contains(out, "preflight passed") ||
+			strings.Contains(out, "missing") {
+			t.Fatalf("%s: err %v, want preflight passed:\n%s", name, err, out)
+		}
+		if n := len(selfNoHeartbeat.FindAllString(out, -1)); n != 1 {
+			t.Fatalf("%s: %d warnings, want 1:\n%s", name, n, out)
 		}
 	}
 }

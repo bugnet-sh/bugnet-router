@@ -1240,7 +1240,8 @@ traffic leaves from `62.210.129.131`, each slot with a source port block of its 
 The VPS side: `[self]`, `[[self.sizes]]` and `[images.self]` in `config/router.toml`; the
 daemon's CA and the router's client pair in `/etc/bugnet/self-ca.pem`,
 `/etc/bugnet/self-client.pem` and `/etc/bugnet/keys/self-client-key.pem`; `SELF_HEARTBEAT_URL`
-in `router.env`; the relay's public pair in `/var/lib/bugnet-certs/self-h1/`. The router README
+in `router.env` (the deploy warns without it, and a failure between the router and self then
+pages nobody); the relay's public pair in `/var/lib/bugnet-certs/self-h1/`. The router README
 "The self provider" explains each.
 
 Read the state of the server at any time:

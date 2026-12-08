@@ -121,7 +121,7 @@ Back up `/etc/bugnet/keys/` off the VPS, encrypted. The SSH host key must never 
 | `ssh.env` | `BUGNET_SSH_TOKEN` | `deploy.sh keys` |
 | `egress.env` | `BUGNET_EGRESS_TOKEN`, `BUGNET_EGRESS_FETCH_TOKEN` | `deploy.sh keys` |
 | `certs.env` | `CF_DNS_API_TOKEN` | The founder (DP 15.8 step 3) |
-| `router.env` | `SELF_HEARTBEAT_URL`, while `self` is in `providers` | The founder's outside heartbeat check (decision 12.12 a), by hand |
+| `router.env` | `SELF_HEARTBEAT_URL`, while `self` is in `providers` | The founder's outside heartbeat check (decision 12.12 a), by hand. The deploy warns without it, and a failure between the router and self pages nobody until it is added |
 | `payments.env` | `BUGNET_X402_TLS_KEY` | `deploy.sh mtls`; the rest is Payments' own |
 | `payments.env` | `BUGNET_PAYMENTS_ROUTER_TOKEN` | The router's value, copied below |
 | `gateway.env` | `BUGNET_INTERNAL_TOKEN` | The router's value, copied below |
@@ -254,9 +254,10 @@ its default list), a bundle entry or a `providers=` entry no provider name could
 deploy before any change. Only bundles from this change on carry the guard, so a rollback to an
 older bundle runs without it and writes no `providers=` line.
 
-While `self` is in `providers`, the deploy also needs `SELF_HEARTBEAT_URL` in `router.env` and
-the router's pair for the self daemon, which `deploy.sh mtls-host` installs from the `vps`
-folder of `bugnet-dev mtls init --host` (router README, "mTLS for the self daemon"):
+While `self` is in `providers`, the deploy warns and goes on when `router.env` has no
+`SELF_HEARTBEAT_URL`, and until it is added a failure between the router and self pages nobody.
+It stops without the router's pair for the self daemon, which `deploy.sh mtls-host` installs from
+the `vps` folder of `bugnet-dev mtls init --host` (router README, "mTLS for the self daemon"):
 
 ```sh
 scp -P <port> -r ~/bugnet-host-mtls/vps <admin>@<IPv4>:self-mtls

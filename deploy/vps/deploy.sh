@@ -312,7 +312,7 @@ guard_providers() {
 	done
 }
 
-# preflight lists everything the services need that a person makes, then stops on any missing
+# preflight stops on anything missing that a person makes, warning only of self's heartbeat URL
 preflight() {
 	local missing=() f n p providers
 	for f in ssh_host_ed25519_key egress-ca.key egress_box_k1 egress-x402-client.key; do
@@ -330,7 +330,16 @@ preflight() {
 		die "config/router.toml has no providers list on one line"
 	for p in $providers; do
 		n=${provider_env[$p]:-}
-		[[ -z $n ]] || has_name "$etc/router.env" "$n" || missing+=("$n in $etc/router.env")
+		if [[ -n $n ]] && ! has_name "$etc/router.env" "$n"; then
+			# router-worker runs without self's URL, and the server's own heartbeat still pages
+			if [[ $p == self ]]; then
+				say "warning: provider self is listed but $etc/router.env has no $n, so a failure" \
+					"between the router and self pages nobody until it is added (README.md" \
+					"\"Secrets\")"
+			else
+				missing+=("$n in $etc/router.env")
+			fi
+		fi
 		n=${provider_seed[$p]:-}
 		[[ -z $n ]] || has_name "$etc/router.env" "$n" || missing+=("$n in $etc/router.env")
 		for f in ${provider_files[$p]:-}; do
